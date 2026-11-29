@@ -169,14 +169,16 @@ function DeveloperAttribution() {
   return null;
 }
 
+type VectorBasemapFailure = "gpu" | "style";
+
 function OpenFreeMapVectorLayer({
   styleUrl,
   mapLibreMapRef,
-  onRendererUnavailable,
+  onUnavailable,
 }: {
   styleUrl: string;
   mapLibreMapRef: MutableRefObject<MapLibreMap | null>;
-  onRendererUnavailable: () => void;
+  onUnavailable: (failure: VectorBasemapFailure) => void;
 }) {
   const map = useMap();
 
@@ -209,7 +211,7 @@ function OpenFreeMapVectorLayer({
         return layer;
       };
       layer.remove();
-      onRendererUnavailable();
+      onUnavailable("gpu");
       return;
     }
     const mapLibreMap = layer.getMaplibreMap();
@@ -237,7 +239,7 @@ function OpenFreeMapVectorLayer({
       disposed = true;
       mapLibreMap.off("error", handleMapError);
       mapLibreMap.off("style.load", handleStyleLoad);
-      onRendererUnavailable();
+      onUnavailable("style");
     };
     const customizeVectorLayer = () => {
       initialStyleLoaded = true;
@@ -262,7 +264,7 @@ function OpenFreeMapVectorLayer({
       if (mapLibreMapRef.current === mapLibreMap) mapLibreMapRef.current = null;
       layer.remove();
     };
-  }, [map, mapLibreMapRef, onRendererUnavailable, styleUrl]);
+  }, [map, mapLibreMapRef, onUnavailable, styleUrl]);
 
   return null;
 }
@@ -369,9 +371,8 @@ export function MapWrapper({ children, className }: MapWrapperProps) {
   const { resolvedTheme } = useTheme();
   const { mapStyle } = useApp();
   const [mounted, setMounted] = useState(false);
-  const [vectorUnavailable, setVectorUnavailable] = useState(false);
+  const [vectorFailure, setVectorFailure] = useState<VectorBasemapFailure | null>(null);
   const useDarkRaster = mounted && resolvedTheme === "dark";
-  const handleVectorUnavailable = useCallback(() => setVectorUnavailable(true), []);
   const [satelliteFallbackActive, setSatelliteFallbackActive] = useState(false);
   const satelliteTileFallbackState = useRef(createTileFallbackState());
   const browserOfflineRef = useRef(
@@ -410,7 +411,11 @@ export function MapWrapper({ children, className }: MapWrapperProps) {
   }, []);
 
   useEffect(() => {
-    if (mapStyle === "satellite") return;
+    if (mapStyle === "satellite") {
+      // Retry the style on the next Vector selection. Keep GPU failures latched.
+      setVectorFailure((failure) => failure === "style" ? null : failure);
+      return;
+    }
     satelliteTileFallbackState.current = createTileFallbackState();
     setSatelliteFallbackActive(false);
   }, [mapStyle]);
@@ -535,7 +540,7 @@ export function MapWrapper({ children, className }: MapWrapperProps) {
               />
             </>
           )
-        ) : vectorUnavailable ? (
+        ) : vectorFailure ? (
           <TileLayer
             key={useDarkRaster ? "street-raster-dark" : "street-raster-light"}
             url={useDarkRaster ? MAP_TILES.rasterDarkUrl : MAP_TILES.rasterStreetUrl}
@@ -550,7 +555,7 @@ export function MapWrapper({ children, className }: MapWrapperProps) {
             key={mapStyleUrl}
             styleUrl={mapStyleUrl}
             mapLibreMapRef={mapLibreMapRef}
-            onRendererUnavailable={handleVectorUnavailable}
+            onUnavailable={setVectorFailure}
           />
         )}
         <MapViewportSync mapLibreMapRef={mapLibreMapRef} />
@@ -558,13 +563,16 @@ export function MapWrapper({ children, className }: MapWrapperProps) {
         <ContinuousZoomControl />
         {children}
       </MapContainer>
-      {satelliteFallbackActive && (
+      {((mapStyle === "satellite" && satelliteFallbackActive) ||
+        (mapStyle === "vector" && vectorFailure === "style")) && (
         <div
           role="status"
           aria-live="polite"
           className="pointer-events-none absolute left-1/2 top-32 z-[1000] -translate-x-1/2 rounded-full border bg-background/95 px-3 py-1.5 text-center text-xs font-medium text-foreground shadow-md"
         >
-          Satellite imagery unavailable; showing a map fallback.
+          {mapStyle === "satellite"
+            ? "Satellite imagery unavailable; showing a map fallback."
+            : "Vector basemap unavailable; showing a map fallback."}
         </div>
       )}
     </div>
