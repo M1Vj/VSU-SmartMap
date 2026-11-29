@@ -2,7 +2,7 @@ import { defineConfig, devices } from "@playwright/test";
 
 export default defineConfig({
   testDir: "./e2e",
-  testMatch: "map-broad-smoke.spec.ts",
+  testMatch: ["map-broad-smoke.spec.ts", "map-vector-style-recovery.spec.ts"],
   fullyParallel: false,
   workers: 1,
   timeout: 30_000,
