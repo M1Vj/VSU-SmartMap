@@ -25,11 +25,11 @@ export function overlappingMarkerTargetIds(
   targets: readonly MarkerTarget[],
   activatedId: string,
 ): string[] {
-  const source = targets.find((target) => target.id === activatedId && hasVisibleArea(target));
-  if (!source) return [];
+  const source = targets.filter((target) => target.id === activatedId && hasVisibleArea(target));
+  if (!source.length) return [];
   const peers = targets.filter((target) =>
     target.id !== activatedId && hasVisibleArea(target) &&
-    (containsCenter(source, target) || containsCenter(target, source)),
+    source.some((part) => containsCenter(part, target) || containsCenter(target, part)),
   ).map((target) => target.id);
   return [activatedId, ...new Set(peers)];
 }

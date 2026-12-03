@@ -33,3 +33,14 @@ test("the result is symmetric apart from the activated target going first", () =
     }
   }
 });
+
+test("labelled pins use individual hit parts, not the transparent 300px wrapper", () => {
+  const rows = [
+    marker("a", 0, 0), marker("a", 44, 14, 22, 16),
+    marker("b", 100, 0), marker("b", 144, 14, 18, 16),
+  ];
+  assert.deepEqual(overlappingMarkerTargetIds(rows, "a"), ["a"]);
+  assert.deepEqual(overlappingMarkerTargetIds(rows, "b"), ["b"]);
+  rows.push(marker("c", 58, 7, 10, 24));
+  assert.deepEqual(overlappingMarkerTargetIds(rows, "a"), ["a", "c"]);
+});

@@ -83,7 +83,10 @@ export function MapSelectionLayer({
   const [markerChoice, setMarkerChoice] = useState<{
     ids: readonly string[];
     activation: MarkerActivation;
-    reopenSelected?: () => void;
+  } | null>(null);
+  const [confirmedMarkerChoice, setConfirmedMarkerChoice] = useState<{
+    itemId: string;
+    activationId: string;
   } | null>(null);
   const choiceTriggerRef = useRef<string | null>(null);
   const lastChoiceActivationRef = useRef<string | null>(null);
@@ -162,7 +165,7 @@ export function MapSelectionLayer({
   }), [map]);
 
   const handleMarkerActivate = useCallback((
-    item: MapItem, activationId: string, modality: MarkerActivation["modality"], reopenSelected?: () => void,
+    item: MapItem, activationId: string, modality: MarkerActivation["modality"],
   ): false | void => {
     if (lastChoiceActivationRef.current === activationId) return false;
     keyboardSelectedMarkerIdRef.current = modality === "keyboard" ? item.id : null;
@@ -175,16 +178,25 @@ export function MapSelectionLayer({
     ) {
       const targets = Array.from(map.getContainer().querySelectorAll<HTMLElement>(
         ".leaflet-marker-icon[data-map-item-id]",
-      ), (element) => {
-        const { left, top, right, bottom } = element.getBoundingClientRect();
-        return { id: element.dataset.mapItemId ?? "", left, top, right, bottom };
+      )).flatMap((element) => {
+        const id = element.dataset.mapItemId;
+        if (!id) return [];
+        // The labelled Leaflet wrapper is 300px but has pointer-events:none.
+        // Measure the pin and the label separately, not the transparent area.
+        const parts = element.matches(".vsu-pin-container")
+          ? Array.from(element.querySelectorAll(".vsu-pin-with-label > svg, .vsu-pin-label"))
+          : [element];
+        return parts.map((part) => {
+          const { left, top, right, bottom } = part.getBoundingClientRect();
+          return { id, left, top, right, bottom };
+        });
       });
       const ids = overlappingMarkerTargetIds(targets, item.id);
       if (ids.length > 1) {
         lastChoiceActivationRef.current = activationId;
         choiceTriggerRef.current = item.id;
         choiceOpenRef.current = true;
-        setMarkerChoice({ ids, activation, reopenSelected });
+        setMarkerChoice({ ids, activation });
         return false;
       }
     }
@@ -201,8 +213,8 @@ export function MapSelectionLayer({
     // original trigger, so neither path strands focus on a removed button.
     choiceTriggerRef.current = id;
     closeMarkerChoice();
+    setConfirmedMarkerChoice({ itemId: id, activationId: markerChoice.activation.activationId });
     interactionGateway.dispatch({ ...markerChoice.activation, itemId: id });
-    if (id === markerChoice.activation.itemId) markerChoice.reopenSelected?.();
   }, [closeMarkerChoice, interactionGateway, markerChoice]);
   useEffect(() => {
     if (keyboardSelectedMarkerIdRef.current !== selectedId) {
@@ -456,6 +468,7 @@ export function MapSelectionLayer({
       <MapMarkers
         items={items}
         selectedId={selectedId}
+        confirmedMarkerChoice={confirmedMarkerChoice}
         routeDestinationId={routeDestinationId}
         minimizeNonDestinationMarkers={minimizeNonDestinationMarkers}
         zoom={zoom}

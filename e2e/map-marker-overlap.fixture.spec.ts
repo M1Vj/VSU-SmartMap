@@ -93,45 +93,97 @@ test("keyboard confirmation assigns focus to the chosen marker", async ({ page, 
 test.describe("existing selection", () => {
   test.use({ viewport: { width: 1363, height: 936 } });
 
-  test("a selected but closed pin cannot reopen before its neighbor is chosen", async ({ page, baseURL }) => {
-    await page.emulateMedia({ reducedMotion: "reduce" });
-    const { pins, point, chooser, popup } = await openMap(page, baseURL!);
-    await page.mouse.click(point.x, point.y);
-    await chooser.getByRole("button", { name: names[1], exact: true }).click();
-    await expect(popup.getByRole("heading")).toHaveText(statue);
+  for (const reopenSelected of [false, true]) {
+    test(reopenSelected ? "the chosen selected pin reopens via a neighbor" : "a selected but closed pin cannot reopen before its neighbor is chosen", async ({ page, baseURL }) => {
+      await page.emulateMedia({ reducedMotion: "reduce" });
+      const { pins, point, chooser, popup } = await openMap(page, baseURL!);
+      await page.mouse.click(point.x, point.y);
+      await chooser.getByRole("button", { name: names[1], exact: true }).click();
+      await expect(popup.getByRole("heading")).toHaveText(statue);
 
-    await popup.getByRole("button", { name: "Details", exact: true }).click();
-    const details = page.getByRole("dialog", { name: statue, exact: true });
-    await expect(details).toBeVisible();
-    await details.getByRole("button", { name: "Close", exact: true }).click();
-    await expect(details).toBeHidden();
-    await expect(popup).toHaveCount(0);
-    const statueInterceptsBuilding = () => pins[0].evaluate((building, statueName) => {
-      const b = building.getBoundingClientRect();
-      const hit = document.elementFromPoint(b.x + b.width / 2, b.y + b.height / 2)
-        ?.closest(".leaflet-marker-icon");
-      return hit?.getAttribute("title") === statueName;
-    }, names[1]);
-    // Selection can move the camera. Drive the visible map back to overlap
-    // only when needed; the required precondition is the measured hit target.
-    if (!await statueInterceptsBuilding()) {
-      const mapBox = await page.locator(".leaflet-container").boundingBox();
-      if (!mapBox) throw new Error("The map viewport must remain visible");
-      await page.mouse.move(mapBox.x + mapBox.width * 0.25, mapBox.y + mapBox.height / 2);
-      await page.mouse.wheel(0, 625);
-    }
-    await expect.poll(statueInterceptsBuilding).toBe(true);
+      await popup.getByRole("button", { name: "Details", exact: true }).click();
+      const details = page.getByRole("dialog", { name: statue, exact: true });
+      await expect(details).toBeVisible();
+      await details.getByRole("button", { name: "Close", exact: true }).click();
+      await expect(details).toBeHidden();
+      await expect(popup).toHaveCount(0);
+      const statueInterceptsBuilding = () => pins[0].evaluate((building, statueName) => {
+        const b = building.getBoundingClientRect();
+        const hit = document.elementFromPoint(b.x + b.width / 2, b.y + b.height / 2)
+          ?.closest(".leaflet-marker-icon");
+        return hit?.getAttribute("title") === statueName;
+      }, names[1]);
+      // Selection can move the camera. Drive the visible map back to overlap
+      // only when needed; the required precondition is the measured hit target.
+      if (!await statueInterceptsBuilding()) {
+        const mapBox = await page.locator(".leaflet-container").boundingBox();
+        if (!mapBox) throw new Error("The map viewport must remain visible");
+        await page.mouse.move(mapBox.x + mapBox.width * 0.25, mapBox.y + mapBox.height / 2);
+        await page.mouse.wheel(0, 625);
+      }
+      await expect.poll(statueInterceptsBuilding).toBe(true);
 
-    const a = await pins[0].boundingBox();
-    if (!a) throw new Error("The building marker must remain visible after zooming back");
-    await page.mouse.click(Math.round(a.x + a.width / 2), Math.round(a.y + a.height / 2));
-    await expect(chooser).toBeVisible();
-    await page.keyboard.press("Escape");
-    await expect(chooser).toBeHidden();
-    await expect(page.locator(".leaflet-popup")).toHaveCount(0);
-    await page.mouse.click(Math.round(a.x + a.width / 2), Math.round(a.y + a.height / 2));
-    await chooser.getByRole("button", { name: names[0], exact: true }).click();
-    await expect(popup).toHaveCount(1);
-    await expect(popup.getByRole("heading")).toHaveText(building);
-  });
+      const a = await pins[0].boundingBox();
+      if (!a) throw new Error("The building marker must remain visible after zooming back");
+      await page.mouse.click(Math.round(a.x + a.width / 2), Math.round(a.y + a.height / 2));
+      await expect(chooser).toBeVisible();
+      await page.keyboard.press("Escape");
+      await expect(chooser).toBeHidden();
+      await expect(page.locator(".leaflet-popup")).toHaveCount(0);
+      const x = Math.round(a.x + a.width * (reopenSelected ? 0.9 : 0.5));
+      const y = Math.round(a.y + a.height / 2);
+      const hitId = await page.evaluate(({ x, y }) =>
+        document.elementFromPoint(x, y)?.closest<HTMLElement>(".leaflet-marker-icon")?.dataset.mapItemId, { x, y });
+      expect(hitId).toBe(reopenSelected ? facilities[0].id : facilities[1].id);
+      await page.mouse.click(x, y);
+      await chooser.getByRole("button", { name: names[reopenSelected ? 1 : 0], exact: true }).click();
+      await expect(popup).toHaveCount(1);
+      await expect(popup.getByRole("heading")).toHaveText(reopenSelected ? statue : building);
+    });
+  }
 });
+
+test("high-zoom labels do not make transparent marker regions clickable", async ({ page, baseURL }) => {
+  const { pins, point, chooser, popup } = await openMap(page, baseURL!);
+  // Zoom around the pinned locations so both stay in the fixture viewport.
+  await page.mouse.move(point.x, point.y);
+  await page.mouse.wheel(0, -625);
+  for (const pin of pins) await expect(pin).toHaveClass(/vsu-pin-container/);
+  const svg = pins[0].locator(".vsu-pin-with-label > svg");
+  await expect(svg).toBeVisible();
+  await svg.click();
+  await expect(chooser).toBeHidden();
+  await expect(popup.getByRole("heading")).toHaveText(building);
+});
+
+for (const [i, expected] of [building, statue].entries()) {
+  test("Tab reaches " + expected + " with visible focus and the background closes its popup", async ({ page, baseURL }) => {
+    const { markers, chooser, popup } = await openMap(page, baseURL!);
+    const marker = markers[i];
+    for (let step = 0; step < 35; step++) {
+      await page.keyboard.press("Tab");
+      if (await marker.evaluate((element) => element === document.activeElement)) break;
+    }
+    await expect(marker).toBeFocused();
+    expect(await marker.evaluate((element) => {
+      const style = getComputedStyle(element);
+      return element.matches(":focus-visible") && (
+        (style.outlineStyle !== "none" && parseFloat(style.outlineWidth) > 0) ||
+        style.boxShadow !== "none"
+      );
+    })).toBe(true);
+    await page.keyboard.press(i === 0 ? "Enter" : "Space");
+    await expect(chooser).toBeHidden();
+    await expect(popup.getByRole("heading")).toHaveText(expected);
+    const map = await page.locator(".leaflet-container").boundingBox();
+    if (!map) throw new Error("Expected visible map");
+    const point = { x: Math.round(map.x + map.width * 0.25), y: Math.round(map.y + map.height * 0.65) };
+    expect(await page.evaluate(({ x, y }) => {
+      const hit = document.elementFromPoint(x, y);
+      return Boolean(hit?.closest(".leaflet-container")) &&
+        !hit?.closest(".leaflet-marker-icon,.leaflet-popup,.leaflet-control,[data-map-control]");
+    }, point)).toBe(true);
+    await page.mouse.click(point.x, point.y);
+    await expect(page.locator(".leaflet-popup")).toHaveCount(0);
+  });
+}

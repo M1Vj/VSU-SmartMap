@@ -7,6 +7,7 @@ import { MapMarker, type MapMarkerActivationHandler } from "./map-marker";
 type MapMarkersProps = {
   items: readonly MapItem[];
   selectedId?: string | null;
+  confirmedMarkerChoice?: { itemId: string; activationId: string } | null;
   routeDestinationId?: string | null;
   minimizeNonDestinationMarkers?: boolean;
   zoom: number;
@@ -20,6 +21,7 @@ type MapMarkersProps = {
 export const MapMarkers = memo(function MapMarkers({
   items,
   selectedId,
+  confirmedMarkerChoice,
   routeDestinationId,
   minimizeNonDestinationMarkers = false,
   zoom,
@@ -41,6 +43,7 @@ export const MapMarkers = memo(function MapMarkers({
           onDeselect={onDeselect}
           onDirections={onDirections}
           isSelected={item.id === selectedId}
+          confirmedChoiceId={confirmedMarkerChoice?.itemId === item.id ? confirmedMarkerChoice.activationId : undefined}
           isRouteDestination={item.id === routeDestinationId}
           forceMinimized={minimizeNonDestinationMarkers && item.id !== routeDestinationId}
           zoom={zoom}
