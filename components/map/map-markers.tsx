@@ -2,7 +2,7 @@
 
 import { memo } from "react";
 import type { MapItem } from "@/lib/types/map";
-import { MapMarker } from "./map-marker";
+import { MapMarker, type MapMarkerActivationHandler } from "./map-marker";
 
 type MapMarkersProps = {
   items: readonly MapItem[];
@@ -12,7 +12,7 @@ type MapMarkersProps = {
   zoom: number;
   onSelect?: (item: MapItem) => void;
   onMarkerTapOverride?: (item: MapItem) => void;
-  onMarkerActivate?: (item: MapItem, activationId: string, modality: "mouse" | "touch" | "pen" | "keyboard") => void;
+  onMarkerActivate?: MapMarkerActivationHandler;
   onDeselect?: () => void;
   onDirections?: (item: MapItem) => number | null;
 };

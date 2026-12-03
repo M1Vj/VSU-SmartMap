@@ -29,14 +29,15 @@ async function openMap(page: Page, baseURL: string) {
   await page.goto("/");
   const markers = names.map((name) => page.getByRole("button", { name, exact: true }));
   for (const marker of markers) await expect(marker).toBeVisible({ timeout: 25_000 });
-  const [a, b] = await Promise.all(markers.map((marker) => marker.boundingBox()));
+  const pins = facilities.map(({ id }) => page.locator(`.leaflet-marker-icon[data-map-item-id="${id}"]`));
+  const [a, b] = await Promise.all(pins.map((pin) => pin.boundingBox()));
   if (!a || !b) throw new Error("Both map pins must have rendered bounds");
   expect(Math.abs(a.x - b.x)).toBe(16);
   expect(Math.abs(a.y - b.y)).toBe(9);
   expect([a.width, a.height, b.width, b.height]).toEqual([42, 46, 42, 46]);
   const point = { x: Math.round(a.x + a.width / 2), y: Math.round(a.y + a.height / 2) };
   return {
-    markers, point,
+    markers, pins, point,
     chooser: page.getByRole("dialog", { name: "Choose a map location" }),
     popup: page.locator('[data-map-control="marker-popup"]'),
   };
@@ -74,6 +75,10 @@ test("Escape returns focus without selecting; keyboard activation stays direct",
   await markers[0].press("Enter");
   await expect(chooser).toBeHidden();
   await expect(popup.getByRole("heading")).toHaveText(building);
+  await expect(popup.getByRole("button", { name: "Close Fixture Building (ADMIN) popup" })).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(page.locator(".leaflet-popup")).toHaveCount(0);
+  await expect(markers[0]).toBeFocused();
 });
 
 test("keyboard confirmation assigns focus to the chosen marker", async ({ page, baseURL }) => {
@@ -86,33 +91,45 @@ test("keyboard confirmation assigns focus to the chosen marker", async ({ page, 
 });
 
 test.describe("existing selection", () => {
-  test.use({ reducedMotion: "reduce", viewport: { width: 1363, height: 936 } });
+  test.use({ viewport: { width: 1363, height: 936 } });
 
-  test("the selected pin cannot hide its neighbor after zooming back", async ({ page, baseURL }) => {
-    const { markers, point, chooser, popup } = await openMap(page, baseURL!);
+  test("a selected but closed pin cannot reopen before its neighbor is chosen", async ({ page, baseURL }) => {
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    const { pins, point, chooser, popup } = await openMap(page, baseURL!);
     await page.mouse.click(point.x, point.y);
     await chooser.getByRole("button", { name: names[1], exact: true }).click();
     await expect(popup.getByRole("heading")).toHaveText(statue);
 
-    const horizontalGap = async () => {
-      const [a, b] = await Promise.all(markers.map((marker) => marker.boundingBox()));
-      return a && b ? Math.abs(a.x - b.x) : null;
-    };
-    const zoomOut = page.getByRole("button", { name: "Zoom out", exact: true });
-    await expect.poll(horizontalGap).toBeGreaterThan(42);
-    // The visible zoom control moves by 0.25, from zoom 19 back to 16.
-    for (let n = 0; n < 12; n++) {
-      const before = await horizontalGap();
-      if (before === 16) break;
-      await zoomOut.click();
-      await expect.poll(horizontalGap).not.toBe(before);
+    await popup.getByRole("button", { name: "Details", exact: true }).click();
+    const details = page.getByRole("dialog", { name: statue, exact: true });
+    await expect(details).toBeVisible();
+    await details.getByRole("button", { name: "Close", exact: true }).click();
+    await expect(details).toBeHidden();
+    await expect(popup).toHaveCount(0);
+    const statueInterceptsBuilding = () => pins[0].evaluate((building, statueName) => {
+      const b = building.getBoundingClientRect();
+      const hit = document.elementFromPoint(b.x + b.width / 2, b.y + b.height / 2)
+        ?.closest(".leaflet-marker-icon");
+      return hit?.getAttribute("title") === statueName;
+    }, names[1]);
+    // Selection can move the camera. Drive the visible map back to overlap
+    // only when needed; the required precondition is the measured hit target.
+    if (!await statueInterceptsBuilding()) {
+      const mapBox = await page.locator(".leaflet-container").boundingBox();
+      if (!mapBox) throw new Error("The map viewport must remain visible");
+      await page.mouse.move(mapBox.x + mapBox.width * 0.25, mapBox.y + mapBox.height / 2);
+      await page.mouse.wheel(0, 625);
     }
-    await expect.poll(horizontalGap).toBe(16);
+    await expect.poll(statueInterceptsBuilding).toBe(true);
 
-    const a = await markers[0].boundingBox();
+    const a = await pins[0].boundingBox();
     if (!a) throw new Error("The building marker must remain visible after zooming back");
     await page.mouse.click(Math.round(a.x + a.width / 2), Math.round(a.y + a.height / 2));
     await expect(chooser).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(chooser).toBeHidden();
+    await expect(page.locator(".leaflet-popup")).toHaveCount(0);
+    await page.mouse.click(Math.round(a.x + a.width / 2), Math.round(a.y + a.height / 2));
     await chooser.getByRole("button", { name: names[0], exact: true }).click();
     await expect(popup).toHaveCount(1);
     await expect(popup.getByRole("heading")).toHaveText(building);

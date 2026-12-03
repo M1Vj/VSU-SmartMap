@@ -1,3 +1,4 @@
+import { resolve } from "node:path";
 import { defineConfig } from "@playwright/test";
 
 const origin = "http://127.0.0.1:4180";
@@ -17,7 +18,7 @@ export default defineConfig({
       : {},
   },
   webServer: {
-    command: "npm run dev -- --hostname 127.0.0.1 --port 4180",
+    command: "node node_modules/next/dist/bin/next dev --turbopack --hostname 127.0.0.1 --port 4180",
     url: origin + "/robots.txt",
     reuseExistingServer: false,
     timeout: 90_000,
@@ -25,6 +26,7 @@ export default defineConfig({
       NEXT_PUBLIC_SUPABASE_URL: origin,
       NEXT_PUBLIC_SUPABASE_ANON_KEY: "map-fixture-only",
       NEXT_TELEMETRY_DISABLED: "1",
+      NEXT_FONT_GOOGLE_MOCKED_RESPONSES: resolve("e2e/map-marker-fixture-fonts.cjs"),
     },
   },
 });

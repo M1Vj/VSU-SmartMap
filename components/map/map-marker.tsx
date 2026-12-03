@@ -2,7 +2,7 @@
 
 import { memo, useMemo, useEffect, useLayoutEffect, useRef, useCallback, useState } from "react";
 import { Marker, Tooltip, Popup, useMap } from "@/components/map/leaflet-react";
-import { divIcon, type DivIcon, type Marker as LeafletMarker } from "leaflet";
+import { divIcon, type DivIcon, type Marker as LeafletMarker, type Popup as LeafletPopup } from "leaflet";
 import {
   getPinAssetForCategory,
   getBoardingHousePinAsset,
@@ -42,6 +42,13 @@ import {
 
 const useIsomorphicLayoutEffect = typeof window === "undefined" ? useEffect : useLayoutEffect;
 
+export type MapMarkerActivationHandler = (
+  item: MapItem,
+  activationId: string,
+  modality: MarkerPopupModality,
+  reopenSelected?: () => void,
+) => false | void;
+
 type MapMarkerProps = {
   item: MapItem;
   isSelected?: boolean;
@@ -50,7 +57,7 @@ type MapMarkerProps = {
   zoom: number;
   onSelect?: (item: MapItem) => void;
   onMarkerTapOverride?: (item: MapItem) => void;
-  onMarkerActivate?: (item: MapItem, activationId: string, modality: "mouse" | "touch" | "pen" | "keyboard") => void;
+  onMarkerActivate?: MapMarkerActivationHandler;
   onDeselect?: () => void;
   onDirections?: (item: MapItem) => number | null;
 };
@@ -108,6 +115,7 @@ export const MapMarker = memo(function MapMarker({
 
   const position: [number, number] = [item.coordinates.lat, item.coordinates.lng];
   const markerRef = useRef<LeafletMarker>(null);
+  const popupRef = useRef<LeafletPopup>(null);
   const [readyMarker, setReadyMarker] = useState<LeafletMarker | null>(null);
   const compatibilityActivationRef = useRef<{
     activationId: string;
@@ -173,12 +181,11 @@ export const MapMarker = memo(function MapMarker({
   }, [cancelMarkerRestoreFocus]);
 
   const closePopup = useCallback((reason: MarkerPopupCloseReason) => {
-    const marker = markerRef.current;
     cancelPopupOpen();
     cancelPopupFocus();
     cancelMarkerRestoreFocus();
     const closed = popupLifecycle.close(reason, {
-      closePopup: () => marker?.closePopup(),
+      closePopup: () => popupRef.current?.remove(),
       onDeselect: () => {
         if (shouldDeselectAfterPopupClose(selectedRef.current, reason)) {
           onDeselect?.();
@@ -198,7 +205,7 @@ export const MapMarker = memo(function MapMarker({
   const requestPopupOpen = useCallback((fromActivation = false) => {
     const marker = markerRef.current;
     if (!marker || onMarkerTapOverride) return;
-    if (!fromActivation && (marker.isPopupOpen() || popupOpenFrameRef.current !== null)) return;
+    if (!fromActivation && (popupRef.current?.isOpen() || popupOpenFrameRef.current !== null)) return;
     if (fromActivation) {
       cancelPopupOpen();
       cancelPopupFocus();
@@ -206,19 +213,19 @@ export const MapMarker = memo(function MapMarker({
       popupLifecycle.selectionChanged(true);
     }
     const generation = ++popupOpenGenerationRef.current;
-    const openAfterNativeToggle = () => {
+    const openAfterAcceptedSelection = () => {
       popupOpenFrameRef.current = null;
       if (popupOpenGenerationRef.current !== generation) return;
-      if (!selectedRef.current || onMarkerTapOverride || marker.isPopupOpen()) return;
+      if (!selectedRef.current || onMarkerTapOverride || popupRef.current?.isOpen()) return;
       marker.closeTooltip();
-      marker.openPopup();
+      popupRef.current?.setLatLng(marker.getLatLng()).openOn(map);
     };
     if (typeof requestAnimationFrame === "function") {
-      popupOpenFrameRef.current = requestAnimationFrame(openAfterNativeToggle);
+      popupOpenFrameRef.current = requestAnimationFrame(openAfterAcceptedSelection);
     } else {
-      queueMicrotask(openAfterNativeToggle);
+      queueMicrotask(openAfterAcceptedSelection);
     }
-  }, [cancelMarkerRestoreFocus, cancelPopupFocus, cancelPopupOpen, onMarkerTapOverride, popupLifecycle]);
+  }, [cancelMarkerRestoreFocus, cancelPopupFocus, cancelPopupOpen, map, onMarkerTapOverride, popupLifecycle]);
 
   useEffect(() => {
     const marker = markerRef.current;
@@ -230,14 +237,14 @@ export const MapMarker = memo(function MapMarker({
 
     if (onMarkerTapOverride) {
       cancelPopupOpen();
-      if (marker.isPopupOpen()) closePopup("selection-transfer");
+      if (popupRef.current?.isOpen()) closePopup("selection-transfer");
       if (!isSelected) popupLifecycle.selectionChanged(false);
       return;
     }
 
     if (!isSelected) {
       cancelPopupOpen();
-      if (marker.isPopupOpen()) closePopup("selection-transfer");
+      if (popupRef.current?.isOpen()) closePopup("selection-transfer");
       popupLifecycle.selectionChanged(false);
       return;
     }
@@ -399,7 +406,7 @@ export const MapMarker = memo(function MapMarker({
   }, [isSelected, onMarkerTapOverride, map]);
 
   useEffect(() => {
-    const popup = readyMarker?.getPopup();
+    const popup = popupRef.current;
     if (!popup) return;
     popup.options.autoPanPaddingTopLeft = [12, popupAutoPanPadding.top];
     popup.options.autoPanPaddingBottomRight = [12, popupAutoPanPadding.bottom];
@@ -436,8 +443,8 @@ export const MapMarker = memo(function MapMarker({
       compatibilityActivationRef.current = { activationId, modality, pointerId: event.pointerId, at: Date.now() };
       markerRef.current?.closeTooltip();
       lastActivationModalityRef.current = modality;
-      if (isSelected) requestPopupOpen(true);
-      onMarkerActivate(item, activationId, modality);
+      const reopen = isSelected ? () => requestPopupOpen(true) : undefined;
+      if (onMarkerActivate(item, activationId, modality, reopen) !== false) reopen?.();
       element.releasePointerCapture?.(event.pointerId);
     };
     const handlePointerCancel = () => {
@@ -480,7 +487,7 @@ export const MapMarker = memo(function MapMarker({
         return typeof nextRequestId === "number" ? nextRequestId : null;
       },
       {
-        closePopup: () => markerRef.current?.closePopup(),
+        closePopup: () => popupRef.current?.remove(),
       },
     );
   }, [item, onDirections, popupLifecycle]);
@@ -535,8 +542,8 @@ export const MapMarker = memo(function MapMarker({
           const activationId = compatibility?.activationId ?? `${item.id}:mouse:${original?.pointerId ?? "mouse"}:${original?.timeStamp ?? Date.now()}`;
           const modality = compatibility?.modality ?? (original?.pointerType === "touch" || original?.pointerType === "pen" ? original.pointerType : "mouse");
           lastActivationModalityRef.current = modality;
-          if (isSelected) requestPopupOpen(true);
-          onMarkerActivate?.(item, activationId, modality);
+          const reopen = isSelected ? () => requestPopupOpen(true) : undefined;
+          if (onMarkerActivate?.(item, activationId, modality, reopen) !== false) reopen?.();
           if (onMarkerActivate) return;
           if (onMarkerTapOverride) {
             onMarkerTapOverride(item);
@@ -552,9 +559,9 @@ export const MapMarker = memo(function MapMarker({
             markerRef.current?.closeTooltip();
             const activationId = `${item.id}:keyboard:${original?.timeStamp ?? Date.now()}`;
             lastActivationModalityRef.current = "keyboard";
-            if (isSelected) requestPopupOpen(true);
+            const reopen = isSelected ? () => requestPopupOpen(true) : undefined;
             compatibilityActivationRef.current = { activationId, modality: "keyboard", pointerId: null, at: Date.now() };
-            onMarkerActivate?.(item, activationId, "keyboard");
+            if (onMarkerActivate?.(item, activationId, "keyboard", reopen) !== false) reopen?.();
             if (onMarkerActivate) return;
             if (onMarkerTapOverride) {
               onMarkerTapOverride(item);
@@ -569,15 +576,15 @@ export const MapMarker = memo(function MapMarker({
         popupopen: () => {
           markerRef.current?.closeTooltip();
           if (onMarkerTapOverride) {
-            markerRef.current?.closePopup();
+            popupRef.current?.remove();
             return;
           }
           popupLifecycle.opened(lastActivationModalityRef.current, () => {
             cancelPopupFocus();
             const focusFirstControl = () => {
               popupFocusFrameRef.current = null;
-              if (!selectedRef.current || !markerRef.current?.isPopupOpen()) return;
-              markerRef.current?.getPopup()?.getElement()
+              if (!selectedRef.current || !popupRef.current?.isOpen()) return;
+              popupRef.current?.getElement()
                 ?.querySelector<HTMLElement>('[data-map-popup-first-control="true"]')
                 ?.focus();
             };
@@ -601,10 +608,12 @@ export const MapMarker = memo(function MapMarker({
           {item.name}
         </Tooltip>
       )}
-      {/* Unselected pins must not have a native Leaflet popup to open before
-          selection accepts the activation (for example, while choosing an overlap). */}
-      {isSelected && !onMarkerTapOverride && (
+      {/* Marker activation owns the popup. Leaflet must not toggle it on
+          a click while the selection layer is still waiting for a choice. */}
+      {!onMarkerTapOverride && (
         <Popup
+          ref={popupRef}
+          manualActivation
           offset={[0, -20]}
           className="map-popup-card"
           closeButton={false}

@@ -83,6 +83,7 @@ export function MapSelectionLayer({
   const [markerChoice, setMarkerChoice] = useState<{
     ids: readonly string[];
     activation: MarkerActivation;
+    reopenSelected?: () => void;
   } | null>(null);
   const choiceTriggerRef = useRef<string | null>(null);
   const lastChoiceActivationRef = useRef<string | null>(null);
@@ -160,8 +161,10 @@ export function MapSelectionLayer({
     zoom: map.getZoom(),
   }), [map]);
 
-  const handleMarkerActivate = useCallback((item: MapItem, activationId: string, modality: "mouse" | "touch" | "pen" | "keyboard") => {
-    if (lastChoiceActivationRef.current === activationId) return;
+  const handleMarkerActivate = useCallback((
+    item: MapItem, activationId: string, modality: MarkerActivation["modality"], reopenSelected?: () => void,
+  ): false | void => {
+    if (lastChoiceActivationRef.current === activationId) return false;
     keyboardSelectedMarkerIdRef.current = modality === "keyboard" ? item.id : null;
     const activation: MarkerActivation = { type: "marker", itemId: item.id, activationId, modality };
     // Keyboard already addresses an exact marker. Do not interrupt coordinate
@@ -181,8 +184,8 @@ export function MapSelectionLayer({
         lastChoiceActivationRef.current = activationId;
         choiceTriggerRef.current = item.id;
         choiceOpenRef.current = true;
-        setMarkerChoice({ ids, activation });
-        return;
+        setMarkerChoice({ ids, activation, reopenSelected });
+        return false;
       }
     }
     interactionGateway.dispatch(activation);
@@ -199,6 +202,7 @@ export function MapSelectionLayer({
     choiceTriggerRef.current = id;
     closeMarkerChoice();
     interactionGateway.dispatch({ ...markerChoice.activation, itemId: id });
+    if (id === markerChoice.activation.itemId) markerChoice.reopenSelected?.();
   }, [closeMarkerChoice, interactionGateway, markerChoice]);
   useEffect(() => {
     if (keyboardSelectedMarkerIdRef.current !== selectedId) {

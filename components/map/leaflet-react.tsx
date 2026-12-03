@@ -303,7 +303,8 @@ export const Marker = forwardRef<L.Marker, MarkerProps>(function Marker(
 
 function useBoundOverlay<T extends L.Tooltip | L.Popup>(
   kind: "tooltip" | "popup",
-  create: (root: HTMLDivElement) => T,
+  create: (root: HTMLDivElement, source: L.Layer) => T,
+  bindPopupAutomatically = true,
 ) {
   const layer = useContext(LayerContext);
   const [root] = useState<HTMLDivElement | null>(() =>
@@ -314,16 +315,19 @@ function useBoundOverlay<T extends L.Tooltip | L.Popup>(
 
   useEffect(() => {
     if (!layer || !root) return;
-    const instance = createRef.current(root);
+    const instance = createRef.current(root, layer);
     if (kind === "tooltip") layer.bindTooltip(instance as L.Tooltip);
-    else layer.bindPopup(instance as L.Popup);
+    else if (bindPopupAutomatically) layer.bindPopup(instance as L.Popup);
     setOverlay(instance);
 
     return () => {
       if (kind === "tooltip" && layer.getTooltip() === instance) layer.unbindTooltip();
-      if (kind === "popup" && layer.getPopup() === instance) layer.unbindPopup();
+      if (kind === "popup") {
+        if (bindPopupAutomatically && layer.getPopup() === instance) layer.unbindPopup();
+        if (!bindPopupAutomatically) instance.remove();
+      }
     };
-  }, [kind, layer, root]);
+  }, [bindPopupAutomatically, kind, layer, root]);
 
   return { overlay, root };
 }
@@ -350,13 +354,18 @@ export function Tooltip({ children, opacity, className, ...options }: TooltipPro
   return root ? createPortal(children, root) : null;
 }
 
-type PopupProps = PopupOptions & { children?: ReactNode };
+type PopupProps = PopupOptions & { children?: ReactNode; manualActivation?: boolean };
 
-export function Popup({ children, ...options }: PopupProps) {
-  const { root } = useBoundOverlay("popup", (contentRoot) =>
-    L.popup(options).setContent(contentRoot),
+export const Popup = forwardRef<L.Popup, PopupProps>(function Popup(
+  { children, manualActivation = false, ...options },
+  forwardedRef,
+) {
+  const { overlay, root } = useBoundOverlay("popup", (contentRoot, source) =>
+    L.popup(options, manualActivation ? source : undefined).setContent(contentRoot),
+    !manualActivation,
   );
+  useImperativeHandle(forwardedRef, () => overlay as L.Popup, [overlay]);
   return root ? createPortal(children, root) : null;
-}
+});
 
 export type { LatLngTuple };

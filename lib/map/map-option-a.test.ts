@@ -54,7 +54,9 @@ test("marker adapter forwards pointer identity/modality before Leaflet click com
   assert.match(markerSource, /compatibilityActivationRef/);
   assert.match(markerSource, /element\.removeEventListener\("pointercancel"/);
   assert.match(markerSource, /lastActivationModalityRef\.current = modality/);
-  assert.match(markerSource, /if \(isSelected\) requestPopupOpen\(true\)/);
+  assert.match(markerSource, /const reopen = isSelected \? \(\) => requestPopupOpen\(true\) : undefined/);
+  assert.match(markerSource, /if \(onMarkerActivate\(item, activationId, modality, reopen\) !== false\) reopen\?\.\(\)/);
+  assert.match(markerSource, /<Popup\s+ref=\{popupRef\}\s+manualActivation/);
   assert.match(markerSource, /if \(fromActivation\) \{[\s\S]{0,120}cancelPopupOpen\(\)/);
 });
 
