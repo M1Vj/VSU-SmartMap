@@ -165,10 +165,10 @@ export function MapSelectionLayer({
     keyboardSelectedMarkerIdRef.current = modality === "keyboard" ? item.id : null;
     const activation: MarkerActivation = { type: "marker", itemId: item.id, activationId, modality };
     // Keyboard already addresses an exact marker. Do not interrupt coordinate
-    // picking, route mode, or reopening the currently selected popup.
+    // picking or route mode. A selected marker can still cover nearby pins.
     if (
       modality !== "keyboard" && !interactionCallbacksRef.current.onMarkerTapOverride &&
-      !navigationOwnsViewport && item.id !== selectedIdRef.current
+      !navigationOwnsViewport
     ) {
       const targets = Array.from(map.getContainer().querySelectorAll<HTMLElement>(
         ".leaflet-marker-icon[data-map-item-id]",
@@ -194,7 +194,9 @@ export function MapSelectionLayer({
   }, []);
   const chooseMarker = useCallback((id: string) => {
     if (!choiceOpenRef.current || !markerChoice?.ids.includes(id)) return;
-    choiceTriggerRef.current = null;
+    // Confirmation moves focus to the chosen marker. Dismissal keeps the
+    // original trigger, so neither path strands focus on a removed button.
+    choiceTriggerRef.current = id;
     closeMarkerChoice();
     interactionGateway.dispatch({ ...markerChoice.activation, itemId: id });
   }, [closeMarkerChoice, interactionGateway, markerChoice]);

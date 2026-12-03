@@ -601,7 +601,9 @@ export const MapMarker = memo(function MapMarker({
           {item.name}
         </Tooltip>
       )}
-      {!onMarkerTapOverride && (
+      {/* Unselected pins must not have a native Leaflet popup to open before
+          selection accepts the activation (for example, while choosing an overlap). */}
+      {isSelected && !onMarkerTapOverride && (
         <Popup
           offset={[0, -20]}
           className="map-popup-card"
