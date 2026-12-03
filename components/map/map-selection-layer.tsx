@@ -6,8 +6,11 @@ import { getViewAfterDeselect, type MapViewState } from "@/lib/map/selection-vie
 import { getMapCameraPolicy } from "@/lib/navigation/map-camera-policy";
 import type { MapItem } from "@/lib/types/map";
 import { MapMarkers } from "./map-markers";
+import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
+import { overlappingMarkerTargetIds } from "@/lib/map/overlapping-marker-targets";
 import { focusConnectedMarker } from "@/lib/map/marker-focus";
-import { createInteractionGateway } from "@/lib/map/interaction-gateway";
+import { createInteractionGateway, type MarkerActivation } from "@/lib/map/interaction-gateway";
 import { shouldHandleMapSelectionEscape } from "@/lib/map/popup-lifecycle";
 import {
   createPointerActivation,
@@ -77,6 +80,17 @@ export function MapSelectionLayer({
   const escapeFocusFrameRef = useRef<number | null>(null);
   const selectedIdRef = useRef(selectedId);
   const onClearSelectionRef = useRef(onClearSelection);
+  const [markerChoice, setMarkerChoice] = useState<{
+    ids: readonly string[];
+    activation: MarkerActivation;
+  } | null>(null);
+  const [confirmedMarkerChoice, setConfirmedMarkerChoice] = useState<{
+    itemId: string;
+    activationId: string;
+  } | null>(null);
+  const choiceTriggerRef = useRef<string | null>(null);
+  const lastChoiceActivationRef = useRef<string | null>(null);
+  const choiceOpenRef = useRef(false);
   const [zoom, setZoom] = useState(() => map.getZoom());
   const interactionCallbacksRef = useRef<InteractionCallbacks>({
     items,
@@ -150,10 +164,58 @@ export function MapSelectionLayer({
     zoom: map.getZoom(),
   }), [map]);
 
-  const handleMarkerActivate = useCallback((item: MapItem, activationId: string, modality: "mouse" | "touch" | "pen" | "keyboard") => {
+  const handleMarkerActivate = useCallback((
+    item: MapItem, activationId: string, modality: MarkerActivation["modality"],
+  ): false | void => {
+    if (lastChoiceActivationRef.current === activationId) return false;
     keyboardSelectedMarkerIdRef.current = modality === "keyboard" ? item.id : null;
-    interactionGateway.dispatch({ type: "marker", itemId: item.id, activationId, modality });
-  }, [interactionGateway]);
+    const activation: MarkerActivation = { type: "marker", itemId: item.id, activationId, modality };
+    // Keyboard already addresses an exact marker. Do not interrupt coordinate
+    // picking or route mode. A selected marker can still cover nearby pins.
+    if (
+      modality !== "keyboard" && !interactionCallbacksRef.current.onMarkerTapOverride &&
+      !navigationOwnsViewport
+    ) {
+      const targets = Array.from(map.getContainer().querySelectorAll<HTMLElement>(
+        ".leaflet-marker-icon[data-map-item-id]",
+      )).flatMap((element) => {
+        const id = element.dataset.mapItemId;
+        if (!id) return [];
+        // The labelled Leaflet wrapper is 300px but has pointer-events:none.
+        // Measure the pin and the label separately, not the transparent area.
+        const parts = element.matches(".vsu-pin-container")
+          ? Array.from(element.querySelectorAll(".vsu-pin-with-label > svg, .vsu-pin-label"))
+          : [element];
+        return parts.map((part) => {
+          const { left, top, right, bottom } = part.getBoundingClientRect();
+          return { id, left, top, right, bottom };
+        });
+      });
+      const ids = overlappingMarkerTargetIds(targets, item.id);
+      if (ids.length > 1) {
+        lastChoiceActivationRef.current = activationId;
+        choiceTriggerRef.current = item.id;
+        choiceOpenRef.current = true;
+        setMarkerChoice({ ids, activation });
+        return false;
+      }
+    }
+    interactionGateway.dispatch(activation);
+  }, [interactionGateway, map, navigationOwnsViewport]);
+
+  const closeMarkerChoice = useCallback(() => {
+    choiceOpenRef.current = false;
+    setMarkerChoice(null);
+  }, []);
+  const chooseMarker = useCallback((id: string) => {
+    if (!choiceOpenRef.current || !markerChoice?.ids.includes(id)) return;
+    // Confirmation moves focus to the chosen marker. Dismissal keeps the
+    // original trigger, so neither path strands focus on a removed button.
+    choiceTriggerRef.current = id;
+    closeMarkerChoice();
+    setConfirmedMarkerChoice({ itemId: id, activationId: markerChoice.activation.activationId });
+    interactionGateway.dispatch({ ...markerChoice.activation, itemId: id });
+  }, [closeMarkerChoice, interactionGateway, markerChoice]);
   useEffect(() => {
     if (keyboardSelectedMarkerIdRef.current !== selectedId) {
       keyboardSelectedMarkerIdRef.current = null;
@@ -327,7 +389,7 @@ export function MapSelectionLayer({
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       const currentSelectedId = selectedIdRef.current;
-      if (!currentSelectedId) return;
+      if (!currentSelectedId || choiceOpenRef.current) return;
       if (shouldHandleMapSelectionEscape(event)) {
         const keyboardMarkerId = keyboardSelectedMarkerIdRef.current;
         const restoreMarkerId = keyboardMarkerId === currentSelectedId ? currentSelectedId : null;
@@ -397,18 +459,54 @@ export function MapSelectionLayer({
     }
   }, [selectedId, items, map, flyZoom, getCurrentView, navigationOwnsViewport]);
 
+  const choiceItems = markerChoice
+    ? markerChoice.ids.flatMap((id) => items.filter((item) => item.id === id))
+    : [];
+
   return (
-    <MapMarkers
-      items={items}
-      selectedId={selectedId}
-      routeDestinationId={routeDestinationId}
-      minimizeNonDestinationMarkers={minimizeNonDestinationMarkers}
-      zoom={zoom}
+    <>
+      <MapMarkers
+        items={items}
+        selectedId={selectedId}
+        confirmedMarkerChoice={confirmedMarkerChoice}
+        routeDestinationId={routeDestinationId}
+        minimizeNonDestinationMarkers={minimizeNonDestinationMarkers}
+        zoom={zoom}
         onSelect={handleMarkerSelect}
         onMarkerActivate={handleMarkerActivate}
         onMarkerTapOverride={onMarkerTapOverride}
         onDeselect={handleMarkerDeselect}
         onDirections={handleMarkerDirections}
-    />
+      />
+      <Dialog open={markerChoice !== null} onOpenChange={(open) => {
+        if (!open) closeMarkerChoice();
+      }}>
+        <DialogContent
+          className="max-h-[85dvh] w-[calc(100%-2rem)] max-w-sm overflow-y-auto"
+          onCloseAutoFocus={(event) => {
+            event.preventDefault();
+            const id = choiceTriggerRef.current;
+            choiceTriggerRef.current = null;
+            if (id) focusConnectedMarker(
+              map.getContainer().querySelectorAll<HTMLElement>(".leaflet-marker-icon[data-map-item-id]"),
+              id,
+            );
+          }}
+        >
+          <DialogTitle>Choose a map location</DialogTitle>
+          <DialogDescription>These map pins overlap. Select the location you want to open.</DialogDescription>
+          <div className="grid gap-2">
+            {choiceItems.map((item) => (
+              <Button key={item.id} type="button" variant="outline"
+                className="min-h-11 justify-start whitespace-normal text-left"
+                onClick={() => chooseMarker(item.id)}
+              >
+                {item.name}{item.kind !== "boarding_house" && item.code ? ` (${item.code})` : ""}
+              </Button>
+            ))}
+          </div>
+        </DialogContent>
+      </Dialog>
+    </>
   );
 }

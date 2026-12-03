@@ -2,17 +2,18 @@
 
 import { memo } from "react";
 import type { MapItem } from "@/lib/types/map";
-import { MapMarker } from "./map-marker";
+import { MapMarker, type MapMarkerActivationHandler } from "./map-marker";
 
 type MapMarkersProps = {
   items: readonly MapItem[];
   selectedId?: string | null;
+  confirmedMarkerChoice?: { itemId: string; activationId: string } | null;
   routeDestinationId?: string | null;
   minimizeNonDestinationMarkers?: boolean;
   zoom: number;
   onSelect?: (item: MapItem) => void;
   onMarkerTapOverride?: (item: MapItem) => void;
-  onMarkerActivate?: (item: MapItem, activationId: string, modality: "mouse" | "touch" | "pen" | "keyboard") => void;
+  onMarkerActivate?: MapMarkerActivationHandler;
   onDeselect?: () => void;
   onDirections?: (item: MapItem) => number | null;
 };
@@ -20,6 +21,7 @@ type MapMarkersProps = {
 export const MapMarkers = memo(function MapMarkers({
   items,
   selectedId,
+  confirmedMarkerChoice,
   routeDestinationId,
   minimizeNonDestinationMarkers = false,
   zoom,
@@ -41,6 +43,7 @@ export const MapMarkers = memo(function MapMarkers({
           onDeselect={onDeselect}
           onDirections={onDirections}
           isSelected={item.id === selectedId}
+          confirmedChoiceId={confirmedMarkerChoice?.itemId === item.id ? confirmedMarkerChoice.activationId : undefined}
           isRouteDestination={item.id === routeDestinationId}
           forceMinimized={minimizeNonDestinationMarkers && item.id !== routeDestinationId}
           zoom={zoom}
