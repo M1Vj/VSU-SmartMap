@@ -137,7 +137,7 @@ export function CourseDialog({
   saving: boolean;
   onFacilityQueryChange: (query: string) => void;
   onClose: () => void;
-  onSave: (value: unknown) => Promise<void>;
+  onSave: (value: unknown) => Promise<"saved" | "superseded">;
 }) {
   const form = useForm<CourseForm>({ defaultValues: defaults(course) });
   const meetings = useFieldArray({ control: form.control, name: "meetings" });
@@ -209,7 +209,7 @@ export function CourseDialog({
     }
 
     try {
-      await onSave({
+      const outcome = await onSave({
         ...(course ?? {}),
         code: value.code,
         title: value.title,
@@ -240,7 +240,7 @@ export function CourseDialog({
           };
         }),
       });
-      setErrorSummary("");
+      if (outcome === "saved") setErrorSummary("");
     } catch (error) {
       if (error instanceof ScheduleValidationError) {
         Object.entries(

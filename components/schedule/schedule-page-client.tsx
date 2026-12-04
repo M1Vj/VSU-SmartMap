@@ -201,22 +201,21 @@ export function SchedulePageClient() {
       )
     ) {
       toast.error("The account changed. Reopen the schedule action and try again.");
-      return;
+      return "superseded" as const;
     }
     setBusy(true);
     try {
       await scheduleRepository.put(value);
-      if (
-        operation !== actionGeneration.current ||
-        origin !== currentScopeRef.current
-      ) return;
+      if (operation !== actionGeneration.current || origin !== currentScopeRef.current) return "superseded" as const;
       toast.success(
         scheduleAccount.scope === "guest"
           ? editing.course ? "Course updated on this device" : "Course added on this device"
           : "Saved on this device; sync queued",
       );
       setEditing(undefined);
+      return "saved" as const;
     } catch (error) {
+      if (operation !== actionGeneration.current || origin !== currentScopeRef.current) return "superseded" as const;
       toast.error(error instanceof Error ? error.message : "Unable to save the course.");
       throw error;
     } finally {
