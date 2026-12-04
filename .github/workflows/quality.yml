@@ -58,8 +58,55 @@ jobs:
           node-version: 22
           package-manager-cache: false
       - run: npm ci
+      - name: Select a PostgreSQL port outside the runner's automatic range
+        run: |
+          python3 - <<'PYTHON'
+          import errno
+          import os
+          import random
+          import socket
+          from pathlib import Path
+
+          kernel = Path("/proc/sys/net/ipv4")
+          low, high = map(int, (kernel / "ip_local_port_range").read_text().split())
+          if not 1 <= low <= high <= 65535:
+              raise SystemExit("Invalid runner local port range")
+
+          reserved = set(range(57320, 57328))
+          for span in (kernel / "ip_local_reserved_ports").read_text().strip().split(","):
+              if span:
+                  start, _, end = span.partition("-")
+                  reserved.update(range(int(start), int(end or start) + 1))
+
+          eligible = [port for port in range(20000, 65536)
+                      if not low <= port <= high and port not in reserved]
+          seed = f"{os.environ['GITHUB_RUN_ID']}:{os.environ['GITHUB_RUN_ATTEMPT']}"
+          for port in random.Random(seed).sample(eligible, min(32, len(eligible))):
+              try:
+                  with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                      probe.bind(("0.0.0.0", port))
+              except OSError as error:
+                  if error.errno != errno.EADDRINUSE:
+                      raise
+                  continue
+              break
+          else:
+              raise SystemExit("No bindable CI database port found outside the automatic range")
+
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_file:
+              env_file.write(f"SUPABASE_DB_PORT={port}\n")
+          print(f"Selected CI PostgreSQL port {port}; automatic range {low}-{high}")
+          PYTHON
       - run: npm run db:start
       - run: npm run db:reset
+      - name: Verify PostgreSQL retained its CI port after reset
+        run: |
+          published="$(docker port supabase_db_vsu-smartmap 5432/tcp)"
+          actual_port="$(printf '%s\n' "$published" | sed 's/.*://' | sort -u)"
+          if [ "$actual_port" != "$SUPABASE_DB_PORT" ]; then
+            echo "Supabase did not retain the selected CI PostgreSQL port" >&2
+            exit 1
+          fi
       - run: node tools/dev/bootstrap-local.mjs --skip-env-file
       - run: NAVIGATION_DB_INTEGRATION=1 node --experimental-test-module-mocks --import tsx --test lib/supabase/queries/navigation-db.integration.test.ts
       - run: npm run qa:rls
