@@ -7,7 +7,9 @@ export default function robots(): MetadataRoute.Robots {
     rules: {
       userAgent: "*",
       allow: "/",
-      disallow: ["/admin/", "/owner/", "/api/", "/offline", "/geo-debug"],
+      // Keep /geo-debug crawlable so search engines can fetch the page and
+      // observe its `noindex, nofollow` directive instead of blocking it here.
+      disallow: ["/admin/", "/owner/", "/api/", "/offline"],
     },
     sitemap: `${siteUrl}/sitemap.xml`,
   };
