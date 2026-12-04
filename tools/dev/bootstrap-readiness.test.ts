@@ -2,9 +2,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  DEFAULT_BOOTSTRAP_RETRY_OPTIONS,
   formatBootstrapError,
   isRetryableSupabaseError,
   retrySupabaseOperation,
+  waitForSupabaseAuthReady,
 } from "./bootstrap-readiness.mjs";
 
 function makeError(
@@ -149,6 +151,7 @@ test("retrySupabaseOperation recovers after transient 502 AuthRetryableFetchErro
     {
       maxAttempts: 5,
       delayMs: 100,
+      backoffFactor: 1,
       sleep: async (ms) => {
         sleeps.push(ms);
       },
@@ -219,6 +222,7 @@ test("retrySupabaseOperation throws last error after exhausting maxAttempts", as
         {
           maxAttempts: 3,
           delayMs: 50,
+          backoffFactor: 1,
           sleep: async (ms) => {
             sleeps.push(ms);
           },
@@ -506,7 +510,7 @@ test("isRetryableSupabaseError and formatBootstrapError handle non-empty, top-le
   assert.equal(formatBootstrapError(cyclic), "AggregateError: cyclic");
 });
 
-test("retrySupabaseOperation guards against non-finite maxAttempts", async () => {
+test("retrySupabaseOperation guards against non-finite maxAttempts and malformed numeric options", async () => {
   let calls = 0;
   const result = await retrySupabaseOperation(
     "nan-attempts",
@@ -518,4 +522,317 @@ test("retrySupabaseOperation guards against non-finite maxAttempts", async () =>
   );
   assert.equal(result, "ok");
   assert.equal(calls, 1);
+
+  let budgetCalls = 0;
+  const budgetErr = makeError("{}", { name: "AuthRetryableFetchError", status: 502 });
+  await assert.rejects(
+    () =>
+      retrySupabaseOperation(
+        "nan-budget",
+        async () => {
+          budgetCalls += 1;
+          throw budgetErr;
+        },
+        {
+          maxAttempts: 5,
+          maxElapsedMs: Number.NaN,
+          delayMs: -10,
+          backoffFactor: 0.5,
+          sleep: async () => {
+            throw new Error("should not sleep with invalid zero budget");
+          },
+        },
+      ),
+    (err) => err === budgetErr,
+  );
+  assert.equal(budgetCalls, 1);
+});
+
+test("retrySupabaseOperation recovers from extended cold-CI 502 {} window with bounded exponential backoff", async () => {
+  let virtualNow = 0;
+  let calls = 0;
+  const sleeps: number[] = [];
+  const reportedDelays: number[] = [];
+
+  // Simulate GoTrue returning 502 {} for 14 attempts (~22s virtual elapsed),
+  // well beyond the legacy 9.5s fixed budget, then succeeding on attempt 15.
+  const result = await retrySupabaseOperation(
+    "ensureUser(admin@smartmap.example)",
+    async () => {
+      calls += 1;
+      if (calls < 15) {
+        throw makeError("{}", {
+          name: "AuthRetryableFetchError",
+          status: 502,
+        });
+      }
+      return "ready";
+    },
+    {
+      now: () => virtualNow,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+        virtualNow += ms;
+      },
+      onRetry: (_label, _attempt, _maxAttempts, _error, nextDelayMs) => {
+        reportedDelays.push(nextDelayMs);
+      },
+    },
+  );
+
+  assert.equal(result, "ready");
+  assert.equal(calls, 15);
+  assert.deepEqual(reportedDelays, sleeps);
+  assert.deepEqual(sleeps.slice(0, 6), [500, 750, 1125, 1688, 2000, 2000]);
+  assert.ok(
+    sleeps.every((ms) => ms <= DEFAULT_BOOTSTRAP_RETRY_OPTIONS.maxDelayMs),
+    "backoff delay must never exceed maxDelayMs",
+  );
+  assert.ok(virtualNow > 9_500, "recovery should succeed past the legacy 9.5s window");
+  assert.ok(
+    virtualNow <= DEFAULT_BOOTSTRAP_RETRY_OPTIONS.maxElapsedMs,
+    "recovery must remain within default maxElapsedMs budget",
+  );
+});
+
+test("retrySupabaseOperation stops cleanly at bounded maxElapsedMs timeout", async () => {
+  let virtualNow = 0;
+  let calls = 0;
+  const sleeps: number[] = [];
+  const lastErr = makeError("{}", {
+    name: "AuthRetryableFetchError",
+    status: 502,
+  });
+
+  await assert.rejects(
+    () =>
+      retrySupabaseOperation(
+        "ensureUser(admin@smartmap.example)",
+        async () => {
+          calls += 1;
+          throw lastErr;
+        },
+        {
+          now: () => virtualNow,
+          sleep: async (ms) => {
+            sleeps.push(ms);
+            virtualNow += ms;
+          },
+        },
+      ),
+    (err) => err === lastErr,
+  );
+
+  assert.equal(virtualNow, DEFAULT_BOOTSTRAP_RETRY_OPTIONS.maxElapsedMs);
+  assert.equal(calls, sleeps.length + 1);
+  assert.ok(calls < DEFAULT_BOOTSTRAP_RETRY_OPTIONS.maxAttempts);
+  assert.ok(sleeps.at(-1)! <= DEFAULT_BOOTSTRAP_RETRY_OPTIONS.maxDelayMs);
+});
+
+test("waitForSupabaseAuthReady probes /auth/v1/health with apikey header and succeeds immediately on 200", async () => {
+  const seenRequests: Array<{ url: string; init: RequestInit | undefined }> = [];
+  let cancelled = false;
+
+  await waitForSupabaseAuthReady("http://127.0.0.1:57321/", {
+    apiKey: "sb_publishable_local_test_key_1234",
+    fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
+      seenRequests.push({ url: String(url), init });
+      return {
+        ok: true,
+        status: 200,
+        body: {
+          async cancel() {
+            cancelled = true;
+          },
+        },
+      } as unknown as Response;
+    }) as typeof fetch,
+    sleep: async () => {
+      throw new Error("should not sleep when first health probe succeeds");
+    },
+  });
+
+  assert.equal(seenRequests.length, 1);
+  assert.equal(seenRequests[0]?.url, "http://127.0.0.1:57321/auth/v1/health");
+  assert.equal(seenRequests[0]?.init?.method, "GET");
+  const headers = seenRequests[0]?.init?.headers as Record<string, string>;
+  assert.equal(headers.apikey, "sb_publishable_local_test_key_1234");
+  assert.equal(headers.Accept, "application/json");
+  assert.equal(cancelled, true);
+});
+
+test("waitForSupabaseAuthReady recovers from cold-CI 502 {}, 503, and network ECONNREFUSED errors", async () => {
+  let virtualNow = 0;
+  let attempts = 0;
+  const sleeps: number[] = [];
+  const retryLogs: string[] = [];
+
+  await waitForSupabaseAuthReady("http://127.0.0.1:57321", {
+    apiKey: "sb_publishable_local_test_key_5678",
+    now: () => virtualNow,
+    sleep: async (ms) => {
+      sleeps.push(ms);
+      virtualNow += ms;
+    },
+    onRetry: (label, attempt, maxAttempts, error, nextDelayMs) => {
+      retryLogs.push(
+        `${label} #${attempt}/${maxAttempts} (+${nextDelayMs}ms): ${formatBootstrapError(error)}`,
+      );
+    },
+    fetchImpl: (async () => {
+      attempts += 1;
+      if (attempts === 1) {
+        throw Object.assign(new TypeError("fetch failed"), {
+          cause: { code: "ECONNREFUSED", message: "connect ECONNREFUSED 127.0.0.1:57321" },
+        });
+      }
+      if (attempts <= 8) {
+        return {
+          ok: false,
+          status: 502,
+          async text() {
+            return "{}";
+          },
+        } as unknown as Response;
+      }
+      if (attempts === 9) {
+        return {
+          ok: false,
+          status: 503,
+          async text() {
+            return "Service Unavailable";
+          },
+        } as unknown as Response;
+      }
+      return {
+        ok: true,
+        status: 200,
+        async text() {
+          return '{"name":"GoTrue"}';
+        },
+      } as unknown as Response;
+    }) as typeof fetch,
+  });
+
+  assert.equal(attempts, 10);
+  assert.equal(sleeps.length, 9);
+  assert.deepEqual(sleeps.slice(0, 5), [500, 750, 1125, 1688, 2000]);
+  assert.match(retryLogs[0] ?? "", /ECONNREFUSED/);
+  assert.match(
+    retryLogs[1] ?? "",
+    /AuthHealthCheckError \(status=502\): \(empty JSON response "\{\}"\)/,
+  );
+  assert.match(retryLogs[8] ?? "", /AuthHealthCheckError \(status=503\): Service Unavailable/);
+});
+
+test("waitForSupabaseAuthReady fails fast on 401/403, bounds persistent 502 timeout, and redacts secrets", async () => {
+  const jwt =
+    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJyb2xlIjoic2VydmljZV9yb2xlIn0.signature12345";
+  let authCalls = 0;
+
+  let caught401: unknown;
+  try {
+    await waitForSupabaseAuthReady("http://127.0.0.1:57321", {
+      apiKey: "sb_secret_never_leak_me_9999",
+      fetchImpl: (async () => {
+        authCalls += 1;
+        return {
+          ok: false,
+          status: 401,
+          async text() {
+            return `Unauthorized: Authorization: Bearer ${jwt} apikey=sb_secret_never_leak_me_9999 password=LocalSmartMap123!`;
+          },
+        } as unknown as Response;
+      }) as typeof fetch,
+      sleep: async () => {
+        throw new Error("must not retry permanent 401");
+      },
+    });
+  } catch (error) {
+    caught401 = error;
+  }
+
+  assert.equal(authCalls, 1);
+  assert.ok(caught401 instanceof Error);
+  const rawMessage = caught401.message;
+  const formatted = formatBootstrapError(caught401);
+  for (const output of [rawMessage, formatted]) {
+    assert.equal(output.includes(jwt), false, "must redact JWT");
+    assert.equal(output.includes("sb_secret_never_leak_me_9999"), false, "must redact apikey");
+    assert.equal(output.includes("LocalSmartMap123!"), false, "must redact password");
+    assert.match(output, /\[REDACTED/);
+  }
+
+  let virtualNow = 0;
+  let boundedCalls = 0;
+  await assert.rejects(
+    () =>
+      waitForSupabaseAuthReady("http://127.0.0.1:57321", {
+        maxElapsedMs: 3_000,
+        now: () => virtualNow,
+        sleep: async (ms) => {
+          virtualNow += ms;
+        },
+        fetchImpl: (async () => {
+          boundedCalls += 1;
+          return {
+            ok: false,
+            status: 502,
+            async text() {
+              return "{}";
+            },
+          } as unknown as Response;
+        }) as typeof fetch,
+      }),
+    (err: unknown) => {
+      assert.match(
+        formatBootstrapError(err),
+        /AuthHealthCheckError \(status=502\): \(empty JSON response "\{\}"\)/,
+      );
+      return true;
+    },
+  );
+  assert.equal(virtualNow, 3_000);
+  assert.ok(boundedCalls >= 4);
+});
+
+test("waitForSupabaseAuthReady retries per-request timeouts and rejects invalid or credentialed URLs", async () => {
+  let probeCalls = 0;
+  await waitForSupabaseAuthReady("http://127.0.0.1:57321", {
+    requestTimeoutMs: 15,
+    delayMs: 1,
+    backoffFactor: 1,
+    maxAttempts: 3,
+    sleep: async () => {},
+    fetchImpl: ((_url: string | URL | Request, init?: RequestInit) => {
+      probeCalls += 1;
+      if (probeCalls === 1) {
+        return new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            reject(new DOMException("Aborted", "AbortError"));
+          });
+        });
+      }
+      return Promise.resolve({ ok: true, status: 200 } as Response);
+    }) as typeof fetch,
+  });
+  assert.equal(probeCalls, 2);
+
+  await assert.rejects(
+    () => waitForSupabaseAuthReady("not-a-url"),
+    /Invalid Supabase base URL/,
+  );
+  await assert.rejects(
+    () => waitForSupabaseAuthReady("file:///etc/passwd"),
+    /requires an http\(s\) base URL/,
+  );
+  await assert.rejects(
+    () => waitForSupabaseAuthReady("http://admin:SuperSecretPass@127.0.0.1:57321"),
+    (err: unknown) => {
+      assert.ok(err instanceof Error);
+      assert.match(err.message, /must not embed credentials/);
+      assert.equal(err.message.includes("SuperSecretPass"), false);
+      return true;
+    },
+  );
 });

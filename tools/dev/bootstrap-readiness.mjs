@@ -356,25 +356,159 @@ function defaultSleep(ms) {
 }
 
 /**
+ * @returns {number}
+ */
+function defaultNow() {
+  return Date.now();
+}
+
+export const DEFAULT_BOOTSTRAP_RETRY_OPTIONS = Object.freeze({
+  maxAttempts: 30,
+  delayMs: 500,
+  maxDelayMs: 2_000,
+  backoffFactor: 1.5,
+  maxElapsedMs: 45_000,
+});
+
+export const DEFAULT_AUTH_HEALTH_TIMEOUT_MS = 5_000;
+
+/**
+ * @param {number | undefined} value
+ * @param {number} fallback
+ * @param {number} [min]
+ * @returns {number}
+ */
+function sanitizeNonNegativeInt(value, fallback, min = 0) {
+  if (value === undefined) {
+    return fallback;
+  }
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return min;
+  }
+  return Math.max(min, Math.trunc(value));
+}
+
+/**
+ * @param {number | undefined} value
+ * @param {number} fallback
+ * @returns {number}
+ */
+function sanitizeBackoffFactor(value, fallback) {
+  if (value === undefined) {
+    return fallback;
+  }
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 1) {
+    return 1;
+  }
+  return value;
+}
+
+/**
+ * Computes the bounded backoff delay for the given 1-based failed attempt.
+ * @param {number} attempt
+ * @param {number} baseDelayMs
+ * @param {number} maxDelayMs
+ * @param {number} backoffFactor
+ * @returns {number}
+ */
+function computeRetryDelayMs(attempt, baseDelayMs, maxDelayMs, backoffFactor) {
+  if (baseDelayMs === 0) {
+    return 0;
+  }
+  const scaled = baseDelayMs * backoffFactor ** (attempt - 1);
+  if (!Number.isFinite(scaled)) {
+    return maxDelayMs;
+  }
+  return Math.min(maxDelayMs, Math.round(scaled));
+}
+
+/**
+ * @param {string} baseUrl
+ * @returns {string}
+ */
+function buildAuthHealthUrl(baseUrl) {
+  let parsed;
+  try {
+    parsed = new URL(baseUrl);
+  } catch {
+    throw new Error("Invalid Supabase base URL for auth health probe.");
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error("Supabase auth health probe requires an http(s) base URL.");
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("Supabase auth health probe URL must not embed credentials.");
+  }
+  const normalizedPath = parsed.pathname.replace(/\/+$/, "");
+  parsed.pathname = `${normalizedPath}/auth/v1/health`;
+  parsed.search = "";
+  parsed.hash = "";
+  return parsed.toString();
+}
+
+/**
  * @template T
  * @param {string} label
  * @param {() => Promise<T>} operation
  * @param {{
  *   maxAttempts?: number;
  *   delayMs?: number;
+ *   maxDelayMs?: number;
+ *   backoffFactor?: number;
+ *   maxElapsedMs?: number;
  *   sleep?: (ms: number) => Promise<void>;
- *   onRetry?: (label: string, attempt: number, maxAttempts: number, error: unknown) => void;
+ *   now?: () => number;
+ *   onRetry?: (
+ *     label: string,
+ *     attempt: number,
+ *     maxAttempts: number,
+ *     error: unknown,
+ *     nextDelayMs: number,
+ *   ) => void;
  * }} [options]
  * @returns {Promise<T>}
  */
 export async function retrySupabaseOperation(
   label,
   operation,
-  { maxAttempts = 20, delayMs = 500, sleep = defaultSleep, onRetry = undefined } = {},
+  {
+    maxAttempts = DEFAULT_BOOTSTRAP_RETRY_OPTIONS.maxAttempts,
+    delayMs = DEFAULT_BOOTSTRAP_RETRY_OPTIONS.delayMs,
+    maxDelayMs = undefined,
+    backoffFactor = DEFAULT_BOOTSTRAP_RETRY_OPTIONS.backoffFactor,
+    maxElapsedMs = DEFAULT_BOOTSTRAP_RETRY_OPTIONS.maxElapsedMs,
+    sleep = defaultSleep,
+    now = defaultNow,
+    onRetry = undefined,
+  } = {},
 ) {
-  const attempts = Number.isFinite(maxAttempts)
-    ? Math.max(1, Math.trunc(maxAttempts))
-    : 1;
+  const attempts = sanitizeNonNegativeInt(
+    maxAttempts,
+    DEFAULT_BOOTSTRAP_RETRY_OPTIONS.maxAttempts,
+    1,
+  );
+  const baseDelayMs = sanitizeNonNegativeInt(
+    delayMs,
+    DEFAULT_BOOTSTRAP_RETRY_OPTIONS.delayMs,
+    0,
+  );
+  const factor = sanitizeBackoffFactor(
+    backoffFactor,
+    DEFAULT_BOOTSTRAP_RETRY_OPTIONS.backoffFactor,
+  );
+  const defaultCap = Math.max(baseDelayMs, DEFAULT_BOOTSTRAP_RETRY_OPTIONS.maxDelayMs);
+  const capDelayMs =
+    maxDelayMs === undefined
+      ? defaultCap
+      : Math.max(baseDelayMs, sanitizeNonNegativeInt(maxDelayMs, defaultCap, 0));
+  const budgetMs = sanitizeNonNegativeInt(
+    maxElapsedMs,
+    DEFAULT_BOOTSTRAP_RETRY_OPTIONS.maxElapsedMs,
+    0,
+  );
+
+  const startedAt = now();
+
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
     try {
       return await operation();
@@ -382,10 +516,158 @@ export async function retrySupabaseOperation(
       if (attempt >= attempts || !isRetryableSupabaseError(error)) {
         throw error;
       }
-      onRetry?.(label, attempt, attempts, error);
-      await sleep(delayMs);
+
+      const elapsedMs = Math.max(0, now() - startedAt);
+      const remainingMs = budgetMs - elapsedMs;
+      if (remainingMs <= 0) {
+        throw error;
+      }
+
+      const nextDelayMs = Math.min(
+        computeRetryDelayMs(attempt, baseDelayMs, capDelayMs, factor),
+        remainingMs,
+      );
+      onRetry?.(label, attempt, attempts, error, nextDelayMs);
+      await sleep(nextDelayMs);
     }
   }
 
   throw new Error(`Retry loop for ${label} exited unexpectedly.`);
+}
+
+/**
+ * Probes Supabase Auth (`/auth/v1/health`) with bounded backoff until it
+ * responds 2xx, preventing cold post-reset 502s from exhausting admin user
+ * bootstrap steps. Fails fast on permanent 4xx errors and redacts any secrets
+ * echoed in error bodies.
+ * @param {string} baseUrl
+ * @param {{
+ *   apiKey?: string;
+ *   fetchImpl?: typeof fetch;
+ *   requestTimeoutMs?: number;
+ *   maxAttempts?: number;
+ *   delayMs?: number;
+ *   maxDelayMs?: number;
+ *   backoffFactor?: number;
+ *   maxElapsedMs?: number;
+ *   sleep?: (ms: number) => Promise<void>;
+ *   now?: () => number;
+ *   onRetry?: (
+ *     label: string,
+ *     attempt: number,
+ *     maxAttempts: number,
+ *     error: unknown,
+ *     nextDelayMs: number,
+ *   ) => void;
+ * }} [options]
+ * @returns {Promise<void>}
+ */
+export async function waitForSupabaseAuthReady(
+  baseUrl,
+  {
+    apiKey = undefined,
+    fetchImpl = globalThis.fetch,
+    requestTimeoutMs = DEFAULT_AUTH_HEALTH_TIMEOUT_MS,
+    maxAttempts = DEFAULT_BOOTSTRAP_RETRY_OPTIONS.maxAttempts,
+    delayMs = DEFAULT_BOOTSTRAP_RETRY_OPTIONS.delayMs,
+    maxDelayMs = undefined,
+    backoffFactor = DEFAULT_BOOTSTRAP_RETRY_OPTIONS.backoffFactor,
+    maxElapsedMs = DEFAULT_BOOTSTRAP_RETRY_OPTIONS.maxElapsedMs,
+    sleep = defaultSleep,
+    now = defaultNow,
+    onRetry = undefined,
+  } = {},
+) {
+  const healthUrl = buildAuthHealthUrl(baseUrl);
+  if (typeof fetchImpl !== "function") {
+    throw new Error("Fetch API is unavailable for Supabase auth health probe.");
+  }
+
+  const perRequestTimeoutMs =
+    typeof requestTimeoutMs === "number" &&
+    Number.isFinite(requestTimeoutMs) &&
+    requestTimeoutMs > 0
+      ? Math.max(1, Math.trunc(requestTimeoutMs))
+      : DEFAULT_AUTH_HEALTH_TIMEOUT_MS;
+  const budgetMs = sanitizeNonNegativeInt(
+    maxElapsedMs,
+    DEFAULT_BOOTSTRAP_RETRY_OPTIONS.maxElapsedMs,
+    0,
+  );
+  const startedAt = now();
+
+  /** @type {Record<string, string>} */
+  const headers = { Accept: "application/json" };
+  if (typeof apiKey === "string" && apiKey.trim()) {
+    headers.apikey = apiKey.trim();
+  }
+
+  await retrySupabaseOperation(
+    "auth health (/auth/v1/health)",
+    async () => {
+      const elapsedMs = Math.max(0, now() - startedAt);
+      const remainingMs = budgetMs - elapsedMs;
+      const effectiveTimeoutMs =
+        budgetMs > 0
+          ? Math.max(1, Math.min(perRequestTimeoutMs, remainingMs > 0 ? remainingMs : 1))
+          : perRequestTimeoutMs;
+
+      const controller = new AbortController();
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, effectiveTimeoutMs);
+
+      try {
+        const response = await fetchImpl(healthUrl, {
+          method: "GET",
+          headers,
+          signal: controller.signal,
+        });
+
+        if (response.ok) {
+          if (typeof response.body?.cancel === "function") {
+            await response.body.cancel().catch(() => {});
+          }
+          return;
+        }
+
+        const rawBody =
+          typeof response.text === "function"
+            ? (await response.text().catch(() => "")).trim().slice(0, 4096)
+            : "";
+        const sanitizedBody = rawBody ? redactSecrets(rawBody).slice(0, 512) : "";
+        const errorMessage = sanitizedBody || `HTTP ${response.status}`;
+
+        throw Object.assign(new Error(errorMessage), {
+          name: "AuthHealthCheckError",
+          status: response.status,
+        });
+      } catch (error) {
+        if (timedOut) {
+          throw Object.assign(
+            new Error(`Auth health probe timed out after ${effectiveTimeoutMs}ms`),
+            {
+              name: "AuthHealthTimeoutError",
+              code: "ETIMEDOUT",
+            },
+          );
+        }
+        throw error;
+      } finally {
+        clearTimeout(timer);
+      }
+    },
+    {
+      maxAttempts,
+      delayMs,
+      maxDelayMs,
+      backoffFactor,
+      maxElapsedMs,
+      sleep,
+      now,
+      onRetry,
+    },
+  );
 }
