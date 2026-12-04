@@ -34,6 +34,7 @@ function requireExternalRoute(
 interface NavigationRouteDependencies {
   isInside: (point: Point) => boolean;
   findGate: (outside: Point, inside: Point) => MapNode;
+  findGates?: (outside: Point, inside: Point, direction: "enter" | "exit") => readonly MapNode[];
   buildInternalRoute: (
     from: Point,
     to: Point,
@@ -79,33 +80,61 @@ export async function resolveNavigationRoute({
       result = requireExternalRoute(externalRoute, start, end);
     }
   } else if (!startInside && endInside) {
-    const gate = dependencies.findGate(start, end);
-    const internalRoute = await dependencies.buildInternalRoute(gate, end, destinationId, signal);
-    throwIfAborted(signal);
-    const externalRoute = await dependencies.externalPath(start, gate, mode, signal);
-    throwIfAborted(signal);
-    if (!internalRoute) {
-      throw new Error("External routing provider could not resolve this route.");
+    const gates = dependencies.findGates
+      ? dependencies.findGates(start, end, "enter")
+      : [dependencies.findGate(start, end)];
+
+    let selectedGate: MapNode | null = null;
+    let internalRoute: PathResult | null = null;
+    for (const candidateGate of gates) {
+      const candidateInternal = await dependencies.buildInternalRoute(candidateGate, end, destinationId, signal);
+      throwIfAborted(signal);
+      if (candidateInternal) {
+        selectedGate = candidateGate;
+        internalRoute = candidateInternal;
+        break;
+      }
     }
+
+    if (!selectedGate || !internalRoute) {
+      throw new Error("Could not find an open campus path from an available campus gate to this destination.");
+    }
+
+    const externalRoute = await dependencies.externalPath(start, selectedGate, mode, signal);
+    throwIfAborted(signal);
     result = dependencies.mergeAtGate(
-      requireExternalRoute(externalRoute, start, gate).path,
-      gate,
+      requireExternalRoute(externalRoute, start, selectedGate).path,
+      selectedGate,
       internalRoute.path,
       mode,
     );
   } else if (startInside && !endInside) {
-    const gate = dependencies.findGate(end, start);
-    const internalRoute = await dependencies.buildInternalRoute(start, gate, undefined, signal);
-    throwIfAborted(signal);
-    const externalRoute = await dependencies.externalPath(gate, end, mode, signal);
-    throwIfAborted(signal);
-    if (!internalRoute) {
-      throw new Error("External routing provider could not resolve this route.");
+    const gates = dependencies.findGates
+      ? dependencies.findGates(end, start, "exit")
+      : [dependencies.findGate(end, start)];
+
+    let selectedGate: MapNode | null = null;
+    let internalRoute: PathResult | null = null;
+    for (const candidateGate of gates) {
+      const candidateInternal = await dependencies.buildInternalRoute(start, candidateGate, undefined, signal);
+      throwIfAborted(signal);
+      if (candidateInternal) {
+        selectedGate = candidateGate;
+        internalRoute = candidateInternal;
+        break;
+      }
     }
+
+    if (!selectedGate || !internalRoute) {
+      throw new Error("Could not find an open campus path from your starting point to an available campus gate.");
+    }
+
+    const externalRoute = await dependencies.externalPath(selectedGate, end, mode, signal);
+    throwIfAborted(signal);
     result = dependencies.mergeAtGate(
       internalRoute.path,
-      gate,
-      requireExternalRoute(externalRoute, gate, end).path,
+      selectedGate,
+      requireExternalRoute(externalRoute, selectedGate, end).path,
       mode,
     );
   } else {

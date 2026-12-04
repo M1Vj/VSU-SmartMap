@@ -1,7 +1,14 @@
-import { calculateTime, getDistance } from "@/lib/pathfinding/astar";
+import { calculateTime, getDistance, isNodeClosed, isNodeNavigable } from "@/lib/pathfinding/astar";
 import type { MapEdge, MapNode, PathResult, TransportMode } from "@/lib/types/graph";
 
 type Point = { lat: number; lng: number };
+
+export interface TransitionGateOptions {
+  edges?: readonly MapEdge[];
+  mode?: TransportMode;
+  direction?: "enter" | "exit";
+  now?: Date;
+}
 
 export const ROUTING_BOUNDARY_GATES = [
   { id: "gate-west", lat: 10.744749262354008, lng: 124.78503904754665 },
@@ -32,41 +39,80 @@ export function isPointInsideRoutingBoundary(point: Point): boolean {
 }
 
 /**
+ * Ranked external<->internal handoff points for a route between `point` and
+ * `toward`. Prefers open, mode-navigable admin-defined "gate" nodes from the
+ * graph (set in the navigation editor), ordered by smallest total detour
+ * (point -> gate -> toward) so callers can fall back to the next-best open
+ * gate if the closest gate cannot reach the destination. Falls back to the
+ * built-in boundary corners when no admin gate nodes exist in the graph.
+ */
+export function findTransitionGates(
+  point: Point,
+  toward: Point,
+  graphNodes?: readonly MapNode[],
+  options?: TransitionGateOptions,
+): MapNode[] {
+  const now = options?.now ?? new Date();
+  const allGateNodes = graphNodes?.filter((node) => node.type === "gate") ?? [];
+
+  let candidates: ReadonlyArray<Point & { id: string }>;
+  if (allGateNodes.length > 0) {
+    const openGates = allGateNodes.filter((node) => !isNodeClosed(node, now));
+    if (options?.edges && options?.mode && graphNodes) {
+      const mode = options.mode;
+      const edges = options.edges;
+      candidates = openGates.filter((node) => {
+        if (options.direction === "enter") {
+          return isNodeNavigable(node.id, mode, graphNodes, edges, true, now);
+        }
+        if (options.direction === "exit") {
+          return isNodeNavigable(node.id, mode, graphNodes, edges, false, now);
+        }
+        return (
+          isNodeNavigable(node.id, mode, graphNodes, edges, true, now) ||
+          isNodeNavigable(node.id, mode, graphNodes, edges, false, now)
+        );
+      });
+    } else {
+      candidates = openGates;
+    }
+  } else {
+    candidates = ROUTING_BOUNDARY_GATES;
+  }
+
+  return candidates
+    .map((gate) => ({
+      gate,
+      distance:
+        getDistance(point.lat, point.lng, gate.lat, gate.lng) +
+        getDistance(gate.lat, gate.lng, toward.lat, toward.lng),
+    }))
+    .sort((a, b) => a.distance - b.distance)
+    .map(({ gate }) => ({
+      id: gate.id,
+      lat: gate.lat,
+      lng: gate.lng,
+      type: "node" as const,
+    }));
+}
+
+/**
  * Best external<->internal handoff point for a route between `point` and
- * `toward`. Prefers admin-defined "gate" nodes from the graph (set in the
- * navigation editor); falls back to the built-in boundary corners when none
- * exist. Picks the gate with the smallest total detour (point -> gate ->
- * toward) so an outside start near one entrance never gets funneled through a
- * gate on the far side of campus.
+ * `toward`. Prefers open, mode-navigable admin-defined "gate" nodes from the
+ * graph (set in the navigation editor); falls back to the built-in boundary
+ * corners when none are available.
  */
 export function findClosestTransitionGate(
   point: Point,
   toward: Point,
   graphNodes?: readonly MapNode[],
+  options?: TransitionGateOptions,
 ): MapNode {
-  const gateNodes = graphNodes?.filter((node) => node.type === "gate") ?? [];
-  const candidates: ReadonlyArray<Point & { id: string }> =
-    gateNodes.length > 0 ? gateNodes : ROUTING_BOUNDARY_GATES;
+  const ranked = findTransitionGates(point, toward, graphNodes, options);
+  if (ranked.length > 0) return ranked[0];
 
-  let closest = candidates[0];
-  let closestDistance = Number.POSITIVE_INFINITY;
-
-  for (const gate of candidates) {
-    const distance =
-      getDistance(point.lat, point.lng, gate.lat, gate.lng) +
-      getDistance(gate.lat, gate.lng, toward.lat, toward.lng);
-    if (distance < closestDistance) {
-      closest = gate;
-      closestDistance = distance;
-    }
-  }
-
-  return {
-    id: closest.id,
-    lat: closest.lat,
-    lng: closest.lng,
-    type: "node",
-  };
+  const fallback = findTransitionGates(point, toward);
+  return fallback[0];
 }
 
 export function filterGraphToRoutingBoundary(nodes: MapNode[], edges: MapEdge[]) {

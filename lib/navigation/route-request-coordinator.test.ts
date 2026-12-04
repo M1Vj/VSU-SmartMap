@@ -514,3 +514,161 @@ test("unmount cleanup dismisses an owned terminal toast", async () => {
 
   assert.equal(events.filter((event) => event === `dismiss:${successId}`).length, 1);
 });
+
+test("loadingDelayMs skips the loading toast when a fast route resolves before the delay", async () => {
+  const { coordinator, events } = harness();
+
+  coordinator.start({
+    loadingMessage: "Loading route...",
+    loadingDelayMs: 40,
+    resolve: async () => "fast campus route",
+  });
+
+  await new Promise((resolve) => setTimeout(resolve, 75));
+
+  assert.equal(events.filter((event) => event.startsWith("loading:")).length, 0);
+  assert.deepEqual(events.filter((event) => event.startsWith("publish:")), [
+    "publish:fast campus route",
+  ]);
+  assert.equal(events.filter((event) => event.startsWith("success:")).length, 1);
+  assert.equal(events.filter((event) => event.startsWith("dismiss:")).length, 0);
+});
+
+test("loadingDelayMs skips the loading toast when cancelled before the delay", async () => {
+  const { coordinator, events } = harness();
+  const never = new Promise<string>(() => {});
+
+  const cleanup = coordinator.start({
+    loadingMessage: "Loading route...",
+    loadingDelayMs: 40,
+    resolve: () => never,
+  });
+  cleanup();
+
+  await new Promise((resolve) => setTimeout(resolve, 75));
+
+  assert.equal(events.filter((event) => event.startsWith("loading:")).length, 0);
+  assert.equal(events.filter((event) => event.startsWith("dismiss:")).length, 0);
+});
+
+test("loadingDelayMs skips the loading toast when a fast request fails before the delay and supports dynamic errorMessage", async () => {
+  const errorMessages: string[] = [];
+  const events: string[] = [];
+  const coordinator = createRouteRequestCoordinator<string>({
+    clear: () => events.push("clear"),
+    publish: (route) => events.push(`publish:${route}`),
+    loading: (_message, id) => events.push(`loading:${id}`),
+    success: (_message, id) => events.push(`success:${id}`),
+    error: (message, id) => {
+      errorMessages.push(message);
+      events.push(`error:${id}`);
+    },
+    dismiss: (id) => events.push(`dismiss:${id}`),
+    reportError: () => events.push("log"),
+  });
+
+  coordinator.start({
+    loadingMessage: "Loading route...",
+    loadingDelayMs: 40,
+    errorMessage: (error) =>
+      error instanceof Error ? `Formatted: ${error.message}` : "fallback",
+    resolve: async () => {
+      throw new Error("timed out");
+    },
+  });
+
+  await new Promise((resolve) => setTimeout(resolve, 75));
+
+  assert.equal(events.filter((event) => event.startsWith("loading:")).length, 0);
+  assert.equal(events.filter((event) => event.startsWith("error:")).length, 1);
+  assert.deepEqual(errorMessages, ["Formatted: timed out"]);
+});
+
+test("loadingDelayMs shows loading on a slow route and transitions cleanly to success, error, or silent dismiss", async () => {
+  // 1. Slow route -> success
+  {
+    const { coordinator, events } = harness();
+    const slow = deferred<string>();
+    coordinator.start({
+      loadingMessage: "Loading route...",
+      loadingDelayMs: 20,
+      resolve: () => slow.promise,
+    });
+    assert.equal(events.filter((event) => event.startsWith("loading:")).length, 0);
+
+    await new Promise((resolve) => setTimeout(resolve, 45));
+    const loadingEvent = events.find((event) => event.startsWith("loading:"));
+    assert.ok(loadingEvent, "loading toast should appear once delay elapses");
+    const loadingId = loadingEvent.slice("loading:".length);
+
+    slow.resolve("slow route");
+    await new Promise((resolve) => setImmediate(resolve));
+
+    assert.equal(events.includes(`success:${loadingId}`), true);
+    assert.equal(events.includes(`dismiss:${loadingId}`), false);
+  }
+
+  // 2. Slow route with suppressed success -> explicit dismiss of visible loading toast
+  {
+    const { coordinator, events } = harness();
+    const slow = deferred<string>();
+    coordinator.start({
+      loadingMessage: "Loading route...",
+      loadingDelayMs: 20,
+      shouldAnnounceSuccess: () => false,
+      resolve: () => slow.promise,
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 45));
+    const loadingEvent = events.find((event) => event.startsWith("loading:"));
+    assert.ok(loadingEvent);
+    const loadingId = loadingEvent.slice("loading:".length);
+
+    slow.resolve("silent route");
+    await new Promise((resolve) => setImmediate(resolve));
+
+    assert.equal(events.includes(`dismiss:${loadingId}`), true);
+    assert.equal(events.filter((event) => event.startsWith("success:")).length, 0);
+  }
+
+  // 3. Slow route -> failure replaces loading toast with error
+  {
+    const { coordinator, events } = harness();
+    const slow = deferred<string>();
+    coordinator.start({
+      loadingMessage: "Loading route...",
+      loadingDelayMs: 20,
+      resolve: () => slow.promise,
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 45));
+    const loadingEvent = events.find((event) => event.startsWith("loading:"));
+    assert.ok(loadingEvent);
+    const loadingId = loadingEvent.slice("loading:".length);
+
+    slow.reject(new Error("external down"));
+    await assert.rejects(slow.promise);
+    await new Promise((resolve) => setImmediate(resolve));
+
+    assert.equal(events.includes(`error:${loadingId}`), true);
+  }
+
+  // 4. Slow route cancelled after loading appears -> dismisses visible loading toast
+  {
+    const { coordinator, events } = harness();
+    const never = new Promise<string>(() => {});
+    const cleanup = coordinator.start({
+      loadingMessage: "Loading route...",
+      loadingDelayMs: 20,
+      resolve: () => never,
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 45));
+    const loadingEvent = events.find((event) => event.startsWith("loading:"));
+    assert.ok(loadingEvent);
+    const loadingId = loadingEvent.slice("loading:".length);
+
+    cleanup();
+    assert.equal(events.includes(`dismiss:${loadingId}`), true);
+  }
+});

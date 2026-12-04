@@ -14,7 +14,7 @@ import {
 } from "@/components/ui/dialog";
 import { useApp } from "@/lib/context/app-context";
 import { cn } from "@/lib/utils";
-import { Search } from "lucide-react";
+import { Search, X } from "lucide-react";
 import {
   useCallback,
   useEffect,
@@ -147,11 +147,41 @@ export function AppHeader({ tabsSlot }: AppHeaderProps) {
       setCategories([...selectedCategories, facility.category]);
     }
 
+    const matchedOption = facilitySearchOptions.find(
+      (option) => option.facility.id === facility.id,
+    );
+    const matchedRoomCode = matchedOption?.matchedRoomCode;
+
     selectFacility(facility);
     setSearchQuery(facility.name);
     pushRecentSearch(facility);
     setSearchFocused(false);
-  }, [pushRecentSearch, selectFacility, selectedCategories, setCategories, setSearchQuery]);
+
+    if (matchedRoomCode || searchParams.has("room")) {
+      const params = new URLSearchParams(searchParams.toString());
+      params.set("facility", facility.id);
+      params.set("q", facility.name);
+      if (matchedRoomCode) {
+        params.set("room", matchedRoomCode);
+      } else {
+        params.delete("room");
+      }
+      const nextQuery = params.toString();
+      router.replace(nextQuery ? `${pathname}?${nextQuery}` : pathname, {
+        scroll: false,
+      });
+    }
+  }, [
+    facilitySearchOptions,
+    pathname,
+    pushRecentSearch,
+    router,
+    searchParams,
+    selectFacility,
+    selectedCategories,
+    setCategories,
+    setSearchQuery,
+  ]);
 
   const chooseRecentSearch = useCallback(async (recent: RecentSearch) => {
     const existingFacility = facilityOptions.find((facility) => facility.id === recent.id);
@@ -180,11 +210,20 @@ export function AppHeader({ tabsSlot }: AppHeaderProps) {
     router.push(qs ? `/events?${qs}` : "/events");
   };
 
+  const handleClearEventsSearch = () => {
+    setEventsQuery("");
+
+    const params = new URLSearchParams(searchParams.toString());
+    params.delete("q");
+    const qs = params.toString();
+    router.push(qs ? `/events?${qs}` : "/events");
+  };
+
   return (
     <>
       <header
         className={cn(
-          "top-0",
+          "top-0 pt-[env(safe-area-inset-top,0px)]",
           isMapPage
             ? "fixed inset-x-0 z-[1200] border-transparent bg-transparent"
             : "sticky z-50 border-b bg-background/80 backdrop-blur-md supports-[backdrop-filter]:bg-background/60",
@@ -209,7 +248,7 @@ export function AppHeader({ tabsSlot }: AppHeaderProps) {
               unoptimized
               priority
             />
-            <div className="flex flex-col leading-none hidden sm:flex">
+            <div className="hidden flex-col leading-none sm:flex">
               <span
                 className={cn(
                   "text-xs font-bold text-primary tracking-wide",
@@ -243,13 +282,20 @@ export function AppHeader({ tabsSlot }: AppHeaderProps) {
                   type="search"
                   placeholder="Search events..."
                   aria-label="Search events"
-                  className={cn(
-                    "w-full rounded-full border border-input bg-muted/50 pl-9 pr-4 py-2 text-sm shadow-sm transition-all focus-visible:bg-background focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-                    isMapPage && "bg-background/95 shadow-lg backdrop-blur-md",
-                  )}
+                  className="w-full rounded-full border border-input bg-muted/50 pl-9 pr-9 py-2 text-sm shadow-sm transition-all focus-visible:bg-background focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                   value={eventsQuery}
                   onChange={(e) => setEventsQuery(e.target.value)}
                 />
+                {eventsQuery && (
+                  <button
+                    type="button"
+                    onClick={handleClearEventsSearch}
+                    aria-label="Clear event search"
+                    className="absolute right-2 top-1/2 -translate-y-1/2 rounded-full p-1 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                  >
+                    <X className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                )}
               </form>
             ) : (
               <FacilitySearchCombobox
@@ -303,7 +349,7 @@ export function AppHeader({ tabsSlot }: AppHeaderProps) {
       </header>
 
       <Dialog open={tbaDialogOpen} onOpenChange={setTbaDialogOpen}>
-        <DialogContent className="mx-4 max-w-md gap-5 p-5 sm:p-6">
+        <DialogContent className="max-w-md gap-5 p-5 sm:p-6">
           <DialogHeader>
             <DialogTitle>TBA means To Be Announced</DialogTitle>
             <DialogDescription className="pt-1 leading-6">

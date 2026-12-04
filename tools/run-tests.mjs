@@ -5,7 +5,7 @@ import {
   toNodeTestArgument,
 } from "./test-file-discovery.mjs";
 
-const TEST_ROOTS = ["app", "components", "lib", "tools"];
+const TEST_ROOTS = ["app", "components", "hooks", "lib", "tools"];
 const nodeMajorVersion = Number.parseInt(process.versions.node, 10);
 
 const testFiles = (await Promise.all(TEST_ROOTS.map(collectTestFiles)))

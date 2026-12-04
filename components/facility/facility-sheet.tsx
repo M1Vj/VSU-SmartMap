@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import dynamic from "next/dynamic";
+import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
   Dialog,
@@ -9,8 +10,9 @@ import {
   DialogTitle,
   DialogDescription,
 } from "@/components/ui/dialog";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { MapPinned, Pencil } from "lucide-react";
+import { CalendarDays, MapPinned, Pencil } from "lucide-react";
 import { FacilityHeader } from "./facility-header";
 import { ContactInfo } from "./contact-info";
 import { RoomList } from "./room-list";
@@ -18,10 +20,20 @@ import { ActionButtons } from "./action-buttons";
 import { VisuallyHidden } from "@radix-ui/react-visually-hidden";
 import { useApp } from "@/lib/context/app-context";
 import { createFacilitySelectionRequest } from "@/lib/navigation/facility-navigation";
+import { getEvents } from "@/lib/actions/events";
+import { getUpcomingEvents } from "@/lib/events/upcoming";
+import { formatManilaEventRange, getEventLiveStatus } from "@/lib/events/time";
+import type { Event } from "@/lib/types/events";
 import type { Facility } from "@/lib/types/facility";
+import { needsFullFacilityDetails } from "./facility-helpers";
 
 const SuggestEditModal = dynamic(
   () => import("@/components/suggestions/suggest-edit-modal").then((module) => module.SuggestEditModal),
+  { ssr: false }
+);
+
+const EventDetailsDialog = dynamic(
+  () => import("@/components/events/event-details-dialog").then((module) => module.EventDetailsDialog),
   { ssr: false }
 );
 
@@ -40,28 +52,79 @@ export function FacilitySheet() {
 
   const [fullFacility, setFullFacility] = useState<Facility | null>(null);
   const [loadingDetails, setLoadingDetails] = useState(false);
+  const [upcomingEvents, setUpcomingEvents] = useState<Event[]>([]);
+  const [selectedEvent, setSelectedEvent] = useState<Event | null>(null);
+  const [eventDialogOpen, setEventDialogOpen] = useState(false);
+
+  const selectedFacilityId = selectedFacility?.id ?? null;
+  const requiresFullDetails = needsFullFacilityDetails(selectedFacility);
 
   useEffect(() => {
-    if (!open) {
+    if (!open || !selectedFacilityId) {
       setSuggestOpen(false);
       setFullFacility(null);
       setLoadingDetails(false);
       return;
     }
 
-    // Check if we need to fetch full details (e.g. description is missing)
-    if (selectedFacility && !('description' in selectedFacility) && !fullFacility) {
-      setLoadingDetails(true);
-      import("@/lib/supabase/queries/facilities")
-        .then(({ getFacilityById }) => getFacilityById({ id: selectedFacility.id }))
-        .then(({ data }) => {
-          if (data) {
-            setFullFacility(data);
-          }
-        })
-        .finally(() => setLoadingDetails(false));
+    if (!requiresFullDetails || fullFacility?.id === selectedFacilityId) {
+      setLoadingDetails(false);
+      return;
     }
-  }, [open, selectedFacility, fullFacility]);
+
+    let cancelled = false;
+    setLoadingDetails(true);
+
+    import("@/lib/supabase/queries/facilities")
+      .then(({ getFacilityById }) => getFacilityById({ id: selectedFacilityId }))
+      .then(({ data }) => {
+        if (!cancelled && data) {
+          setFullFacility(data);
+        }
+      })
+      .catch(() => {
+        // Keep lite details gracefully when offline or request fails.
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setLoadingDetails(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [open, selectedFacilityId, requiresFullDetails, fullFacility?.id]);
+
+  useEffect(() => {
+    if (!open || !selectedFacilityId) {
+      setUpcomingEvents([]);
+      setSelectedEvent(null);
+      setEventDialogOpen(false);
+      return;
+    }
+
+    let cancelled = false;
+
+    getEvents({ timeframe: "upcoming", locationId: selectedFacilityId })
+      .then(({ data, error }) => {
+        if (cancelled) return;
+        if (error || !data) {
+          setUpcomingEvents([]);
+          return;
+        }
+        setUpcomingEvents(getUpcomingEvents(data).slice(0, 3));
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setUpcomingEvents([]);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [open, selectedFacilityId]);
 
   // Use full details if available, otherwise fall back to passed facility (Lite)
   const displayFacility = fullFacility?.id === selectedFacility?.id ? fullFacility : selectedFacility;
@@ -103,7 +166,7 @@ export function FacilitySheet() {
 
           {displayFacility && (
             <>
-              <div className="flex shrink-0 flex-wrap items-center gap-2 px-6 pt-4">
+              <div className="flex shrink-0 flex-wrap items-center gap-2 pl-6 pr-12 pt-4">
                 <Button
                   type="button"
                   variant="outline"
@@ -148,6 +211,63 @@ export function FacilitySheet() {
                     }}
                   />
 
+                  {upcomingEvents.length > 0 && (
+                    <>
+                      <div className="h-px bg-border" />
+                      <section className="space-y-2.5" aria-label="Upcoming Events Here">
+                        <div className="flex items-center justify-between gap-2">
+                          <h3 className="flex items-center gap-1.5 text-sm font-medium text-muted-foreground">
+                            <CalendarDays className="h-4 w-4" aria-hidden />
+                            Upcoming Events Here
+                          </h3>
+                          <Link
+                            href="/events"
+                            className="text-xs font-medium text-primary hover:underline"
+                          >
+                            All events
+                          </Link>
+                        </div>
+                        <div className="space-y-2">
+                          {upcomingEvents.map((event) => {
+                            const status = getEventLiveStatus(event);
+                            return (
+                              <button
+                                key={event.id}
+                                type="button"
+                                onClick={() => {
+                                  setSelectedEvent(event);
+                                  setEventDialogOpen(true);
+                                }}
+                                className="w-full rounded-md border bg-muted/20 px-3 py-2 text-left transition-colors hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                              >
+                                <div className="flex items-start justify-between gap-2">
+                                  <p className="min-w-0 truncate text-sm font-medium text-foreground">
+                                    {event.title}
+                                  </p>
+                                  {status && (status.kind === "live" || status.kind === "soon") && (
+                                    <Badge
+                                      variant={status.kind === "live" ? "default" : "secondary"}
+                                      className={
+                                        status.kind === "live"
+                                          ? "shrink-0 bg-emerald-600 text-[10px] text-white hover:bg-emerald-600"
+                                          : "shrink-0 text-[10px]"
+                                      }
+                                    >
+                                      {status.label}
+                                    </Badge>
+                                  )}
+                                </div>
+                                <p className="mt-0.5 text-xs text-muted-foreground">
+                                  {formatManilaEventRange(event.startTime, event.endTime)}
+                                </p>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </section>
+                    </>
+                  )}
+
                   {displayFacility.hasRooms && (
                     <>
                       <div className="h-px bg-border" />
@@ -165,6 +285,16 @@ export function FacilitySheet() {
           facility={displayFacility}
           open
           onOpenChange={(isOpen) => setSuggestOpen(isOpen)}
+        />
+      )}
+      {eventDialogOpen && selectedEvent && (
+        <EventDetailsDialog
+          open={eventDialogOpen}
+          onOpenChange={(nextOpen) => {
+            setEventDialogOpen(nextOpen);
+            if (!nextOpen) setSelectedEvent(null);
+          }}
+          event={selectedEvent}
         />
       )}
     </>

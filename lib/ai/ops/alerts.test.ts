@@ -4,17 +4,36 @@ import test, { mock } from "node:test";
 let claimResult: boolean | null = true;
 let claimError: Error | null = null;
 let notificationError: Error | null = null;
+let notificationReturnValue: unknown = undefined;
+let deliveryLogs: Array<{ status: string }> | undefined = undefined;
 const rpcCalls: Array<{ name: string; args: Record<string, unknown> }> = [];
 const notifications: Array<Record<string, unknown>> = [];
 
 mock.module("@/lib/supabase/server-client", {
   namedExports: {
     getSupabaseServiceRoleClient() {
-      return {
+      const base = {
         async rpc(name: string, args: Record<string, unknown>) {
           rpcCalls.push({ name, args });
           if (claimError) throw claimError;
           return { data: claimResult, error: null };
+        },
+      };
+      if (deliveryLogs === undefined) return base;
+      return {
+        ...base,
+        from(table: string) {
+          assert.equal(table, "notification_delivery_logs");
+          const chain = {
+            select: () => chain,
+            eq: () => chain,
+            gte: () => chain,
+            order: () => chain,
+            async limit() {
+              return { data: deliveryLogs, error: null };
+            },
+          };
+          return chain;
         },
       };
     },
@@ -26,6 +45,7 @@ mock.module("@/lib/notifications/service", {
     async notifyAdmins(input: Record<string, unknown>) {
       notifications.push(input);
       if (notificationError) throw notificationError;
+      return notificationReturnValue;
     },
   },
 });
@@ -36,6 +56,8 @@ function reset() {
   claimResult = true;
   claimError = null;
   notificationError = null;
+  notificationReturnValue = undefined;
+  deliveryLogs = undefined;
   rpcCalls.length = 0;
   notifications.length = 0;
 }
@@ -119,6 +141,35 @@ test("fails open when claiming or delivering an alert fails", async () => {
 
   claimError = null;
   notificationError = new Error("email provider unavailable");
+  assert.deepEqual(
+    await notifyChatOpsAlert({ outcome: "error", errorClass: "provider_error" }),
+    { claimed: true, notified: false },
+  );
+});
+
+test("checks delivery log and return status before reporting notified: true", async () => {
+  const { notifyChatOpsAlert } = await alertsModule;
+
+  deliveryLogs = [{ status: "skipped" }];
+  assert.deepEqual(
+    await notifyChatOpsAlert({ outcome: "error", errorClass: "provider_error" }),
+    { claimed: true, notified: false },
+  );
+
+  deliveryLogs = [{ status: "failed" }];
+  assert.deepEqual(
+    await notifyChatOpsAlert({ outcome: "error", errorClass: "provider_error" }),
+    { claimed: true, notified: false },
+  );
+
+  deliveryLogs = [{ status: "failed" }, { status: "sent" }];
+  assert.deepEqual(
+    await notifyChatOpsAlert({ outcome: "error", errorClass: "provider_error" }),
+    { claimed: true, notified: true },
+  );
+
+  deliveryLogs = undefined;
+  notificationReturnValue = { sent: 0 };
   assert.deepEqual(
     await notifyChatOpsAlert({ outcome: "error", errorClass: "provider_error" }),
     { claimed: true, notified: false },

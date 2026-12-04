@@ -1,5 +1,3 @@
-"use server";
-
 import "server-only";
 
 import { unstable_cache, revalidateTag } from "next/cache";
@@ -99,7 +97,7 @@ const boardingHouseChatSelect = `
 `;
 
 const getCachedBoardingHousesForChat = unstable_cache(
-  async (): Promise<BaseResult<BoardingHouseChatContext[]>> => {
+  async (): Promise<BoardingHouseChatContext[]> => {
     const client = getSupabaseServiceRoleClient();
     const { data, error } = await client
       .from("boarding_house_listings")
@@ -109,14 +107,14 @@ const getCachedBoardingHousesForChat = unstable_cache(
       .order("updated_at", { ascending: false })
       .limit(30);
 
-    if (error || !data) {
-      return { data: null, error: normalizeError(error) };
+    if (error) {
+      throw error;
+    }
+    if (!data) {
+      throw new Error("Unable to load boarding houses");
     }
 
-    return {
-      data: (data as BoardingHouseChatRow[]).map(toBoardingHouseChatContext),
-      error: null,
-    };
+    return (data as BoardingHouseChatRow[]).map(toBoardingHouseChatContext);
   },
   ["boarding-houses-chat-context"],
   {
@@ -155,8 +153,34 @@ function toBoardingHouseChatContext(row: BoardingHouseChatRow): BoardingHouseCha
   };
 }
 
+function toPostgrestError(error: unknown): PostgrestError {
+  if (error && typeof error === "object" && "message" in error) {
+    const candidate = error as Partial<PostgrestError>;
+    const normalized = normalizeError({
+      name: candidate.name ?? "PostgrestError",
+      message: String(candidate.message ?? "Unable to load boarding houses"),
+      details: candidate.details ?? "",
+      hint: candidate.hint ?? "",
+      code: candidate.code ?? "UNKNOWN",
+    });
+    if (normalized) return normalized;
+  }
+  return {
+    name: "PostgrestError",
+    message: "Unable to request: Unable to load boarding houses",
+    details: "",
+    hint: "",
+    code: "UNKNOWN",
+  };
+}
+
 export async function getBoardingHousesForChatCached(): Promise<BaseResult<BoardingHouseChatContext[]>> {
-  return getCachedBoardingHousesForChat();
+  try {
+    const data = await getCachedBoardingHousesForChat();
+    return { data, error: null };
+  } catch (error) {
+    return { data: null, error: toPostgrestError(error) };
+  }
 }
 
 export async function revalidateBoardingHousesCache() {

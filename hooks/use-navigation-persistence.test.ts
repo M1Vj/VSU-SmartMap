@@ -75,7 +75,10 @@ test("disabled storage cannot turn cleanup into a persistence error", () => {
   }
 });
 
-test("the persistence hook keeps route timestamps internal", async () => {
+test("the persistence hook keeps route timestamps internal and hydrates inside useEffect", async () => {
   const source = await readFile(new URL("./use-navigation-persistence.ts", import.meta.url), "utf8");
   assert.doesNotMatch(source, /routeStartTime: navigationState\.routeStartTime/);
+  assert.match(source, /useState<NavigationState>\(EMPTY_NAVIGATION_STATE\)/);
+  assert.match(source, /hasHydratedRef/);
+  assert.match(source, /if \(typeof window === 'undefined' \|\| !hasHydratedRef\.current\) return;/);
 });

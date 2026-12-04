@@ -30,11 +30,12 @@ import {
   listNotificationDeliveryLogs,
   listNotificationRecipients,
 } from "@/lib/notifications/service";
+import { resolveEmailProvider } from "@/lib/notifications/email";
 import {
   NOTIFICATION_EVENTS,
   notificationEventLabel,
 } from "@/lib/notifications/routing";
-import { getSupabaseAdminClient } from "@/lib/supabase/server-client";
+import { requireAdminSession } from "@/lib/auth/server";
 
 export const dynamic = "force-dynamic";
 
@@ -44,14 +45,7 @@ export const metadata: Metadata = {
 };
 
 export default async function AdminNotificationsPage() {
-  const { client } = await getSupabaseAdminClient({ requireServiceRole: true }).catch(
-    (error) => {
-      throw new Error(
-        "SUPABASE_SERVICE_ROLE_KEY is required for the admin notifications page. Add it to .env.local and restart dev server.",
-        { cause: error },
-      );
-    },
-  );
+  const { serviceClient: client } = await requireAdminSession();
 
   const [recipients, deliveryLogs] = await Promise.all([
     listNotificationRecipients(client),
@@ -61,11 +55,20 @@ export default async function AdminNotificationsPage() {
     process.env.GMAIL_CLIENT_ID &&
       process.env.GMAIL_CLIENT_SECRET &&
       process.env.GMAIL_REFRESH_TOKEN &&
-      process.env.GMAIL_FROM,
+      (process.env.GMAIL_FROM ?? process.env.EMAIL_FROM),
   );
   const resendConfigured = Boolean(process.env.RESEND_API_KEY && process.env.EMAIL_FROM);
-  const providerConfigured = gmailConfigured || resendConfigured;
-  const providerLabel = gmailConfigured ? "Gmail API" : resendConfigured ? "Resend" : null;
+  const activeProvider = resolveEmailProvider();
+  const providerConfigured =
+    activeProvider === "gmail" ? gmailConfigured : resendConfigured;
+  const providerLabel =
+    activeProvider === "gmail"
+      ? gmailConfigured
+        ? "Gmail API"
+        : null
+      : resendConfigured
+        ? "Resend"
+        : null;
 
   return (
     <div className="space-y-6">
@@ -109,6 +112,7 @@ export default async function AdminNotificationsPage() {
         </CardHeader>
         <CardContent>
           <form action={addNotificationRecipientForm} className="grid gap-4 lg:grid-cols-[1fr_1fr_auto]">
+            <input type="hidden" name="eventTypesSubmitted" value="1" />
             <div className="space-y-2">
               <Label htmlFor="email">Email</Label>
               <Input id="email" name="email" type="email" placeholder="admin@example.com" required />
@@ -182,6 +186,7 @@ export default async function AdminNotificationsPage() {
                   className="rounded-lg border p-4"
                 >
                   <input type="hidden" name="id" value={recipient.id} />
+                  <input type="hidden" name="eventTypesSubmitted" value="1" />
                   <div className="grid gap-4 lg:grid-cols-[1.2fr_1fr_auto]">
                     <div>
                       <p className="text-sm font-semibold">{recipient.email}</p>

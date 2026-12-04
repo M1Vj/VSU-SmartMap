@@ -288,10 +288,28 @@ test("pull rejects an equal cursor and unsafe BIGINT values", async () => {
 
 test("quota and representative PostgREST network failures are generic", async () => {
   const client = new FakeClient();
-  client.rpcResult = { data: null, error: { code: "P0001", message: "active student schedule quota exceeded" } };
+  for (const error of [
+    { code: "P0001", message: "active student schedule quota exceeded", details: "secret quota row" },
+    { code: "P0001", message: "schedule_course_limit_exceeded", details: "secret" },
+    { code: "P0001", message: "course limit reached for user", details: "secret" },
+    { code: "P0001", message: "limit_exceeded", details: "secret" },
+  ]) {
+    client.rpcResult = { data: null, error };
+    await assert.rejects(
+      () => new SupabaseScheduleGateway(client as never, "33333333-3333-4333-8333-333333333333").push(mutation),
+      (caught: unknown) =>
+        caught instanceof ScheduleSyncError &&
+        caught.category === "quota-exceeded" &&
+        !caught.message.includes("secret"),
+    );
+  }
+  client.rpcResult = { data: null, error: { code: "P0001", message: "unexpected database trigger failure", details: "secret" } };
   await assert.rejects(
     () => new SupabaseScheduleGateway(client as never, "33333333-3333-4333-8333-333333333333").push(mutation),
-    (error: unknown) => error instanceof ScheduleSyncError && error.category === "conflict",
+    (caught: unknown) =>
+      caught instanceof ScheduleSyncError &&
+      caught.category === "unavailable" &&
+      !caught.message.includes("secret"),
   );
   client.rpcResult = { data: null, error: { code: "", message: "TypeError: Failed to fetch", details: "secret endpoint" } };
   await assert.rejects(

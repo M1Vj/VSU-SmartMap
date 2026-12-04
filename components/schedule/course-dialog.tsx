@@ -1,13 +1,13 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   type FieldPath,
   useFieldArray,
   useForm,
   useWatch,
 } from "react-hook-form";
-import { Plus, Trash2 } from "lucide-react";
+import { Plus, Trash2, TriangleAlert } from "lucide-react";
 import { FacilitySearchCombobox } from "@/components/facility/facility-search-combobox";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogDescription, DialogTitle } from "@/components/ui/dialog";
@@ -24,8 +24,11 @@ import {
   applyFacilitySearchSelection,
   buildFacilityDisplayQueries,
   buildFacilityLocationLabel,
+  COURSE_COLOR_STYLES,
   endTimeValueToMinute,
+  extractSavedFacilityName,
   facilitySelectionError,
+  findDraftCourseConflicts,
   firstFacilityErrorIndex,
   getActiveFacilityQuery,
   getFacilityOptionsStatus,
@@ -115,6 +118,7 @@ function InlineError({ id, message }: { id: string; message?: string }) {
 export function CourseDialog({
   open,
   course,
+  existingCourses = [],
   facilities,
   facilityOptions,
   facilityOptionsQuery,
@@ -128,6 +132,7 @@ export function CourseDialog({
 }: {
   open: boolean;
   course?: ScheduleCourse;
+  existingCourses?: readonly ScheduleCourse[];
   facilities: readonly Facility[];
   facilityOptions: readonly FacilitySearchOption[];
   facilityOptionsQuery: string;
@@ -145,7 +150,42 @@ export function CourseDialog({
   const [facilityQueries, setFacilityQueries] = useState<string[]>([]);
   const [errorSummary, setErrorSummary] = useState("");
   const summaryRef = useRef<HTMLDivElement>(null);
-  const courseContentKey = JSON.stringify(course ?? null);
+
+  const savedFacilityNames = useMemo(() => {
+    const names = new Map<string, string>();
+    for (const meeting of course?.meetings ?? []) {
+      if (meeting.facilityId) {
+        const savedName = extractSavedFacilityName(meeting.locationLabel);
+        if (savedName) names.set(meeting.facilityId, savedName);
+      }
+    }
+    return names;
+  }, [course]);
+
+  const preservedFacilityIds = useMemo(
+    () =>
+      (course?.meetings ?? [])
+        .map((meeting) => meeting.facilityId)
+        .filter((id): id is string => Boolean(id)),
+    [course],
+  );
+
+  const liveConflicts = useMemo(
+    () =>
+      findDraftCourseConflicts(
+        {
+          courseId: course?.id,
+          meetings: (watchedMeetings ?? []).map((meeting) => ({
+            days: meeting?.days ?? [],
+            start: meeting?.start ?? "",
+            end: meeting?.end ?? "",
+          })),
+        },
+        existingCourses,
+      ),
+    [course?.id, existingCourses, watchedMeetings],
+  );
+
   const facilityStatus = getFacilityOptionsStatus({
     source: facilitySource,
     loading: facilitiesLoading,
@@ -155,26 +195,38 @@ export function CourseDialog({
 
   useEffect(() => {
     if (open) {
-      const courseSnapshot =
-        courseContentKey === "null"
-          ? undefined
-          : JSON.parse(courseContentKey) as ScheduleCourse;
-      const nextDefaults = defaults(courseSnapshot);
+      const nextDefaults = defaults(course);
       form.reset(nextDefaults);
-      setFacilityQueries(nextDefaults.meetings.map(() => ""));
+      setFacilityQueries(
+        nextDefaults.meetings.map((meeting) =>
+          meeting.facilityId
+            ? savedFacilityNames.get(meeting.facilityId) ?? ""
+            : "",
+        ),
+      );
       onFacilityQueryChange("");
       setErrorSummary("");
     }
-  }, [courseContentKey, form, onFacilityQueryChange, open]);
+  }, [course, form, onFacilityQueryChange, open, savedFacilityNames]);
+
   useEffect(() => {
     if (!open) return;
     const currentMeetings = form.getValues("meetings");
     setFacilityQueries((current) =>
       buildFacilityDisplayQueries(currentMeetings, facilities).map(
-        (savedName, index) => current[index] || savedName,
+        (liveName, index) => {
+          const meetingFacilityId = currentMeetings[index]?.facilityId ?? "";
+          return (
+            current[index] ||
+            liveName ||
+            (meetingFacilityId
+              ? savedFacilityNames.get(meetingFacilityId) ?? ""
+              : "")
+          );
+        },
       ),
     );
-  }, [courseContentKey, facilities, form, open]);
+  }, [course, facilities, form, open, savedFacilityNames]);
   useEffect(() => {
     if (errorSummary) summaryRef.current?.focus();
   }, [errorSummary]);
@@ -195,6 +247,7 @@ export function CourseDialog({
         meeting.locationMode,
         meeting.facilityId,
         knownFacilityIds,
+        preservedFacilityIds,
       ),
     );
     if (missingFacility >= 0) {
@@ -220,8 +273,21 @@ export function CourseDialog({
           const facility = facilities.find(
             (item) => item.id === meeting.facilityId,
           );
-          const facilityLocation = facility
-            ? buildFacilityLocationLabel(facility.name, meeting.facilityDetail)
+          const isPreservedOffline =
+            !facility &&
+            facilities.length === 0 &&
+            Boolean(meeting.facilityId) &&
+            preservedFacilityIds.includes(meeting.facilityId);
+          const resolvedFacilityName =
+            facility?.name ??
+            (isPreservedOffline
+              ? savedFacilityNames.get(meeting.facilityId)
+              : undefined);
+          const facilityLocation = resolvedFacilityName
+            ? buildFacilityLocationLabel(
+                resolvedFacilityName,
+                meeting.facilityDetail,
+              )
             : undefined;
           const startMinute = timeValueToMinute(meeting.start);
           return {
@@ -229,10 +295,15 @@ export function CourseDialog({
             days: meeting.days,
             startMinute,
             endMinute: endTimeValueToMinute(meeting.end, startMinute),
-            ...(meeting.locationMode === "facility" && facility
+            ...(meeting.locationMode === "facility" &&
+            (facility || isPreservedOffline)
               ? {
-                  facilityId: facility.id,
-                  locationLabel: facilityLocation!.label,
+                  facilityId: facility?.id ?? meeting.facilityId,
+                  ...(facilityLocation
+                    ? { locationLabel: facilityLocation.label }
+                    : meeting.facilityDetail.trim()
+                      ? { locationLabel: meeting.facilityDetail.trim() }
+                      : {}),
                 }
               : meeting.locationMode === "text"
                 ? { locationLabel: meeting.locationLabel }
@@ -343,7 +414,9 @@ export function CourseDialog({
                   {...form.register("color")}
                 >
                   {COLORS.map((color) => (
-                    <option key={color} value={color}>{color}</option>
+                    <option key={color} value={color}>
+                      {COURSE_COLOR_STYLES[color].label}
+                    </option>
                   ))}
                 </select>
               </div>
@@ -363,6 +436,25 @@ export function CourseDialog({
             </div>
             <fieldset className="space-y-4">
               <legend className="text-sm font-semibold">Meetings</legend>
+              {liveConflicts.length > 0 ? (
+                <div
+                  role="status"
+                  className="rounded-md border border-amber-500/50 bg-amber-500/10 p-3 text-sm text-amber-900 dark:text-amber-200"
+                >
+                  <p className="flex items-center gap-1.5 font-medium">
+                    <TriangleAlert className="h-4 w-4 shrink-0" aria-hidden="true" />
+                    Schedule overlap detected ({liveConflicts.length})
+                  </p>
+                  <ul className="mt-1.5 space-y-1 text-xs">
+                    {liveConflicts.slice(0, 5).map((conflict) => (
+                      <li key={conflict.key}>{conflict.label}</li>
+                    ))}
+                    {liveConflicts.length > 5 ? (
+                      <li>Plus {liveConflicts.length - 5} more overlaps…</li>
+                    ) : null}
+                  </ul>
+                </div>
+              ) : null}
               {meetings.fields.map((field, index) => {
                 const days = watchedMeetings[index]?.days ?? [];
                 const locationMode =
@@ -497,6 +589,7 @@ export function CourseDialog({
                                   "facility",
                                   facilityId,
                                   facilities.map((facility) => facility.id),
+                                  preservedFacilityIds,
                                 ),
                             })}
                           />
@@ -534,11 +627,14 @@ export function CourseDialog({
                               const selectedFacility = facilities.find(
                                 (facility) => facility.id === selectedFacilityId,
                               );
+                              const selectedFacilityName =
+                                selectedFacility?.name ??
+                                savedFacilityNames.get(selectedFacilityId);
                               if (
                                 shouldClearFacilitySelection(
                                   query,
                                   selectedFacilityId,
-                                  selectedFacility?.name,
+                                  selectedFacilityName,
                                 )
                               ) {
                                 form.setValue(
@@ -623,10 +719,13 @@ export function CourseDialog({
                                 const facility = facilities.find(
                                   (item) => item.id === facilityId,
                                 );
+                                const resolvedName =
+                                  facility?.name ??
+                                  savedFacilityNames.get(facilityId);
                                 return (
-                                  !facility ||
+                                  !resolvedName ||
                                   buildFacilityLocationLabel(
-                                    facility.name,
+                                    resolvedName,
                                     detail,
                                   ).error ||
                                   true

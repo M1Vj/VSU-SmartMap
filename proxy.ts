@@ -29,19 +29,32 @@ export function applySecurityHeaders(headers: Headers, nonce: string): void {
     "camera=(), geolocation=(self), microphone=(), payment=(), usb=()",
   );
   headers.set("referrer-policy", "strict-origin-when-cross-origin");
+  if (process.env.NODE_ENV === "production") {
+    headers.set(
+      "strict-transport-security",
+      "max-age=63072000; includeSubDomains; preload",
+    );
+  }
   headers.set("x-content-type-options", "nosniff");
   headers.set("x-frame-options", "DENY");
 }
 
+function generateCspNonce(): string {
+  return Array.from(
+    crypto.getRandomValues(new Uint8Array(16)),
+    (b) => b.toString(16).padStart(2, "0"),
+  ).join("");
+}
+
 export async function proxy(request: NextRequest) {
   const requestId = crypto.randomUUID();
-  const nonce = crypto.randomUUID().replace(/-/g, "");
+  const nonce = generateCspNonce();
   const headers = new Headers(request.headers);
   headers.set("x-request-id", requestId);
   // Next.js reads the nonce for its inline bootstrap and flight scripts from
   // the request's CSP header, so the renderer and the response share one
   // per-request value.
-  applySecurityHeaders(headers, nonce);
+  headers.set("content-security-policy", buildContentSecurityPolicy(nonce));
   const forwardedRequest = new NextRequest(request, { headers });
   const response = await updateSession(forwardedRequest);
   response.headers.set("x-request-id", requestId);
@@ -52,12 +65,18 @@ export async function proxy(request: NextRequest) {
 export const config = {
   matcher: [
     /*
-     * Match all request paths except:
+     * Always run proxy/middleware on privileged and API route trees even when
+     * the path ends with an image-like extension (e.g. /admin/suggestions/x.png).
+     */
+    "/admin/:path*",
+    "/owner/:path*",
+    "/api/:path*",
+    /*
+     * Match all other request paths except:
      * - _next/static (static files)
      * - _next/image (image optimization files)
      * - favicon.ico (favicon file)
      * - images - .svg, .png, .jpg, .jpeg, .gif, .webp
-     * Feel free to modify this pattern to include more paths.
      */
     "/((?!_next/static|_next/image|favicon.ico|.*\\.(?:svg|png|jpg|jpeg|gif|webp)$).*)",
   ],

@@ -76,4 +76,67 @@ test("backup results belong to the current picker and selection", async (t) => {
       await act(async () => root.unmount());
     }
   });
+
+  await t.test("defaults termEnd to +120 days, disables 0-VEVENT export, and imports ICS", async () => {
+    const { defaultScheduleTermEnd } = await import("@/lib/schedule/ics");
+    const seen: unknown[] = [];
+    const root = createRoot(document.getElementById("app")!);
+    try {
+      await act(async () =>
+        root.render(
+          createElement(ScheduleTransferDialog, {
+            open: true,
+            courses: [],
+            busy: false,
+            onClose: () => {},
+            onRestoreReady: (data) => seen.push(data),
+          }),
+        ),
+      );
+      const startInput = document.getElementById("term-start") as HTMLInputElement | null;
+      const endInput = document.getElementById("term-end") as HTMLInputElement | null;
+      assert(startInput && endInput);
+      assert.equal(endInput.value, defaultScheduleTermEnd(startInput.value, 120));
+
+      const exportButton = [...document.querySelectorAll("button")].find(
+        (btn) => btn.textContent === "Download ICS",
+      );
+      assert(exportButton);
+      assert.equal(exportButton.disabled, true);
+      assert.match(document.body.textContent ?? "", /0 events/);
+
+      // Import an ICS file through the second file input
+      const icsText = [
+        "BEGIN:VCALENDAR",
+        "VERSION:2.0",
+        "BEGIN:VEVENT",
+        "SUMMARY:CS101 - Intro to CS",
+        "DTSTART;TZID=Asia/Manila:20260803T080000",
+        "DTEND;TZID=Asia/Manila:20260803T093000",
+        "RRULE:FREQ=WEEKLY;BYDAY=MO,WE",
+        "LOCATION:CS Building",
+        "END:VEVENT",
+        "END:VCALENDAR",
+      ].join("\r\n");
+      const fileInputs = [...document.querySelectorAll('input[type="file"]')];
+      assert.equal(fileInputs.length, 2);
+      const icsInput = fileInputs[1]!;
+      const icsFile = { size: icsText.length, text: async () => icsText };
+      Object.defineProperty(icsInput, "files", { value: [icsFile], configurable: true });
+      await act(async () => {
+        icsInput.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      assert.match(document.body.textContent ?? "", /Ready to import 1 course from ICS/);
+      const importConfirm = [...document.querySelectorAll("button")].find(
+        (btn) => btn.textContent?.includes("Import 1 course"),
+      );
+      assert(importConfirm);
+      await act(async () => importConfirm.click());
+      assert.equal(seen.length, 1);
+      const restored = seen[0] as { courses: Array<{ code: string }> };
+      assert.equal(restored.courses[0]?.code, "CS101");
+    } finally {
+      await act(async () => root.unmount());
+    }
+  });
 });

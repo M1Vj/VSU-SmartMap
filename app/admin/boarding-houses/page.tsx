@@ -12,6 +12,12 @@ import type {
 } from "@/components/admin/boarding-houses/types";
 import { requireAdminSession } from "@/lib/auth/server";
 import { signStoragePaths } from "@/lib/boarding-houses/photo-urls";
+import { signBoundVerificationDocuments } from "@/lib/storage/verification-documents";
+import type {
+  BoardingHouseOccupancyPolicy,
+  BoardingHouseOffering,
+  BoardingHouseRoomType,
+} from "@/lib/boarding-houses/types";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
 
@@ -29,6 +35,72 @@ type RawPhoto = {
   alt_text: string | null;
   sort_order: number | null;
 };
+
+type RawOffering = {
+  id: string;
+  listing_id: string;
+  room_type: string;
+  label: string;
+  monthly_price: number;
+  available_slots: number;
+  occupancy_policy: string;
+  capacity: number | null;
+  size_sqm: number | null;
+  has_aircon: boolean | null;
+  private_bathroom: boolean | null;
+  image_path: string | null;
+  created_at: string | null;
+};
+
+async function signOfferingImages(
+  rows: { id: string; boarding_house_offerings: RawOffering[] | null }[],
+): Promise<Map<string, BoardingHouseOffering[]>> {
+  const paths: string[] = [];
+  for (const row of rows) {
+    for (const offering of row.boarding_house_offerings ?? []) {
+      if (offering.image_path) {
+        paths.push(offering.image_path);
+      }
+    }
+  }
+
+  const urlByPath = new Map<string, string>();
+  if (paths.length > 0) {
+    const uniquePaths = Array.from(new Set(paths));
+    const signed = await signStoragePaths(DEFAULT_PHOTO_BUCKET, uniquePaths);
+    uniquePaths.forEach((path, index) => {
+      const url = signed[index];
+      if (url) urlByPath.set(path, url);
+    });
+  }
+
+  const result = new Map<string, BoardingHouseOffering[]>();
+  for (const row of rows) {
+    const sorted = [...(row.boarding_house_offerings ?? [])].sort((a, b) =>
+      (a.created_at ?? "").localeCompare(b.created_at ?? ""),
+    );
+    result.set(
+      row.id,
+      sorted.map((offering) => ({
+        id: offering.id,
+        listingId: offering.listing_id,
+        roomType: offering.room_type as BoardingHouseRoomType,
+        label: offering.label,
+        monthlyPrice: offering.monthly_price,
+        availableSlots: offering.available_slots,
+        occupancyPolicy: offering.occupancy_policy as BoardingHouseOccupancyPolicy,
+        capacity: offering.capacity ?? null,
+        sizeSqm: offering.size_sqm ?? null,
+        hasAircon: Boolean(offering.has_aircon),
+        privateBathroom: Boolean(offering.private_bathroom),
+        imagePath: offering.image_path ?? null,
+        imageUrl: offering.image_path ? urlByPath.get(offering.image_path) ?? null : null,
+      })),
+    );
+  }
+
+  return result;
+}
 
 async function signListingPhotos(
   rows: { id: string; boarding_house_photos: RawPhoto[] | null }[],
@@ -70,55 +142,19 @@ async function signListingPhotos(
   return result;
 }
 
-async function signVerificationDocuments(
-  rows: {
-    id: string;
-    application_id: string;
-    storage_bucket: string;
-    storage_path: string;
-    original_filename: string;
-    size_bytes: number;
-  }[],
-): Promise<Map<string, AdminVerificationDocument[]>> {
-  const byBucket = new Map<string, typeof rows>();
-  for (const row of rows) {
-    const list = byBucket.get(row.storage_bucket) ?? [];
-    list.push(row);
-    byBucket.set(row.storage_bucket, list);
-  }
-
-  const result = new Map<string, AdminVerificationDocument[]>();
-  for (const [bucket, bucketRows] of byBucket) {
-    const signed = await signStoragePaths(bucket, bucketRows.map((row) => row.storage_path));
-    signed.forEach((url, index) => {
-      const row = bucketRows[index];
-      const list = result.get(row.application_id) ?? [];
-      list.push({
-        id: row.id,
-        filename: row.original_filename,
-        sizeBytes: row.size_bytes,
-        url,
-      });
-      result.set(row.application_id, list);
-    });
-  }
-
-  return result;
-}
-
 export default async function AdminBoardingHousesPage() {
   const admin = await requireAdminSession();
 
   const [applicationsResult, listingsResult, reportsResult] = await Promise.all([
     admin.serviceClient
       .from("owner_applications")
-      .select("id, display_name, phone, email, authority_notes, status, created_at")
+      .select("id, user_id, display_name, phone, email, authority_notes, status, created_at")
       .eq("status", "pending")
       .order("created_at", { ascending: true }),
     admin.serviceClient
       .from("boarding_house_listings")
       .select(
-        "id, slug, name, description, address_line, latitude, longitude, status, verification_status, contact_phone, contact_facebook, contact_email, price_min, price_max, available_slots, room_types, occupancy_policies, wifi, cooking_allowed, furnished, water_included, electricity_included, air_conditioning, laundry_area, drying_area, parking, study_area, safety_features, appliance_fee, mobile_carriers, has_curfew, curfew_time, allows_visitors, allows_pets, smoking_allowed, walking_minutes_to_campus_gate, owner_display_name, avg_rating, rating_count, moderation_note, created_at, updated_at, submitted_at, published_at, boarding_house_photos(storage_bucket, storage_path, alt_text, sort_order)",
+        "id, slug, name, description, address_line, latitude, longitude, status, verification_status, contact_phone, contact_facebook, contact_email, price_min, price_max, available_slots, room_types, occupancy_policies, wifi, cooking_allowed, furnished, water_included, electricity_included, private_bathroom, advance_months, deposit_months, air_conditioning, laundry_area, drying_area, parking, study_area, safety_features, appliance_fee, mobile_carriers, has_curfew, curfew_time, allows_visitors, allows_pets, smoking_allowed, walking_minutes_to_campus_gate, owner_display_name, avg_rating, rating_count, moderation_note, created_at, updated_at, submitted_at, published_at, boarding_house_photos(storage_bucket, storage_path, alt_text, sort_order), boarding_house_offerings(id, listing_id, room_type, label, monthly_price, available_slots, occupancy_policy, capacity, size_sqm, has_aircon, private_bathroom, image_path, created_at)",
       )
       .in("status", ["draft", "pending_review", "published", "unpublished", "suspended", "rejected"])
       .order("updated_at", { ascending: false }),
@@ -136,12 +172,20 @@ export default async function AdminBoardingHousesPage() {
   ].filter(Boolean);
 
   const listingRows = listingsResult.data ?? [];
-  const signedPhotos = await signListingPhotos(
-    listingRows.map((row) => ({
-      id: row.id,
-      boarding_house_photos: (row.boarding_house_photos as RawPhoto[] | null) ?? null,
-    })),
-  );
+  const [signedPhotos, signedOfferings] = await Promise.all([
+    signListingPhotos(
+      listingRows.map((row) => ({
+        id: row.id,
+        boarding_house_photos: (row.boarding_house_photos as RawPhoto[] | null) ?? null,
+      })),
+    ),
+    signOfferingImages(
+      listingRows.map((row) => ({
+        id: row.id,
+        boarding_house_offerings: (row.boarding_house_offerings as RawOffering[] | null) ?? null,
+      })),
+    ),
+  ]);
 
   const listings: AdminListing[] = listingRows.map((row) => ({
     id: row.id,
@@ -167,6 +211,7 @@ export default async function AdminBoardingHousesPage() {
       furnished: row.furnished,
       waterIncluded: row.water_included,
       electricityIncluded: row.electricity_included,
+      privateBathroom: Boolean(row.private_bathroom),
       airConditioning: row.air_conditioning,
       laundryArea: row.laundry_area,
       dryingArea: row.drying_area,
@@ -180,6 +225,8 @@ export default async function AdminBoardingHousesPage() {
       allowsPets: row.allows_pets,
       smokingAllowed: row.smoking_allowed,
     },
+    advanceMonths: row.advance_months ?? null,
+    depositMonths: row.deposit_months ?? null,
     safetyFeatures: row.safety_features ?? [],
     applianceFee: row.appliance_fee ?? null,
     mobileCarriers: row.mobile_carriers ?? [],
@@ -193,20 +240,30 @@ export default async function AdminBoardingHousesPage() {
     submittedAt: row.submitted_at,
     publishedAt: row.published_at,
     photos: signedPhotos.get(row.id) ?? [],
+    offerings: signedOfferings.get(row.id) ?? [],
   }));
 
   const applicationRows = applicationsResult.data ?? [];
+  const applicationUserById = new Map<string, string>(
+    applicationRows.map((row) => [row.id, row.user_id]),
+  );
   const documentsResult = applicationRows.length
     ? await admin.serviceClient
         .from("owner_verification_documents")
-        .select("id, application_id, storage_bucket, storage_path, original_filename, size_bytes")
+        .select("id, application_id, user_id, storage_bucket, storage_path, original_filename, size_bytes, upload_state, uploaded_at, deletion_started_at, delete_after")
         .in(
           "application_id",
           applicationRows.map((row) => row.id),
         )
     : { data: [], error: null };
   if (documentsResult.error) setupErrors.push(documentsResult.error);
-  const signedDocuments = await signVerificationDocuments(documentsResult.data ?? []);
+  const signedDocuments: Map<string, AdminVerificationDocument[]> =
+    await signBoundVerificationDocuments({
+      rows: documentsResult.data ?? [],
+      applicationUserById,
+      signPaths: signStoragePaths,
+      serviceClient: admin.serviceClient,
+    });
 
   const applications: AdminApplication[] = applicationRows.map((row) => ({
     id: row.id,

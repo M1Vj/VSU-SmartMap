@@ -28,13 +28,14 @@ export const GENERAL_GUIDE: HelpGuide = {
   title: "Campus SmartMap for VSU — Quick guide",
   audience: "general",
   intro:
-    "Campus SmartMap for VSU helps you find your way around Visayas State University. Search buildings and rooms, get walking or driving directions, browse boarding houses, check campus events, and ask the assistant questions.",
+    "Campus SmartMap for VSU helps you find your way around Visayas State University. Search buildings and rooms, plan your weekly class schedule, get walking or driving directions, ask the assistant questions, and optionally enable Boarding Houses and Campus Events tabs.",
   sections: [
     {
       heading: "Move around the app",
       steps: [
-        "Use the tabs (or the menu on smaller screens) to switch between the Map, Boarding Houses, Events, Directory, and Chat.",
-        "Use the search box at the top to look up a building or facility by name.",
+        "Use the navigation tabs to switch between Map, Schedule, Directory, and Chat.",
+        "Open Settings (the gear icon) and choose Navigation tabs to turn optional Boarding Houses and Events tabs on or off.",
+        "Use the search box at the top on Map or Directory to look up a building or room code.",
         "Open the gear (Settings) icon for theme, map style, your default travel mode, and this guide.",
       ],
     },
@@ -163,6 +164,56 @@ const STUDENT_MAP_GUIDE: HelpGuide = {
       title: "Submit a location",
       description:
         "Spotted a missing place? Suggest it here and an admin will review it before it appears.",
+    },
+  ],
+};
+
+const STUDENT_SCHEDULE_GUIDE: HelpGuide = {
+  title: "My Schedule",
+  audience: "student",
+  intro:
+    "Build your weekly class timetable, link meetings to campus buildings or rooms, and jump straight to directions before class starts.",
+  sections: [
+    {
+      heading: "Add courses and recurring classes",
+      steps: [
+        'Tap "Add course" (or "Add your first course") to enter a subject code, title, days, and start/end times.',
+        "Pick a campus facility and room code, enter a free-text location, or mark the meeting as TBA when the room has not been announced yet.",
+        "Watch for automatic time-conflict alerts so overlapping classes stand out right away.",
+      ],
+    },
+    {
+      heading: "Open class locations on the map",
+      steps: [
+        "Select any class block to view its room details and jump straight to its building on the Campus Map.",
+        "From the map, tap Navigate for walking or driving directions to your next class.",
+      ],
+    },
+    {
+      heading: "Keep your schedule backed up or synced",
+      steps: [
+        "Schedules save automatically on your device so they stay available offline.",
+        "Sign in to sync your schedule across devices, or export a JSON backup or .ics calendar file anytime.",
+      ],
+    },
+  ],
+  tourSteps: [
+    {
+      title: "Plan your weekly classes",
+      description:
+        "Add recurring courses, spot schedule conflicts early, and open class buildings directly on the campus map.",
+    },
+    {
+      element: "main h1",
+      title: "Your timetable workspace",
+      description:
+        "Add courses, switch between daily and weekly views, and keep your classes linked to real campus buildings.",
+    },
+    {
+      element: 'button[aria-label="Settings"]',
+      title: "Customize tabs & travel mode",
+      description:
+        "Use Settings to set your default walking/driving mode or enable optional Boarding and Events tabs.",
     },
   ],
 };
@@ -626,8 +677,11 @@ const ADMIN_OVERVIEW_GUIDE: HelpGuide = {
         "Events — publish events and review student event suggestions.",
         "Navigation — edit the walking/driving path network that powers directions.",
         "AI Knowledge — the facts the assistant is allowed to use when answering students.",
+        "Chat Operations — monitor assistant performance, grounding, safety signals, and student feedback.",
+        "Notifications — manage who receives admin email alerts and check delivery logs.",
         "Suggestions — review student-submitted facility additions and edits.",
         "Bug Reports — see problems students reported.",
+        "Logs — inspect automatic client/server error incidents and export diagnostic packets.",
       ],
     },
     {
@@ -1034,6 +1088,116 @@ const ADMIN_BUGS_GUIDE: HelpGuide = {
   ],
 };
 
+const ADMIN_CHAT_OPS_GUIDE: HelpGuide = {
+  title: "Admin — Chat Operations",
+  audience: "admin",
+  intro:
+    "Monitor Ask SmartMap quality, latency, grounding, safety signals, and sanitized student feedback in one place.",
+  sections: [
+    {
+      heading: "Track assistant health",
+      steps: [
+        "Review the top summary metrics for total requests, fallback or error rates, latency, and helpfulness ratings.",
+        "Use the filters to narrow traces by outcome, safety signal, feedback, or time window.",
+      ],
+    },
+    {
+      heading: "Investigate issues and improve answers",
+      steps: [
+        "Inspect flagged or unhelpful traces to see which knowledge or facility data was missing.",
+        "Update entries in AI Knowledge or Facilities to fix recurring gaps, then verify results on new traces.",
+      ],
+      tips: [
+        "Traces are bounded and sanitized so you can audit quality without exposing raw personal data.",
+      ],
+    },
+  ],
+  tourSteps: [
+    {
+      title: "Chat Operations overview",
+      description:
+        "Review assistant outcomes, latency, grounding signals, and student feedback to keep answers accurate.",
+    },
+    {
+      element: "h1",
+      title: "Filter and inspect traces",
+      description:
+        "Use the dashboard filters to focus on errors, safety flags, or unhelpful replies and spot missing knowledge.",
+    },
+  ],
+};
+
+const ADMIN_NOTIFICATIONS_GUIDE: HelpGuide = {
+  title: "Admin — Notifications",
+  audience: "admin",
+  intro:
+    "Manage who receives admin email alerts for new suggestions and boarding-house reviews, and verify delivery status.",
+  sections: [
+    {
+      heading: "Manage recipients",
+      steps: [
+        "Add an admin email address and pick which alert categories they should receive.",
+        "Toggle active status or event subscriptions on existing recipients, or remove addresses that no longer need alerts.",
+      ],
+    },
+    {
+      heading: "Check provider status and delivery logs",
+      steps: [
+        "Check the provider badge at the top-right to confirm Gmail API or Resend is configured in the deployment environment.",
+        "Review the delivery log table to confirm recent alerts were sent or see why an attempt was skipped or failed.",
+      ],
+    },
+  ],
+  tourSteps: [
+    {
+      title: "Admin email notifications",
+      description:
+        "Configure who gets alerted when students submit suggestions or owners request boarding-house reviews.",
+    },
+    {
+      element: "table",
+      title: "Recipients & delivery logs",
+      description:
+        "Review configured recipients, adjust subscribed events, and verify recent email delivery attempts.",
+    },
+  ],
+};
+
+const ADMIN_LOGS_GUIDE: HelpGuide = {
+  title: "Admin — Logs & Incidents",
+  audience: "admin",
+  intro:
+    "Triage automatic client and server error incidents with captured request context and exportable bug packets.",
+  sections: [
+    {
+      heading: "Inspect incidents",
+      steps: [
+        "Browse grouped error incidents sorted by recency and frequency.",
+        "Open an incident to view stack traces, route context, and recent breadcrumb events leading up to the error.",
+      ],
+    },
+    {
+      heading: "Export diagnostic packets",
+      steps: [
+        "Copy or export a sanitized bug packet when handing an issue off for engineering investigation.",
+      ],
+    },
+  ],
+  tourSteps: [
+    {
+      title: "Automatic error triage",
+      description:
+        "Logs & Incidents groups runtime errors automatically so you can spot regressions before students report them.",
+    },
+    {
+      element: "h1",
+      title: "Review & export context",
+      description:
+        "Open any incident to inspect breadcrumbs and export a clean diagnostic packet.",
+    },
+  ],
+};
+
 const ADMIN_LOGIN_GUIDE: HelpGuide = {
   title: "Admin — Sign In",
   audience: "admin",
@@ -1053,6 +1217,7 @@ type RouteGuide = { path: string; guide: HelpGuide };
 
 const ROUTE_GUIDES: RouteGuide[] = [
   { path: "/", guide: STUDENT_MAP_GUIDE },
+  { path: "/schedule", guide: STUDENT_SCHEDULE_GUIDE },
   { path: "/boarding-houses", guide: STUDENT_BOARDING_GUIDE },
   { path: "/events", guide: STUDENT_EVENTS_GUIDE },
   { path: "/directory", guide: STUDENT_DIRECTORY_GUIDE },
@@ -1071,8 +1236,11 @@ const ROUTE_GUIDES: RouteGuide[] = [
   { path: "/admin/events", guide: ADMIN_EVENTS_GUIDE },
   { path: "/admin/navigation", guide: ADMIN_NAVIGATION_GUIDE },
   { path: "/admin/ai-knowledge", guide: ADMIN_AI_KNOWLEDGE_GUIDE },
+  { path: "/admin/chat-ops", guide: ADMIN_CHAT_OPS_GUIDE },
+  { path: "/admin/notifications", guide: ADMIN_NOTIFICATIONS_GUIDE },
   { path: "/admin/suggestions", guide: ADMIN_SUGGESTIONS_GUIDE },
   { path: "/admin/bugs", guide: ADMIN_BUGS_GUIDE },
+  { path: "/admin/logs", guide: ADMIN_LOGS_GUIDE },
 ];
 
 function matchRouteGuide(pathname: string | null | undefined): RouteGuide | null {
@@ -1097,13 +1265,7 @@ export function getGuideForPath(pathname: string | null | undefined): HelpGuide 
 }
 
 /**
- * Route key for once-per-route first-visit tour nudges. Returns null when the
- * matched guide has no interactive tour, so no nudge is shown there.
+ * Route key for once-per-route first-visit tour nudges. Re-exported from the
+ * lightweight tour-route-key module so existing imports stay compatible.
  */
-export function getTourRouteKey(pathname: string | null | undefined): string | null {
-  const best = matchRouteGuide(pathname);
-  if (!best || !best.guide.tourSteps || best.guide.tourSteps.length === 0) {
-    return null;
-  }
-  return best.path;
-}
+export { getTourRouteKey } from "./tour-route-key";

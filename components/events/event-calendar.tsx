@@ -2,7 +2,7 @@
 
 import * as React from "react";
 import { Calendar, dateFnsLocalizer, View, Views } from "react-big-calendar";
-import { addDays, differenceInMinutes, format, getDay, parse, startOfDay, startOfWeek } from "date-fns";
+import { addDays, addHours, differenceInMinutes, format, getDay, parse, startOfWeek } from "date-fns";
 import { enUS } from "date-fns/locale";
 import "react-big-calendar/lib/css/react-big-calendar.css";
 import { ChevronLeft, ChevronRight } from "lucide-react";
@@ -20,6 +20,14 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import type { Event } from "@/lib/types/events";
 import { cn } from "@/lib/utils";
 import { EventDetailsDialog } from "@/components/events/event-details-dialog";
+import {
+  formatManilaDate,
+  formatManilaEventRange,
+  formatManilaHour,
+  formatManilaTime,
+  getManilaDateKey,
+  getManilaDayBounds,
+} from "@/lib/events/time";
 
 const locales = {
   "en-US": enUS,
@@ -114,9 +122,7 @@ function GroupedEventsDialog({
   const timeLabel = React.useMemo(() => {
     if (!group || group.events.length === 0) return null;
     const first = group.events[0];
-    const start = new Date(first.startTime);
-    const end = new Date(first.endTime);
-    return `${format(start, "MMM d, yyyy")} · ${format(start, "h:mm a")} - ${format(end, "h:mm a")}`;
+    return formatManilaEventRange(first.startTime, first.endTime, { includeYear: true });
   }, [group]);
 
   return (
@@ -143,10 +149,7 @@ function GroupedEventsDialog({
             <div className="text-sm text-muted-foreground">No events.</div>
           ) : (
             <div className="space-y-2">
-              {list.map((event) => {
-                const start = new Date(event.startTime);
-                const end = new Date(event.endTime);
-                return (
+              {list.map((event) => (
                   <button
                     key={event.id}
                     type="button"
@@ -157,7 +160,7 @@ function GroupedEventsDialog({
                       <div className="min-w-0">
                         <p className="truncate text-sm font-medium">{event.title}</p>
                         <p className="mt-1 truncate text-xs text-muted-foreground">
-                          {format(start, "h:mm a")} - {format(end, "h:mm a")}
+                          {formatManilaTime(event.startTime)} - {formatManilaTime(event.endTime)}
                           {event.locationText ? ` • ${event.locationText}` : ""}
                         </p>
                       </div>
@@ -166,8 +169,7 @@ function GroupedEventsDialog({
                       </Badge>
                     </div>
                   </button>
-                );
-              })}
+              ))}
             </div>
           )}
         </DialogScaffoldBody>
@@ -187,6 +189,19 @@ const PX_PER_MINUTE = 2; // 1 hour = 120px
 const EVENT_ROW_HEIGHT = 56;
 const EVENT_PADDING_Y = 6;
 
+const DEFAULT_SCROLL_HOUR = 7;
+
+export function getHorizontalDayTimelineBounds(date: Date): {
+  dayStart: Date;
+  dayEnd: Date;
+} {
+  const { startDate, endDate } = getManilaDayBounds(date);
+  return {
+    dayStart: startDate,
+    dayEnd: new Date(endDate.getTime() + 1),
+  };
+}
+
 const HorizontalDayView: any = (props: any) => {
   const inputDate = props?.date;
   const inputEvents = props?.events;
@@ -200,9 +215,12 @@ const HorizontalDayView: any = (props: any) => {
     [inputEvents]
   );
   const onSelectEvent = props?.onSelectEvent as ((event: CalendarEvent, e?: unknown) => void) | undefined;
+  const scrollContainerRef = React.useRef<HTMLDivElement>(null);
 
-  const dayStart = React.useMemo(() => startOfDay(date), [date]);
-  const dayEnd = React.useMemo(() => addDays(dayStart, 1), [dayStart]);
+  const { dayStart, dayEnd } = React.useMemo(
+    () => getHorizontalDayTimelineBounds(date),
+    [date]
+  );
 
   const [now, setNow] = React.useState<Date | null>(null);
 
@@ -287,9 +305,31 @@ const HorizontalDayView: any = (props: any) => {
 
   const hourMarks = React.useMemo(() => Array.from({ length: 25 }, (_, i) => i), []);
 
+  const firstEventMinute = React.useMemo(() => {
+    if (items.length === 0) return null;
+    return Math.max(0, differenceInMinutes(items[0].start, dayStart) - 30);
+  }, [dayStart, items]);
+
+  React.useEffect(() => {
+    const container = scrollContainerRef.current;
+    if (!container) return;
+
+    let targetMinute = DEFAULT_SCROLL_HOUR * 60;
+    if (firstEventMinute !== null) {
+      targetMinute = firstEventMinute;
+    } else {
+      const current = new Date();
+      if (current >= dayStart && current < dayEnd) {
+        targetMinute = Math.max(0, differenceInMinutes(current, dayStart) - 60);
+      }
+    }
+
+    container.scrollLeft = Math.max(0, targetMinute * PX_PER_MINUTE);
+  }, [dayEnd, dayStart, firstEventMinute]);
+
   return (
     <div className="h-full rounded-md border bg-background overflow-hidden">
-      <div className="h-full overflow-auto">
+      <div ref={scrollContainerRef} className="h-full overflow-auto">
         <div className="sticky top-0 z-30 isolate border-b bg-background shadow-sm">
           <div className="relative h-10" style={{ width: timelineWidth }}>
             {hourMarks.map((hour) => (
@@ -301,7 +341,7 @@ const HorizontalDayView: any = (props: any) => {
                 <div className="absolute top-0 bottom-0 w-px bg-border/70" />
                 {hour < 24 && (
                   <div className="absolute left-1 top-2 text-[11px] font-medium text-muted-foreground">
-                    {format(new Date(dayStart.getTime() + hour * 60 * 60 * 1000), "h a")}
+                    {formatManilaHour(addHours(dayStart, hour))}
                   </div>
                 )}
               </div>
@@ -364,7 +404,7 @@ const HorizontalDayView: any = (props: any) => {
                         width,
                         backgroundColor: bg,
                       }}
-                      title={`${item.event.title}\n${format(item.start, "h:mm a")} - ${format(item.end, "h:mm a")}${item.event.resource.locationText ? `\n${item.event.resource.locationText}` : ""}`}
+                      title={`${item.event.title}\n${formatManilaTime(item.start)} - ${formatManilaTime(item.end)}${item.event.resource.locationText ? `\n${item.event.resource.locationText}` : ""}`}
                       role={onSelectEvent ? "button" : undefined}
                       tabIndex={onSelectEvent ? 0 : undefined}
                       onClick={(e) => {
@@ -383,7 +423,7 @@ const HorizontalDayView: any = (props: any) => {
                         {item.event.title}
                       </div>
                       <div className="text-[11px] opacity-90 leading-tight truncate">
-                        {format(item.start, "h:mm a")} - {format(item.end, "h:mm a")}
+                        {formatManilaTime(item.start)} - {formatManilaTime(item.end)}
                       </div>
                     </div>
                   );
@@ -411,11 +451,11 @@ HorizontalDayView.navigate = (date: Date, action: "PREV" | "NEXT" | "TODAY") => 
 };
 
 HorizontalDayView.range = (date: Date) => {
-  const start = startOfDay(date);
-  return [start];
+  const { dayStart } = getHorizontalDayTimelineBounds(date);
+  return [dayStart];
 };
 
-HorizontalDayView.title = (date: Date) => format(date, "EEEE, MMM d, yyyy");
+HorizontalDayView.title = (date: Date) => formatManilaDate(date, { weekday: "long" });
 
 const CustomToolbar = (toolbar: any) => {
   const goToBack = () => {
@@ -441,13 +481,13 @@ const CustomToolbar = (toolbar: any) => {
   return (
     <div className="flex flex-col sm:flex-row items-center justify-between mb-4 gap-4">
       <div className="flex items-center gap-2">
-        <Button variant="outline" size="icon" onClick={goToBack}>
+        <Button variant="outline" size="icon" onClick={goToBack} aria-label="Previous">
           <ChevronLeft className="h-4 w-4" />
         </Button>
         <Button variant="outline" onClick={goToCurrent}>
           Today
         </Button>
-        <Button variant="outline" size="icon" onClick={goToNext}>
+        <Button variant="outline" size="icon" onClick={goToNext} aria-label="Next">
           <ChevronRight className="h-4 w-4" />
         </Button>
         <div className="ml-2">{label()}</div>
@@ -458,7 +498,7 @@ const CustomToolbar = (toolbar: any) => {
           value={toolbar.view} 
           onValueChange={(v) => toolbar.onView(v)}
         >
-          <SelectTrigger className="w-[120px]">
+          <SelectTrigger className="w-[120px]" aria-label="Calendar view">
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
@@ -473,9 +513,23 @@ const CustomToolbar = (toolbar: any) => {
   );
 };
 
+const CALENDAR_STYLE: React.CSSProperties = { height: "100%" };
+const CALENDAR_VIEWS = {
+  month: true,
+  week: true,
+  day: HorizontalDayView,
+  agenda: true,
+};
+const CALENDAR_COMPONENTS = {
+  toolbar: CustomToolbar,
+  agenda: {
+    event: AgendaEventCell,
+  },
+};
+
 export function EventCalendar({ events, className }: EventCalendarProps) {
   const [view, setView] = React.useState<View>(Views.DAY);
-  const [date, setDate] = React.useState(new Date());
+  const [date, setDate] = React.useState<Date>(() => new Date());
   const [detailsOpen, setDetailsOpen] = React.useState(false);
   const [selectedEvent, setSelectedEvent] = React.useState<Event | null>(null);
   const [groupOpen, setGroupOpen] = React.useState(false);
@@ -497,7 +551,7 @@ export function EventCalendar({ events, className }: EventCalendarProps) {
     const grouped = new Map<string, CalendarEvent[]>();
     for (const event of calendarEvents) {
       if (isGroupedEventResource(event.resource)) continue;
-      const dayKey = format(event.start, "yyyy-MM-dd");
+      const dayKey = getManilaDateKey(event.start);
       const key = `${dayKey}|${event.start.getTime()}|${event.end.getTime()}`;
       const bucket = grouped.get(key);
       if (bucket) bucket.push(event);
@@ -541,7 +595,7 @@ export function EventCalendar({ events, className }: EventCalendarProps) {
     return merged;
   }, [calendarEvents, view]);
 
-  const eventStyleGetter = (event: CalendarEvent) => {
+  const eventStyleGetter = React.useCallback((event: CalendarEvent) => {
     const category = event.resource.category;
     const backgroundColor = CATEGORY_COLORS[category] ?? CATEGORY_COLORS.other;
 
@@ -564,7 +618,7 @@ export function EventCalendar({ events, className }: EventCalendarProps) {
         display: "block",
       }
     };
-  };
+  }, [view]);
 
   const handleSelectEvent = React.useCallback((event: unknown) => {
     const calendarEvent = event as CalendarEvent | null;
@@ -586,25 +640,15 @@ export function EventCalendar({ events, className }: EventCalendarProps) {
           events={calendarEventsForView}
           startAccessor="start"
           endAccessor="end"
-          style={{ height: "100%" }}
-          views={{
-            month: true,
-            week: true,
-            day: HorizontalDayView,
-            agenda: true,
-          }}
+          style={CALENDAR_STYLE}
+          views={CALENDAR_VIEWS}
           view={view}
           onView={setView}
           date={date}
           onNavigate={setDate}
           eventPropGetter={eventStyleGetter}
           onSelectEvent={handleSelectEvent}
-          components={{
-            toolbar: CustomToolbar,
-            agenda: {
-              event: AgendaEventCell,
-            },
-          }}
+          components={CALENDAR_COMPONENTS}
         />
       </div>
 

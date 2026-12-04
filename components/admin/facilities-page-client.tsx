@@ -1,6 +1,6 @@
 'use client';
 
-import { useMemo, useState, useTransition } from 'react';
+import { useEffect, useMemo, useState, useTransition } from 'react';
 import { useRouter } from 'next/navigation';
 import type { Facility } from '@/lib/types/facility';
 import { FacilitiesTable } from './facilities-table';
@@ -32,6 +32,10 @@ export function FacilitiesPageClient({ facilities }: FacilitiesPageClientProps) 
   const [pendingDelete, setPendingDelete] = useState<Facility | null>(null);
   const [deleteLoading, setDeleteLoading] = useState(false);
   const router = useRouter();
+
+  useEffect(() => {
+    setItems(facilities);
+  }, [facilities]);
 
   const handleAdd = () => {
     setSelected(undefined);

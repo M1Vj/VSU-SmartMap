@@ -6,7 +6,9 @@ import vm from "node:vm";
 test("service worker refreshes cached app icons with a new static cache", () => {
   const serviceWorker = readFileSync("public/sw.js", "utf8");
 
-  assert.match(serviceWorker, /const CACHE_NAME = 'vsu-smartmap-v17';/);
+  assert.match(serviceWorker, /const CACHE_NAME = 'vsu-smartmap-v18';/);
+  assert.match(serviceWorker, /const HTML_CACHE_NAME = 'vsu-smartmap-html-v18';/);
+  assert.match(serviceWorker, /const RSC_CACHE_NAME = 'vsu-smartmap-rsc-v18';/);
   assert.match(serviceWorker, /'\/icons\/icon-192x192\.png\?v=20260709'/);
   assert.match(serviceWorker, /'\/icons\/icon-512x512\.png\?v=20260709'/);
   assert.doesNotMatch(serviceWorker, /'\/icons\/icon-192x192\.png'/);
@@ -67,7 +69,7 @@ test("Supabase Auth requests are network-only without matching lookalike hosts o
 
   vm.runInContext(readFileSync("public/sw.js", "utf8"), context);
 
-  const dispatchFetch = async (url: string) => {
+  const dispatchFetch = (url: string) => {
     let responsePromise: Promise<Response> | undefined;
     listeners.get("fetch")?.({
       request: new Request(url),
@@ -76,23 +78,26 @@ test("Supabase Auth requests are network-only without matching lookalike hosts o
       },
       waitUntil: () => undefined,
     });
-    assert.ok(responsePromise);
     return responsePromise;
   };
 
   const authUrl = "https://project-ref.supabase.co/auth/v1/token?grant_type=pkce";
-  assert.equal(await (await dispatchFetch(authUrl)).text(), "network");
+  const authResponsePromise = dispatchFetch(authUrl);
+  assert.ok(authResponsePromise);
+  assert.equal(await (await authResponsePromise).text(), "network");
   assert.deepEqual(cacheMatchUrls, []);
   assert.deepEqual(fetchedUrls, [authUrl]);
 
+  // Uncached cross-origin non-tile GETs must pass through to the browser
+  // without SW interception or cache lookups.
   const lookalikeHostUrl =
     "https://project-ref.supabase.co.attacker.example/auth/v1/token";
-  assert.equal(await (await dispatchFetch(lookalikeHostUrl)).text(), "cached");
-  assert.deepEqual(cacheMatchUrls, [lookalikeHostUrl]);
+  assert.equal(dispatchFetch(lookalikeHostUrl), undefined);
+  assert.deepEqual(cacheMatchUrls, []);
 
   const lookalikePathUrl = "https://cdn.example/supabase.co/auth/v1/token";
-  assert.equal(await (await dispatchFetch(lookalikePathUrl)).text(), "cached");
-  assert.deepEqual(cacheMatchUrls, [lookalikeHostUrl, lookalikePathUrl]);
+  assert.equal(dispatchFetch(lookalikePathUrl), undefined);
+  assert.deepEqual(cacheMatchUrls, []);
 });
 
 test("install settles with bounded deduplicated optional asset discovery", async () => {
@@ -173,6 +178,9 @@ test("install settles with bounded deduplicated optional asset discovery", async
         "vsu-smartmap-v15",
         "vsu-smartmap-v16",
         "vsu-smartmap-v17",
+        "vsu-smartmap-v18",
+        "vsu-smartmap-html-v18",
+        "vsu-smartmap-rsc-v18",
         "map-tiles-v1",
         "api-cache-v2",
       ],
@@ -234,10 +242,13 @@ test("install settles with bounded deduplicated optional asset discovery", async
     "vsu-smartmap-v14",
     "vsu-smartmap-v15",
     "vsu-smartmap-v16",
+    "vsu-smartmap-v17",
     "map-tiles-v1",
     "api-cache-v2",
   ]);
-  assert.ok(!deletedCaches.includes("vsu-smartmap-v17"));
+  assert.ok(!deletedCaches.includes("vsu-smartmap-v18"));
+  assert.ok(!deletedCaches.includes("vsu-smartmap-html-v18"));
+  assert.ok(!deletedCaches.includes("vsu-smartmap-rsc-v18"));
   assert.equal(claimCalls, 1);
 
   let documentResponsePromise: Promise<Response> | undefined;
@@ -290,7 +301,7 @@ test("install rejects a hung required shell in bounded time", async () => {
     },
     fetch: async (request: Request) => {
       const url = new URL(request.url);
-      if (url.pathname === "/schedule") {
+      if (url.pathname === "/offline") {
         return new Promise<Response>(() => undefined);
       }
       if (url.pathname === "/manifest.json" || url.pathname.startsWith("/icons/")) {
@@ -344,8 +355,9 @@ test("install rejects a hung required shell in bounded time", async () => {
       /Failed to precache 1 required static asset/,
     );
   }
-  assert.ok(cachedUrls.includes("https://smartmap.test/"));
-  assert.ok(!cachedUrls.includes("https://smartmap.test/schedule"));
+  const cachedUrlSet = new Set(cachedUrls);
+  assert.ok(cachedUrlSet.has("https://smartmap.test/"));
+  assert.equal(cachedUrlSet.has("https://smartmap.test/offline"), false);
   assert.equal(errors.length, 1);
 });
 
@@ -474,7 +486,14 @@ test("tile cache upgrades retain allowed providers but defer OSM Standard to the
     caches: {
       open: async (name: string) => cacheByName.get(name) ?? v2Cache,
       match: async () => undefined,
-      keys: async () => ["vsu-smartmap-v16", "vsu-smartmap-v17", "map-tiles-v1", "map-tiles-v2"],
+      keys: async () => [
+        "vsu-smartmap-v17",
+        "vsu-smartmap-v18",
+        "vsu-smartmap-html-v18",
+        "vsu-smartmap-rsc-v18",
+        "map-tiles-v1",
+        "map-tiles-v2",
+      ],
       delete: async (name: string) => {
         deletedCaches.push({ name, migratedUrls: [...migratedUrls] });
         return true;
@@ -509,7 +528,7 @@ test("tile cache upgrades retain allowed providers but defer OSM Standard to the
   assert.ok(!v2Entries.has(nonTileUrl));
   assert.ok(v2Entries.size <= 400);
   assert.deepEqual(deletedCaches, [
-    { name: "vsu-smartmap-v16", migratedUrls: [validTileUrl] },
+    { name: "vsu-smartmap-v17", migratedUrls: [validTileUrl] },
     { name: "map-tiles-v1", migratedUrls: [validTileUrl] },
   ]);
 

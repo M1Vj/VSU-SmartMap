@@ -1,27 +1,26 @@
 import type { Metadata } from "next";
 import { EventsView } from "@/components/events/events-view";
 import { getEventsCached } from "@/lib/actions/events";
-import type { EventCategory } from "@/lib/types/events";
+import {
+  buildEventFiltersForTimeframe,
+  parseEventsPageSearchParams,
+} from "@/lib/events/filters";
 
 export const metadata: Metadata = {
   title: "Events",
   description: "Stay updated with what's happening around VSU.",
 };
 
-export default async function EventsPage(props: { searchParams: Promise<any> }) {
+type RawSearchParams = Record<string, string | string[] | undefined>;
+
+export default async function EventsPage(props: {
+  searchParams: Promise<RawSearchParams>;
+}) {
   const searchParams = await props.searchParams;
-  const query = searchParams?.q;
-  const categoryParam = searchParams?.category;
+  const parsedParams = parseEventsPageSearchParams(searchParams);
+  const filters = buildEventFiltersForTimeframe(parsedParams);
 
-  const category = (categoryParam && categoryParam !== "all")
-    ? (categoryParam as EventCategory)
-    : undefined;
-
-  const result = await getEventsCached({
-    query,
-    category,
-    timeframe: "upcoming",
-  }).catch((err) => ({
+  const result = await getEventsCached(filters).catch((err) => ({
     data: [],
     error: { message: err instanceof Error ? err.message : String(err) },
   }));
@@ -52,7 +51,7 @@ export default async function EventsPage(props: { searchParams: Promise<any> }) 
           </div>
         )}
 
-        <EventsView events={events || []} />
+        <EventsView events={events || []} timeframe={parsedParams.timeframe} />
       </div>
     </div>
   );

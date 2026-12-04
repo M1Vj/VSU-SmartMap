@@ -18,6 +18,8 @@ test("chat ops CSV export authenticates before its bounded sanitized query", asy
 test("authorized CSV export filters persisted current and historic model IDs exactly", async () => {
   const modelFilters: string[] = [];
   let queryCount = 0;
+  let shouldFailDb = false;
+  let customTurnRows: Array<Record<string, unknown>> | null = null;
   const fixtureModels = ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-2.5-flash"];
   const client = {
     from(table: string) {
@@ -35,13 +37,19 @@ test("authorized CSV export filters persisted current and historic model IDs exa
           return builder;
         },
         async range() {
+          if (shouldFailDb) {
+            return { error: { message: "database unavailable" }, data: null };
+          }
+          if (customTurnRows && table === "ai_chat_turns") {
+            return { error: null, data: customTurnRows };
+          }
           return { error: null, data: table !== "ai_chat_turns" ? [] : fixtureModels
             .filter((model) => !selection || model === selection)
             .map((model) => ({
               id: model, created_at: "2026-08-01T01:00:00.000Z", release_id: "fixture-release",
               request_id: "fixture-request", user_message: "Synthetic question", assistant_message: "Synthetic answer",
               outcome: "live", requested_model: model, selected_model: model, cache_state: "miss",
-              retrieved_record_ids: [], validation_status: "pass", review_status: "unreviewed",
+              retrieved_record_ids: [], validation_status: "pass", review_status: "unreviewed", review_note: null,
             })) };
         },
       };
@@ -85,4 +93,27 @@ test("authorized CSV export filters persisted current and historic model IDs exa
     for (const model of fixtureModels) assert.ok(csv.includes(`"${model}"`));
   }
   assert.deepEqual(modelFilters, fixtureModels);
+
+  // Leading-whitespace CSV formula payloads are neutralized
+  customTurnRows = [{
+    id: "formula-row", created_at: "2026-08-01T01:00:00.000Z", release_id: "fixture-release",
+    request_id: "  =HYPERLINK(\"https://bad\")", user_message: "  +cmd|' /C calc'!A0",
+    assistant_message: "\t=SUM(1,2)", outcome: "live", requested_model: "gemini-3.8-flash",
+    selected_model: "gemini-3.8-flash", cache_state: "miss", retrieved_record_ids: [],
+    validation_status: "pass", review_status: "unreviewed", review_note: null,
+  }];
+  const formulaRes = await GET(new NextRequest("https://example.test/api/admin/chat-ops/export"));
+  assert.equal(formulaRes.status, 200);
+  const formulaCsv = await formulaRes.text();
+  assert.match(formulaCsv, /"'  =HYPERLINK/);
+  assert.match(formulaCsv, /"'\+cmd/);
+  customTurnRows = null;
+
+  // DB errors propagate as HTTP 500 JSON instead of empty CSV
+  shouldFailDb = true;
+  const errorRes = await GET(new NextRequest("https://example.test/api/admin/chat-ops/export"));
+  assert.equal(errorRes.status, 500);
+  assert.equal(errorRes.headers.get("cache-control"), "private, no-store");
+  assert.deepEqual(await errorRes.json(), { error: "Unable to export chat operations." });
+  shouldFailDb = false;
 });

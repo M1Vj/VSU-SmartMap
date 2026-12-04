@@ -1,8 +1,8 @@
 import type { Metadata } from "next";
 import { AdminBreadcrumbs } from '@/components/admin/admin-breadcrumbs';
 import { FacilitiesPageClient } from '@/components/admin/facilities-page-client';
+import { requireAdminSession } from '@/lib/auth/server';
 import { getFacilities } from '@/lib/supabase/queries/facilities';
-import { getSupabaseServerClient } from '@/lib/supabase/server-client';
 
 export const dynamic = 'force-dynamic';
 
@@ -12,8 +12,8 @@ export const metadata: Metadata = {
 };
 
 export default async function FacilitiesPage() {
-  const client = await getSupabaseServerClient();
-  const { data, error } = await getFacilities({ client });
+  const admin = await requireAdminSession();
+  const { data, error } = await getFacilities({ client: admin.client });
 
   if (error) {
     throw new Error(error.message);

@@ -5,7 +5,15 @@ import { SITE_URL as siteUrl } from "@/lib/seo";
 export default function sitemap(): MetadataRoute.Sitemap {
   const now = new Date();
 
-  return ["", "/directory", "/events", "/chat", "/info"].map((path) => ({
+  return [
+    "",
+    "/schedule",
+    "/boarding-houses",
+    "/directory",
+    "/events",
+    "/chat",
+    "/info",
+  ].map((path) => ({
     url: `${siteUrl}${path}`,
     lastModified: now,
     changeFrequency: "weekly",

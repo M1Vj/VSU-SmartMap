@@ -27,15 +27,27 @@ export default function DirectoryPage() {
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
+    let cancelled = false;
+
     const load = async () => {
       setIsLoading(true);
 
-      const fetchFacilities = async () => {
+      const cached = await getCachedFacilities();
+      if (cancelled) return;
+      if (cached && cached.length > 0) {
+        setFacilities(cached);
+        setIsLoading(false);
+      }
+
+      try {
         const { data, error: fetchError } = await getFacilitiesLite();
+        if (cancelled) return;
 
         if (fetchError || !data) {
-          const cached = await getCachedFacilities();
-          if (cached && cached.length > 0) {
+          const fallbackCached = cached ?? (await getCachedFacilities());
+          if (cancelled) return;
+          if (fallbackCached && fallbackCached.length > 0) {
+            setFacilities(fallbackCached);
             setError(null);
           } else {
             setError("Failed to load facilities. Please try again later.");
@@ -45,21 +57,29 @@ export default function DirectoryPage() {
           return;
         }
 
-        setCachedFacilities(data as unknown as Facility[]);
+        void setCachedFacilities(data as unknown as Facility[]);
         setFacilities(data as unknown as Facility[]);
         setError(null);
         setIsLoading(false);
-      };
-
-      const cached = await getCachedFacilities();
-      if (cached && cached.length > 0) {
-        setFacilities(cached);
+      } catch {
+        if (cancelled) return;
+        const fallbackCached = cached ?? (await getCachedFacilities());
+        if (cancelled) return;
+        if (fallbackCached && fallbackCached.length > 0) {
+          setFacilities(fallbackCached);
+          setError(null);
+        } else {
+          setError("Failed to load facilities. Please try again later.");
+          setFacilities([]);
+        }
+        setIsLoading(false);
       }
-
-      void fetchFacilities();
     };
 
     void load();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   if (error && facilities.length === 0) {

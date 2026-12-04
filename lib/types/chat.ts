@@ -13,6 +13,7 @@ export interface EventMatch {
   title: string;
   startTime: string;
   endTime: string;
+  locationId?: string;
   locationText?: string;
   category: string;
 }
@@ -42,6 +43,7 @@ export interface ChatMessage {
   events?: EventMatch[];
   boardingHouses?: BoardingHouseMatch[];
   followUp?: string | null;
+  followUps?: string[];
   turnId?: string;
   feedbackToken?: string;
   requestId?: string;

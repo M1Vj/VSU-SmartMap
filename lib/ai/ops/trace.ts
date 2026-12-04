@@ -26,6 +26,8 @@ type FinalizeChatTurnInput = {
   outcome: ChatOutcome;
   selectedModel?: string;
   attemptCount?: number;
+  inputTokens?: number;
+  outputTokens?: number;
   validationStatus: ChatValidationStatus;
   validationReasons?: string[];
   retrievedRecordIds?: string[];
@@ -77,6 +79,8 @@ export function createChatTurnSession(input: ChatTurnSessionInput): ChatTurnSess
         latencyMs: Math.max(0, completedAt - startedAt),
         timeToFirstTokenMs:
           firstTokenAt === undefined ? undefined : Math.max(0, firstTokenAt - startedAt),
+        inputTokens: finalInput.inputTokens,
+        outputTokens: finalInput.outputTokens,
         cacheState: finalInput.cacheState,
         retrievedRecordIds: finalInput.retrievedRecordIds ?? [],
         validationStatus: finalInput.validationStatus,

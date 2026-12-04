@@ -137,6 +137,36 @@ async function main() {
     .select("id")
     .single();
   if (appErr) throw appErr;
+  const seedDocTimestamp = Date.now();
+  const seedUploadedAt = new Date(seedDocTimestamp).toISOString();
+  const seedDeleteAfter = new Date(seedDocTimestamp + 90 * 24 * 60 * 60 * 1000).toISOString();
+  const { error: docsErr } = await sb.from("owner_verification_documents").insert([
+    {
+      application_id: app.id,
+      user_id: ownerUser.id,
+      storage_bucket: "boarding-house-verification",
+      storage_path: `${ownerUser.id}/${app.id}/identity-${seedDocTimestamp}-seed-id.webp`,
+      original_filename: "seed-id.webp",
+      mime_type: "image/webp",
+      size_bytes: 1024,
+      uploaded_at: seedUploadedAt,
+      upload_state: "confirmed",
+      delete_after: seedDeleteAfter,
+    },
+    {
+      application_id: app.id,
+      user_id: ownerUser.id,
+      storage_bucket: "boarding-house-verification",
+      storage_path: `${ownerUser.id}/${app.id}/authority-${seedDocTimestamp}-seed-authority.pdf`,
+      original_filename: "seed-authority.pdf",
+      mime_type: "application/pdf",
+      size_bytes: 2048,
+      uploaded_at: seedUploadedAt,
+      upload_state: "confirmed",
+      delete_after: seedDeleteAfter,
+    },
+  ]);
+  if (docsErr) throw docsErr;
   const { error: rpcErr } = await sb.rpc("approve_owner_application", {
     p_application_id: app.id,
     p_reviewer_id: admin.id,

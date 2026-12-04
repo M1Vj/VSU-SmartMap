@@ -34,6 +34,37 @@ const INSECURE_CONTEXT_MESSAGE =
 // before giving up. Each window is highWatchOptions.timeout long.
 const MAX_HIGH_ACCURACY_RETRIES = 1;
 
+export const HEADING_MIN_DELTA_DEG = 3;
+export const HEADING_MIN_INTERVAL_MS = 100;
+
+export function shouldAcceptHeadingUpdate(
+  prevHeading: number | null,
+  nextHeading: number,
+  lastUpdatedAt: number,
+  now: number,
+  minDeltaDeg = HEADING_MIN_DELTA_DEG,
+  minIntervalMs = HEADING_MIN_INTERVAL_MS,
+): { accept: boolean; quantized: number } {
+  const normalized = ((nextHeading % 360) + 360) % 360;
+  const quantized = Math.round(normalized) % 360;
+
+  if (prevHeading === null) {
+    return { accept: true, quantized };
+  }
+
+  if (now - lastUpdatedAt < minIntervalMs) {
+    return { accept: false, quantized };
+  }
+
+  const rawDelta = Math.abs(quantized - prevHeading);
+  const angularDelta = Math.min(rawDelta, 360 - rawDelta);
+  if (angularDelta < minDeltaDeg) {
+    return { accept: false, quantized };
+  }
+
+  return { accept: true, quantized };
+}
+
 function makeGeolocationError(code: number, message: string): GeolocationPositionError {
   return {
     code,
@@ -61,7 +92,7 @@ export function useGeolocation(options: UseGeolocationOptions = {}) {
     heading: null,
     error: null,
     isTracking: false,
-    isSupported: typeof navigator !== "undefined" && "geolocation" in navigator,
+    isSupported: false,
   });
 
   const watchIdRef = useRef<number | null>(null);
@@ -72,7 +103,16 @@ export function useGeolocation(options: UseGeolocationOptions = {}) {
   const retryCountRef = useRef(0);
   const lastErrorRef = useRef<{ code: number; message: string } | null>(null);
   const isTrackingRef = useRef(false);
+  const trackingSessionRef = useRef(0);
+  const orientationPermissionGrantedRef = useRef(false);
+  const lastHeadingRef = useRef<number | null>(null);
+  const lastHeadingAtRef = useRef(0);
   const handleErrorRef = useRef<(error: GeolocationPositionError) => void>(() => {});
+
+  useEffect(() => {
+    const supported = typeof navigator !== "undefined" && "geolocation" in navigator;
+    setState((prev) => (prev.isSupported === supported ? prev : { ...prev, isSupported: supported }));
+  }, []);
   const mergedOptions = useMemo((): PositionOptions => ({
     enableHighAccuracy: options.enableHighAccuracy ?? defaultOptions.enableHighAccuracy,
     timeout: options.timeout ?? defaultOptions.timeout,
@@ -273,13 +313,31 @@ export function useGeolocation(options: UseGeolocationOptions = {}) {
   }, [handleErrorInternal]);
 
   const handleOrientation = useCallback((event: DeviceOrientationEventWithCompass) => {
-    if (event.alpha !== null) {
-      const heading = event.webkitCompassHeading ?? (360 - event.alpha);
-      setState((prev) => ({
-        ...prev,
-        heading,
-      }));
+    if (event.alpha === null && typeof event.webkitCompassHeading !== "number") {
+      return;
     }
+    const rawHeading =
+      typeof event.webkitCompassHeading === "number"
+        ? event.webkitCompassHeading
+        : 360 - (event.alpha ?? 0);
+    if (!Number.isFinite(rawHeading)) return;
+
+    const now = Date.now();
+    const decision = shouldAcceptHeadingUpdate(
+      lastHeadingRef.current,
+      rawHeading,
+      lastHeadingAtRef.current,
+      now,
+    );
+    if (!decision.accept) return;
+
+    lastHeadingRef.current = decision.quantized;
+    lastHeadingAtRef.current = now;
+    setState((prev) =>
+      prev.heading === decision.quantized
+        ? prev
+        : { ...prev, heading: decision.quantized },
+    );
   }, []);
 
   const startTracking = useCallback(() => {
@@ -307,13 +365,17 @@ export function useGeolocation(options: UseGeolocationOptions = {}) {
       return;
     }
 
-    if (!state.isSupported) {
+    const isSupported =
+      state.isSupported || (typeof navigator !== "undefined" && "geolocation" in navigator);
+    if (!isSupported) {
       setState((prev) => ({
         ...prev,
         error: makeGeolocationError(2, "Geolocation is not supported by your browser."),
       }));
       return;
     }
+
+    const session = ++trackingSessionRef.current;
 
     hasUpgradedRef.current = false;
     hasFixRef.current = false;
@@ -332,12 +394,14 @@ export function useGeolocation(options: UseGeolocationOptions = {}) {
 
     navigator.geolocation.getCurrentPosition(
       (position) => {
+        if (session !== trackingSessionRef.current || !isTrackingRef.current) return;
         handleSuccess(position);
         if (isTrackingRef.current) {
           beginWatch("low");
         }
       },
       (error) => {
+        if (session !== trackingSessionRef.current || !isTrackingRef.current) return;
         const normalized = normalizeError(error);
         if (normalized.code === 1) {
           // If permission is denied, fail immediately and do not start watching
@@ -355,15 +419,21 @@ export function useGeolocation(options: UseGeolocationOptions = {}) {
     if (typeof DeviceOrientationEvent !== "undefined") {
       const requestPermission = (DeviceOrientationEvent as unknown as { requestPermission?: () => Promise<string> }).requestPermission;
       if (typeof requestPermission === "function") {
-        requestPermission()
-          .then((response: string) => {
-            if (response === "granted") {
-              window.addEventListener("deviceorientation", handleOrientation, true);
-            }
-          })
-          .catch((err) => {
-            console.warn("DeviceOrientationEvent permission denied:", err);
-          });
+        if (orientationPermissionGrantedRef.current) {
+          window.addEventListener("deviceorientation", handleOrientation, true);
+        } else {
+          requestPermission()
+            .then((response: string) => {
+              if (session !== trackingSessionRef.current || !isTrackingRef.current) return;
+              if (response === "granted") {
+                orientationPermissionGrantedRef.current = true;
+                window.addEventListener("deviceorientation", handleOrientation, true);
+              }
+            })
+            .catch((err) => {
+              console.warn("DeviceOrientationEvent permission denied:", err);
+            });
+        }
       } else {
         window.addEventListener("deviceorientation", handleOrientation, true);
       }
@@ -371,6 +441,7 @@ export function useGeolocation(options: UseGeolocationOptions = {}) {
   }, [state.isSupported, handleErrorInternal, handleSuccess, handleOrientation, beginWatch, escalateToHighAccuracy, normalizeError]);
 
   const stopTracking = useCallback(() => {
+    trackingSessionRef.current += 1;
     if (watchIdRef.current !== null) {
       navigator.geolocation.clearWatch(watchIdRef.current);
       watchIdRef.current = null;
@@ -410,6 +481,8 @@ export function useGeolocation(options: UseGeolocationOptions = {}) {
 
   useEffect(() => {
     return () => {
+      trackingSessionRef.current += 1;
+      isTrackingRef.current = false;
       if (watchIdRef.current !== null) {
         navigator.geolocation.clearWatch(watchIdRef.current);
         watchIdRef.current = null;

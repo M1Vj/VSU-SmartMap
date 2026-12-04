@@ -1,6 +1,6 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { ArrowLeft } from "lucide-react";
+import { AlertTriangle, ArrowLeft } from "lucide-react";
 
 import { requireOwnerSession } from "@/lib/auth/server";
 import { getSupabaseServiceRoleClient } from "@/lib/supabase/server-client";
@@ -32,7 +32,7 @@ export default async function EditOwnerListingPage({ params }: Props) {
   const { data: listing } = await serviceClient
     .from("boarding_house_listings")
     .select(
-      "id, owner_id, name, address_line, latitude, longitude, description, contact_phone, contact_facebook, contact_email, walking_minutes_to_campus_gate, occupancy_policies, wifi, water_included, electricity_included, private_bathroom, advance_months, deposit_months, cooking_allowed, furnished, air_conditioning, laundry_area, drying_area, parking, study_area, safety_features, appliance_fee, mobile_carriers, has_curfew, allows_visitors, allows_pets, smoking_allowed, curfew_time, boarding_house_photos(id, storage_bucket, storage_path, alt_text, sort_order), boarding_house_offerings(id, room_type, label, monthly_price, available_slots, capacity, size_sqm, has_aircon, private_bathroom, image_path, created_at)",
+      "id, owner_id, status, moderation_note, name, address_line, latitude, longitude, description, contact_phone, contact_facebook, contact_email, walking_minutes_to_campus_gate, occupancy_policies, wifi, water_included, electricity_included, private_bathroom, advance_months, deposit_months, cooking_allowed, furnished, air_conditioning, laundry_area, drying_area, parking, study_area, safety_features, appliance_fee, mobile_carriers, has_curfew, allows_visitors, allows_pets, smoking_allowed, curfew_time, boarding_house_photos(id, storage_bucket, storage_path, alt_text, sort_order), boarding_house_offerings(id, room_type, label, monthly_price, available_slots, capacity, size_sqm, has_aircon, private_bathroom, image_path, created_at)",
     )
     .eq("id", id)
     .maybeSingle();
@@ -120,10 +120,12 @@ export default async function EditOwnerListingPage({ params }: Props) {
     photos,
   };
 
+  const isSuspended = listing.status === "suspended";
+
   return (
-    <main className="min-h-[100dvh] bg-muted/30 px-4 py-6">
-      <div className="mx-auto max-w-4xl">
-        <header className="mb-5">
+    <div className="px-4 py-6">
+      <div className="mx-auto max-w-4xl space-y-5">
+        <header>
           <Link
             href="/owner"
             className="mb-3 inline-flex items-center gap-1 text-sm text-muted-foreground hover:text-foreground"
@@ -133,8 +135,25 @@ export default async function EditOwnerListingPage({ params }: Props) {
           </Link>
           <h1 className="text-2xl font-bold tracking-tight md:text-3xl">Edit listing</h1>
         </header>
-        <OwnerListingForm initial={initial} />
+        {isSuspended ? (
+          <div
+            role="alert"
+            className="rounded-2xl border border-red-300 bg-red-50 p-4 text-sm text-red-900 dark:border-red-900 dark:bg-red-950/40 dark:text-red-100"
+          >
+            <p className="flex items-center gap-2 font-bold">
+              <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
+              This listing is suspended and cannot be edited
+            </p>
+            <p className="mt-1.5 leading-relaxed">
+              {listing.moderation_note?.trim()
+                ? listing.moderation_note
+                : "Please contact the administrators to resolve the suspension before making changes."}
+            </p>
+          </div>
+        ) : (
+          <OwnerListingForm initial={initial} />
+        )}
       </div>
-    </main>
+    </div>
   );
 }

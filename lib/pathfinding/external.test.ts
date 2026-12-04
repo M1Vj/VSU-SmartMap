@@ -5,6 +5,7 @@ import {
   buildExternalRoutingUrl,
   buildGeoapifyRoutingUrl,
   buildOrsRoutingUrl,
+  fetchJsonWithTimeout,
   getExternalPath,
   resolveExternalRouteProviders,
 } from "./external.ts";
@@ -237,4 +238,101 @@ test("mid-flight abort prevents provider fallback", async () => {
 
   assert.equal(await resultPromise, null);
   assert.equal(fallbackCalls, 0);
+});
+
+test("fetchJsonWithTimeout aborts and rejects when response.json() stalls past timeout", async () => {
+  const originalFetch = globalThis.fetch;
+  let capturedSignal: AbortSignal | undefined;
+
+  globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    capturedSignal = init?.signal ?? undefined;
+    return {
+      ok: true,
+      json: () => new Promise<never>(() => {}),
+    } as unknown as Response;
+  }) as typeof fetch;
+
+  try {
+    await assert.rejects(
+      fetchJsonWithTimeout("https://routing.example.test/route", undefined, 40),
+      (error: unknown) => error instanceof DOMException && error.name === "TimeoutError",
+    );
+    assert.equal(capturedSignal?.aborted, true);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("fetchJsonWithTimeout aborts immediately when caller signal aborts during stalled response.json()", async () => {
+  const originalFetch = globalThis.fetch;
+  let capturedSignal: AbortSignal | undefined;
+  let markBodyStarted!: () => void;
+  const bodyStarted = new Promise<void>((resolve) => {
+    markBodyStarted = resolve;
+  });
+
+  globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+    capturedSignal = init?.signal ?? undefined;
+    return {
+      ok: true,
+      json: () => {
+        markBodyStarted();
+        return new Promise<never>(() => {});
+      },
+    } as unknown as Response;
+  }) as typeof fetch;
+
+  const caller = new AbortController();
+  try {
+    const pending = fetchJsonWithTimeout("https://routing.example.test/route", caller.signal, 5_000);
+    await bodyStarted;
+    caller.abort();
+
+    await assert.rejects(
+      pending,
+      (error: unknown) => error instanceof DOMException && error.name === "AbortError",
+    );
+    assert.equal(capturedSignal?.aborted, true);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("fetchJsonWithTimeout returns parsed JSON on OK response and null on non-OK response", async () => {
+  const originalFetch = globalThis.fetch;
+
+  try {
+    globalThis.fetch = (async () =>
+      ({
+        ok: true,
+        json: async () => ({ routes: [{ distance: 42 }] }),
+      }) as unknown as Response) as typeof fetch;
+
+    const okPayload = await fetchJsonWithTimeout<{ routes: Array<{ distance: number }> }>(
+      "https://routing.example.test/ok",
+      undefined,
+      500,
+    );
+    assert.deepEqual(okPayload, { routes: [{ distance: 42 }] });
+
+    let jsonCalled = false;
+    globalThis.fetch = (async () =>
+      ({
+        ok: false,
+        json: async () => {
+          jsonCalled = true;
+          return {};
+        },
+      }) as unknown as Response) as typeof fetch;
+
+    const errorPayload = await fetchJsonWithTimeout(
+      "https://routing.example.test/fail",
+      undefined,
+      500,
+    );
+    assert.equal(errorPayload, null);
+    assert.equal(jsonCalled, false);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });

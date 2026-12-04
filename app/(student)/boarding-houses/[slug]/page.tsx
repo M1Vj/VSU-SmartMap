@@ -2,6 +2,7 @@ import Link from "next/link";
 import type { ComponentType, ReactNode } from "react";
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
+import { formatDistanceToNowStrict } from "date-fns";
 import {
   AlertTriangle,
   ArrowLeft,
@@ -11,6 +12,7 @@ import {
   Phone,
   ShieldCheck,
   Star,
+  Tag,
   Wallet,
 } from "lucide-react";
 
@@ -26,9 +28,14 @@ import { PhotoGallery } from "@/components/boarding-houses/photo-gallery";
 import { ReviewList } from "@/components/boarding-houses/review-list";
 import { ReportForm, ReviewForm } from "@/components/boarding-houses/review-form";
 import { DetailWalkFact } from "@/components/boarding-houses/detail-walk-fact";
+import { DetailShortlistButton } from "@/components/boarding-houses/detail-shortlist-button";
 import { RoomOptionCard } from "@/components/boarding-houses/room-option-card";
 import { formatBoardingHousePriceRange } from "@/lib/boarding-houses/filters";
 import { formatAvailabilityLabel } from "@/lib/boarding-houses/labels";
+import {
+  calculateMoveInCash,
+  formatPesoAmount,
+} from "@/lib/boarding-houses/shortlist";
 import {
   BOARDING_HOUSE_MOBILE_CARRIER_LABELS,
   BOARDING_HOUSE_SAFETY_FEATURE_LABELS,
@@ -45,6 +52,7 @@ import {
   getBoardingHouseBySlug,
 } from "@/lib/supabase/queries/boarding-houses";
 import { getAuthorizedSession } from "@/lib/auth/server";
+import { SITE_TITLE, SITE_URL } from "@/lib/seo";
 import { getSupabaseServiceRoleClient } from "@/lib/supabase/server-client";
 import { cn } from "@/lib/utils";
 
@@ -86,10 +94,49 @@ export async function generateMetadata({
   const blurb = listing.description
     ? listing.description.replace(/\s+/g, " ").trim().slice(0, 140)
     : `${price} near VSU.`;
+  const description = `${listing.addressLine}. ${blurb}`;
+  const canonicalUrl = `${SITE_URL}/boarding-houses/${encodeURIComponent(listing.slug)}`;
+
+  const fallbackImageUrl = `${SITE_URL}/og-image.png`;
+  let imageUrl: string | undefined;
+  if (listing.thumbnailUrl && /^https:\/\//i.test(listing.thumbnailUrl)) {
+    try {
+      const parsed = new URL(listing.thumbnailUrl);
+      if (parsed.protocol === "https:") {
+        imageUrl = parsed.toString();
+      }
+    } catch {
+      imageUrl = undefined;
+    }
+  }
+
+  const socialImageUrl = imageUrl ?? fallbackImageUrl;
+  const openGraphImage = imageUrl
+    ? { url: imageUrl, alt: listing.name }
+    : {
+        url: fallbackImageUrl,
+        width: 1200,
+        height: 630,
+        alt: `${listing.name} — ${SITE_TITLE}`,
+      };
 
   return {
     title: listing.name,
-    description: `${listing.addressLine}. ${blurb}`,
+    description,
+    openGraph: {
+      type: "website",
+      siteName: SITE_TITLE,
+      title: listing.name,
+      description,
+      url: canonicalUrl,
+      images: [openGraphImage],
+    },
+    twitter: {
+      card: "summary_large_image",
+      title: listing.name,
+      description,
+      images: [socialImageUrl],
+    },
   };
 }
 
@@ -183,6 +230,14 @@ export default async function BoardingHouseDetailPage({
     listing.advanceMonths ?? null,
     listing.depositMonths ?? null,
   );
+  const moveInCash = calculateMoveInCash({
+    priceMin: listing.priceMin,
+    advanceMonths: listing.advanceMonths,
+    depositMonths: listing.depositMonths,
+  });
+  const priceFreshness = listing.priceChangedAt
+    ? formatPriceUpdatedAgo(listing.priceChangedAt)
+    : null;
 
   const connectivity = amenitySection([
     listing.amenities.wifi && "Wi-Fi",
@@ -234,7 +289,7 @@ export default async function BoardingHouseDetailPage({
         </Button>
 
         <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_340px]">
-          <main className="min-w-0 space-y-5">
+          <article className="min-w-0 space-y-5">
             <section className="overflow-hidden rounded-3xl border bg-card shadow-sm">
               <PhotoGallery photos={galleryPhotos} />
 
@@ -268,9 +323,20 @@ export default async function BoardingHouseDetailPage({
                       {ratingSummary}
                     </p>
                   </div>
-                  <p className="text-lg font-semibold text-primary">
-                    {formatBoardingHousePriceRange(listing)}
-                  </p>
+                  <div className="flex flex-col items-start gap-1 md:items-end">
+                    <p className="text-lg font-semibold text-primary">
+                      {formatBoardingHousePriceRange(listing)}
+                    </p>
+                    {priceFreshness && (
+                      <Badge
+                        variant="outline"
+                        className="gap-1 rounded-full text-xs font-normal text-muted-foreground"
+                      >
+                        <Tag className="h-3 w-3" aria-hidden="true" />
+                        Price updated {priceFreshness}
+                      </Badge>
+                    )}
+                  </div>
                 </div>
 
                 <p className="whitespace-pre-line text-sm leading-7 text-muted-foreground md:text-base">
@@ -308,7 +374,7 @@ export default async function BoardingHouseDetailPage({
                 isAuthenticated={Boolean(session)}
               />
             </section>
-          </main>
+          </article>
 
           <aside className="space-y-4 lg:self-start">
             <Card className="shadow-sm">
@@ -325,6 +391,29 @@ export default async function BoardingHouseDetailPage({
                   label={formatAvailabilityLabel(listing.availableSlots)}
                 />
                 {moveInTerms && <Fact icon={Wallet} label={moveInTerms} />}
+                {moveInCash && (
+                  <div className="rounded-xl border bg-background px-3 py-2.5">
+                    <p className="text-xs font-medium text-muted-foreground">
+                      Estimated move-in cash
+                    </p>
+                    <p className="mt-0.5 text-base font-bold text-foreground">
+                      {formatPesoAmount(moveInCash.totalMoveInCash)}
+                    </p>
+                    <p className="mt-0.5 text-xs text-muted-foreground">
+                      1st month ({formatPesoAmount(moveInCash.firstMonthRent)})
+                      {moveInCash.advanceMonths > 0
+                        ? ` + ${moveInCash.advanceMonths} mo advance`
+                        : ""}
+                      {moveInCash.depositMonths > 0
+                        ? ` + ${moveInCash.depositMonths} mo deposit`
+                        : ""}
+                    </p>
+                  </div>
+                )}
+                <DetailShortlistButton
+                  listingId={listing.id}
+                  listingName={listing.name}
+                />
                 <Button asChild className="mt-2 w-full rounded-full">
                   <Link href={mapHref}>View on centralized map</Link>
                 </Button>
@@ -482,6 +571,12 @@ function formatMonthlyPeso(value: number): string {
     currency: "PHP",
     maximumFractionDigits: 0,
   }).format(value);
+}
+
+function formatPriceUpdatedAgo(timestamp: string): string {
+  const parsed = new Date(timestamp);
+  if (Number.isNaN(parsed.getTime())) return "recently";
+  return `${formatDistanceToNowStrict(parsed)} ago`;
 }
 
 function Fact({

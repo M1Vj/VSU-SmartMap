@@ -1,7 +1,27 @@
-import { db } from "@/lib/db";
+import { db, type OfflineAction, type VSUDatabase } from "@/lib/db";
 import { toast } from "sonner";
 import { createSuggestion } from "@/lib/supabase/queries/suggestions";
 import { type SuggestionInsert } from "@/lib/types/suggestion";
+
+export const MAX_SYNC_RETRIES = 3;
+
+export interface SyncQueueNotifier {
+  loading: (message: string, options?: { id?: string }) => unknown;
+  dismiss: (id?: string) => unknown;
+  success: (message: string) => unknown;
+  error: (message: string) => unknown;
+  info: (message: string) => unknown;
+}
+
+export interface SyncQueueDeps {
+  database?: VSUDatabase;
+  handleCreateSuggestion?: (
+    payload: SuggestionInsert,
+  ) => Promise<{ error?: unknown } | undefined>;
+  notifier?: SyncQueueNotifier;
+}
+
+let inFlightSync: Promise<void> | null = null;
 
 export async function addToSyncQueue(action: string, payload: unknown) {
   try {
@@ -9,6 +29,7 @@ export async function addToSyncQueue(action: string, payload: unknown) {
       action,
       payload,
       timestamp: Date.now(),
+      retries: 0,
     });
     toast.info("Offline: Saved to device. Will sync when online.");
   } catch (error) {
@@ -17,66 +38,137 @@ export async function addToSyncQueue(action: string, payload: unknown) {
   }
 }
 
-export async function processSyncQueue() {
-  if (typeof window === "undefined" || !navigator.onLine) return;
+async function handleFailedItem(
+  database: VSUDatabase,
+  item: OfflineAction,
+): Promise<"retried" | "dropped"> {
+  const nextRetries = (item.retries ?? 0) + 1;
 
-  const count = await db.offline_queue.count();
+  if (item.id === undefined) {
+    return "dropped";
+  }
+
+  if (nextRetries >= MAX_SYNC_RETRIES) {
+    console.warn(
+      `[sync-queue] Dropping action "${item.action}" (id=${item.id}) after ${nextRetries} failed attempts.`,
+    );
+    await database.offline_queue.delete(item.id);
+    return "dropped";
+  }
+
+  await database.offline_queue.update(item.id, { retries: nextRetries });
+  return "retried";
+}
+
+async function runSyncQueue(deps: SyncQueueDeps = {}): Promise<void> {
+  const database = deps.database ?? db;
+  const handleCreateSuggestion = deps.handleCreateSuggestion ?? createSuggestion;
+  const notifier = deps.notifier ?? toast;
+
+  if (!database) return;
+
+  const count = await database.offline_queue.count();
   if (count === 0) return;
 
-  const pending = await db.offline_queue.orderBy('timestamp').toArray();
+  const pending = await database.offline_queue.orderBy("timestamp").toArray();
 
   let successCount = 0;
   let failCount = 0;
+  let droppedCount = 0;
 
-  toast.loading("Syncing offline data...", { id: "sync-toast" });
+  notifier.loading("Syncing offline data...", { id: "sync-toast" });
 
-  for (const item of pending) {
-    try {
-      let result;
-
-      switch (item.action) {
-        case 'CREATE_SUGGESTION':
-          // Reconstruct Date objects if needed because IndexedDB/JSON serialization might turn them to strings
-          // Supabase expects ISO strings for dates usually, but let's check payload structure.
-          result = await createSuggestion(item.payload as SuggestionInsert);
-          break;
-        default:
-          console.warn("Unknown sync action:", item.action);
-          // If unknown, maybe we should delete it to avoid stuck queue? 
-          // For now, let's keep it but skip delete.
-          continue;
+  try {
+    for (const item of pending) {
+      if (typeof navigator !== "undefined" && !navigator.onLine) {
+        break;
       }
 
-      if (result.error) {
-        console.error("Sync error for item:", item, result.error);
-        failCount++;
-        // Decide if we should keep it in queue or not. 
-        // If it's a validation error, it will never pass. 
-        // If it's a network error, we probably wouldn't be here (navigator.onLine check).
-        // Let's keep it if it's strictly a 500 or network issue, but remove if 400.
-        // For simplicity, we'll leave it for now and retry next time, 
-        // OR we can implement a retry count. 
-        // Let's assume transient errors for now.
-      } else {
-        // Success
-        if (item.id) {
-          await db.offline_queue.delete(item.id);
+      if ((item.retries ?? 0) >= MAX_SYNC_RETRIES) {
+        if (item.id !== undefined) {
+          await database.offline_queue.delete(item.id);
         }
-        successCount++;
+        droppedCount++;
+        continue;
       }
 
-    } catch (e) {
-      console.error("Sync exception:", e);
-      failCount++;
-    }
-  }
+      try {
+        let result: { error?: unknown } | undefined;
 
-  toast.dismiss("sync-toast");
+        switch (item.action) {
+          case "CREATE_SUGGESTION":
+            result = await handleCreateSuggestion(item.payload as SuggestionInsert);
+            break;
+          default:
+            console.warn("[sync-queue] Dropping unknown sync action:", item.action);
+            if (item.id !== undefined) {
+              await database.offline_queue.delete(item.id);
+            }
+            droppedCount++;
+            continue;
+        }
+
+        if (result?.error) {
+          if (typeof navigator !== "undefined" && !navigator.onLine) {
+            break;
+          }
+          console.error("Sync error for item:", item, result.error);
+          const outcome = await handleFailedItem(database, item);
+          if (outcome === "dropped") {
+            droppedCount++;
+          } else {
+            failCount++;
+          }
+        } else {
+          if (item.id !== undefined) {
+            await database.offline_queue.delete(item.id);
+          }
+          successCount++;
+        }
+      } catch (error) {
+        if (typeof navigator !== "undefined" && !navigator.onLine) {
+          break;
+        }
+        console.error("Sync exception:", error);
+        const outcome = await handleFailedItem(database, item);
+        if (outcome === "dropped") {
+          droppedCount++;
+        } else {
+          failCount++;
+        }
+      }
+    }
+  } finally {
+    notifier.dismiss("sync-toast");
+  }
 
   if (successCount > 0) {
-    toast.success(`Synced ${successCount} item(s).`);
+    notifier.success(`Synced ${successCount} item(s).`);
   }
   if (failCount > 0) {
-    toast.error(`Failed to sync ${failCount} item(s).`);
+    notifier.error(`Failed to sync ${failCount} item(s). Will retry when online.`);
   }
+  if (droppedCount > 0) {
+    notifier.error(
+      `Removed ${droppedCount} offline item(s) after repeated sync failures.`,
+    );
+  }
+}
+
+export function processSyncQueue(deps?: SyncQueueDeps): Promise<void> {
+  if (typeof window === "undefined" || !navigator.onLine) {
+    return Promise.resolve();
+  }
+
+  if (inFlightSync) {
+    return inFlightSync;
+  }
+
+  const run = runSyncQueue(deps).finally(() => {
+    if (inFlightSync === run) {
+      inFlightSync = null;
+    }
+  });
+  inFlightSync = run;
+  return run;
 }

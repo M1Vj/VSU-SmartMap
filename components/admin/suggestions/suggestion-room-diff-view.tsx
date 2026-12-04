@@ -1,7 +1,7 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useState, useTransition } from "react";
+import { useEffect, useRef, useState, useTransition } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -10,9 +10,13 @@ import type { Suggestion } from "@/lib/types/suggestion";
 import type { RoomFormValues } from "@/lib/validation/room";
 import { cn } from "@/lib/utils";
 import { formatDatePH } from "@/lib/utils/date";
-import { approveSuggestion, rejectSuggestion } from "@/app/admin/suggestions/actions";
+import {
+  approveSuggestion,
+  rejectSuggestion,
+  type SuggestionReviewBinding,
+} from "@/app/admin/suggestions/actions";
 import { ConfirmDialog } from "@/components/admin/confirm-dialog";
-import { Pencil } from "lucide-react";
+import { Pencil, RefreshCw } from "lucide-react";
 import { toast } from "sonner";
 import {
   Dialog,
@@ -45,6 +49,7 @@ interface RoomRow {
 interface SuggestionRoomDiffViewProps {
   suggestion: Suggestion;
   payload: Partial<RoomFormValues>;
+  reviewBinding: SuggestionReviewBinding;
   currentRoom: RoomRow | null;
   targetFacility: Facility | null;
 }
@@ -93,14 +98,17 @@ const hasDifference = (
 export function SuggestionRoomDiffView({
   suggestion,
   payload,
+  reviewBinding,
   currentRoom,
   targetFacility,
 }: SuggestionRoomDiffViewProps) {
   const [editedPayload, setEditedPayload] = useState<Partial<RoomFormValues>>(payload);
+  const [draftPayload, setDraftPayload] = useState<Partial<RoomFormValues>>(payload);
   const [isEditing, setIsEditing] = useState(false);
   const [pending, startTransition] = useTransition();
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [revisionResetNotice, setRevisionResetNotice] = useState<string | null>(null);
   const [zoomImage, setZoomImage] = useState<string | null>(null);
 
   const [showApproveDialog, setShowApproveDialog] = useState(false);
@@ -108,7 +116,67 @@ export function SuggestionRoomDiffView({
   const [rejectionReason, setRejectionReason] = useState("");
 
   const router = useRouter();
+  const reviewRevisionKey = [
+    suggestion.id,
+    suggestion.status,
+    reviewBinding.expectedSuggestionType,
+    reviewBinding.expectedSuggestionRevision,
+    reviewBinding.expectedParentFacilityId ?? "",
+    reviewBinding.expectedRoomId ?? "",
+    reviewBinding.expectedTargetUpdatedAt ?? "",
+  ].join(":");
+  const lastRevisionKeyRef = useRef(reviewRevisionKey);
+  const reviewGenerationRef = useRef(0);
+  const editGenerationRef = useRef(0);
+  const hasLocalEditsRef = useRef(false);
+
+  useEffect(() => {
+    if (lastRevisionKeyRef.current === reviewRevisionKey) return;
+    lastRevisionKeyRef.current = reviewRevisionKey;
+    reviewGenerationRef.current += 1;
+    setEditedPayload(payload);
+    setDraftPayload(payload);
+    setIsEditing(false);
+    setShowApproveDialog(false);
+    setError(null);
+    if (hasLocalEditsRef.current) {
+      setRevisionResetNotice(
+        "A newer review revision was loaded. Your unsaved draft edits were reset to match the latest data.",
+      );
+      hasLocalEditsRef.current = false;
+    } else {
+      setRevisionResetNotice(null);
+    }
+  }, [reviewRevisionKey, payload]);
+
+  const isEditRoom = suggestion.type === "EDIT_ROOM";
+  const missingParentFacility =
+    suggestion.type === "ADD_ROOM"
+    && (!targetFacility || !reviewBinding.expectedParentFacilityId || !reviewBinding.expectedTargetUpdatedAt);
+  const missingTargetRoom =
+    isEditRoom
+    && (!currentRoom || !reviewBinding.expectedRoomId || !reviewBinding.expectedTargetUpdatedAt);
   const disabled = pending || suggestion.status !== "PENDING";
+  const approveDisabled = disabled || missingParentFacility || missingTargetRoom;
+
+  const handleOpenEdit = () => {
+    editGenerationRef.current = reviewGenerationRef.current;
+    setDraftPayload({ ...editedPayload });
+    setIsEditing(true);
+  };
+
+  const handleCancelEdit = () => {
+    setDraftPayload({ ...editedPayload });
+    setIsEditing(false);
+  };
+
+  const handleSaveEdit = () => {
+    if (editGenerationRef.current !== reviewGenerationRef.current) return;
+    hasLocalEditsRef.current = true;
+    setRevisionResetNotice(null);
+    setEditedPayload({ ...draftPayload });
+    setIsEditing(false);
+  };
 
   const handleApproveClick = () => {
     setError(null);
@@ -118,8 +186,10 @@ export function SuggestionRoomDiffView({
 
   const executeApprove = () => {
     setShowApproveDialog(false);
+    const generation = reviewGenerationRef.current;
     startTransition(async () => {
-      const result = await approveSuggestion(suggestion.id, editedPayload);
+      const result = await approveSuggestion(suggestion.id, editedPayload, reviewBinding);
+      if (reviewGenerationRef.current !== generation) return;
       if (result?.error) {
         setError(result.error);
         toast.error("Failed to approve room suggestion");
@@ -140,8 +210,10 @@ export function SuggestionRoomDiffView({
 
   const executeReject = () => {
     setShowRejectDialog(false);
+    const generation = reviewGenerationRef.current;
     startTransition(async () => {
       const result = await rejectSuggestion(suggestion.id, rejectionReason || undefined);
+      if (reviewGenerationRef.current !== generation) return;
       if (result?.error) {
         setError(result.error);
         toast.error("Failed to reject room suggestion");
@@ -183,14 +255,57 @@ export function SuggestionRoomDiffView({
         </div>
       )}
 
+      {revisionResetNotice && (
+        <div
+          role="status"
+          className="rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200"
+        >
+          {revisionResetNotice}
+        </div>
+      )}
+
+      {missingParentFacility && (
+        <div
+          role="alert"
+          className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive"
+        >
+          The parent facility could not be loaded or is missing a revision token. Approval is disabled until the parent facility is available; reload the page or reject the suggestion.
+        </div>
+      )}
+
+      {missingTargetRoom && (
+        <div
+          role="alert"
+          className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive"
+        >
+          The target room could not be loaded or is missing a revision token. Approval is disabled until the room is loaded; reload the page or reject the suggestion.
+        </div>
+      )}
+
       {message && (
         <div className="rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950 dark:text-emerald-200">
           {message}
         </div>
       )}
       {error && (
-        <div className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive">
-          {error}
+        <div
+          role="alert"
+          className="flex flex-col gap-3 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-3 text-sm text-destructive sm:flex-row sm:items-center sm:justify-between"
+        >
+          <span>{error}</span>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            className="w-fit shrink-0 gap-1.5"
+            onClick={() => {
+              setError(null);
+              router.refresh();
+            }}
+          >
+            <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+            Reload review
+          </Button>
         </div>
       )}
 
@@ -246,7 +361,7 @@ export function SuggestionRoomDiffView({
                 size="sm"
                 variant="ghost"
                 className="h-7 gap-1 px-2 text-xs"
-                onClick={() => setIsEditing(true)}
+                onClick={handleOpenEdit}
               >
                 <Pencil className="h-3 w-3" />
                 Edit
@@ -317,7 +432,7 @@ export function SuggestionRoomDiffView({
       </div>
 
       <div className="flex flex-wrap gap-3">
-        <Button onClick={handleApproveClick} disabled={disabled}>
+        <Button onClick={handleApproveClick} disabled={approveDisabled}>
           {pending ? "Working..." : "Approve"}
         </Button>
         <Button onClick={handleRejectClick} disabled={disabled} variant="outline">
@@ -334,8 +449,12 @@ export function SuggestionRoomDiffView({
 
       <ConfirmDialog
         open={showApproveDialog}
-        title="Approve Room Suggestion"
-        description="Are you sure you want to approve this room suggestion? This will add the room to the facility immediately."
+        title={isEditRoom ? "Approve Room Edit" : "Approve Room Addition"}
+        description={
+          isEditRoom
+            ? "Are you sure you want to approve this room edit? This will update the room details immediately."
+            : "Are you sure you want to approve this room suggestion? This will add the room to the facility immediately."
+        }
         confirmLabel="Approve"
         confirmVariant="default"
         onConfirm={executeApprove}
@@ -373,7 +492,16 @@ export function SuggestionRoomDiffView({
         </DialogScaffoldContent>
       </Dialog>
 
-      <Dialog open={isEditing} onOpenChange={setIsEditing}>
+      <Dialog
+        open={isEditing}
+        onOpenChange={(open) => {
+          if (!open) {
+            handleCancelEdit();
+          } else {
+            handleOpenEdit();
+          }
+        }}
+      >
         <DialogScaffoldContent className="sm:max-w-md">
           <DialogScaffoldHeader>
             <DialogTitle>Edit Room Suggestion</DialogTitle>
@@ -390,9 +518,9 @@ export function SuggestionRoomDiffView({
                 </div>
                 <Input
                   id="edit-roomCode"
-                  value={editedPayload.roomCode ?? ""}
+                  value={draftPayload.roomCode ?? ""}
                   onChange={(e) =>
-                    setEditedPayload({ ...editedPayload, roomCode: e.target.value })
+                    setDraftPayload({ ...draftPayload, roomCode: e.target.value })
                   }
                 />
               </div>
@@ -404,10 +532,10 @@ export function SuggestionRoomDiffView({
                 <Input
                   id="edit-floor"
                   type="number"
-                  value={editedPayload.floor ?? ""}
+                  value={draftPayload.floor ?? ""}
                   onChange={(e) =>
-                    setEditedPayload({
-                      ...editedPayload,
+                    setDraftPayload({
+                      ...draftPayload,
                       floor: e.target.value === "" ? undefined : Number(e.target.value),
                     })
                   }
@@ -421,9 +549,9 @@ export function SuggestionRoomDiffView({
               </div>
               <Input
                 id="edit-name"
-                value={editedPayload.name ?? ""}
+                value={draftPayload.name ?? ""}
                 onChange={(e) =>
-                  setEditedPayload({ ...editedPayload, name: e.target.value })
+                  setDraftPayload({ ...draftPayload, name: e.target.value })
                 }
               />
             </div>
@@ -434,19 +562,19 @@ export function SuggestionRoomDiffView({
               </div>
               <Textarea
                 id="edit-description"
-                value={editedPayload.description ?? ""}
+                value={draftPayload.description ?? ""}
                 onChange={(e) =>
-                  setEditedPayload({ ...editedPayload, description: e.target.value })
+                  setDraftPayload({ ...draftPayload, description: e.target.value })
                 }
                 rows={3}
               />
             </div>
           </DialogScaffoldBody>
           <DialogScaffoldFooter>
-            <Button variant="ghost" onClick={() => setIsEditing(false)}>
+            <Button variant="ghost" onClick={handleCancelEdit}>
               Cancel
             </Button>
-            <Button onClick={() => setIsEditing(false)}>
+            <Button onClick={handleSaveEdit}>
               Update Proposal
             </Button>
           </DialogScaffoldFooter>

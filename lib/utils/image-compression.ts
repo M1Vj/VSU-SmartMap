@@ -101,16 +101,41 @@ export async function prepareImagePreviewFile(file: File): Promise<File> {
   return result.file;
 }
 
+const MIME_TO_EXTENSION: Record<string, string> = {
+  "image/webp": ".webp",
+  "image/jpeg": ".jpg",
+  "image/png": ".png",
+  "image/gif": ".gif",
+  "image/avif": ".avif",
+};
+
+function buildOutputFile(
+  blob: Blob,
+  originalName: string,
+  fallbackType: string,
+): { file: File; format: string } {
+  const outputType = (blob.type || fallbackType || "application/octet-stream").toLowerCase();
+  const ext = MIME_TO_EXTENSION[outputType] ?? (imageExtension(originalName) || ".bin");
+  const outputName = originalName.includes(".")
+    ? originalName.replace(/\.[^.]+$/, ext)
+    : `${originalName}${ext}`;
+  const format = outputType.startsWith("image/")
+    ? outputType.slice("image/".length)
+    : ext.replace(/^\./, "");
+
+  return {
+    file: new File([blob], outputName, { type: outputType }),
+    format,
+  };
+}
+
 export async function compressImage(file: File): Promise<CompressionResult> {
   const { compression, compressedMaxMB } = STORAGE_LIMITS;
   const targetBytes = compressedMaxMB * 1024 * 1024;
   const validationError = validateImageSource(file);
   if (validationError) throw new Error(validationError);
   const compressionSource = await decodeHeic(file);
-
-  const webpName = file.name.includes(".")
-    ? file.name.replace(/\.[^.]+$/, ".webp")
-    : `${file.name}.webp`;
+  const fallbackType = compressionSource.type || file.type;
 
   for (const step of COMPRESSION_STEPS) {
     const options = {
@@ -123,16 +148,18 @@ export async function compressImage(file: File): Promise<CompressionResult> {
 
     try {
       const compressedBlob = await imageCompression(compressionSource, options);
-      const compressedFile = new File([compressedBlob], webpName, {
-        type: "image/webp",
-      });
+      const { file: compressedFile, format } = buildOutputFile(
+        compressedBlob,
+        file.name,
+        fallbackType,
+      );
 
       if (compressedFile.size <= targetBytes) {
         return {
           file: compressedFile,
           originalSize: file.size,
           compressedSize: compressedFile.size,
-          format: "webp",
+          format,
         };
       }
     } catch (error) {
@@ -151,9 +178,11 @@ export async function compressImage(file: File): Promise<CompressionResult> {
     initialQuality: finalStep.quality,
   });
 
-  const finalFile = new File([compressedBlob], webpName, {
-    type: "image/webp",
-  });
+  const { file: finalFile, format: finalFormat } = buildOutputFile(
+    compressedBlob,
+    file.name,
+    fallbackType,
+  );
 
   if (finalFile.size > targetBytes) {
     throw new Error(
@@ -165,6 +194,6 @@ export async function compressImage(file: File): Promise<CompressionResult> {
     file: finalFile,
     originalSize: file.size,
     compressedSize: finalFile.size,
-    format: "webp",
+    format: finalFormat,
   };
 }

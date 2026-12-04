@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from 'react';
 import Image from 'next/image';
+import { z } from 'zod';
 import { roomSchema, type RoomFormValues } from '@/lib/validation/room';
 import { STORAGE_LIMITS } from '@/lib/constants/storage';
 import { prepareImagePreviewFile, validateImageSource } from '@/lib/utils/image-compression';
@@ -12,12 +13,20 @@ import { Textarea } from '@/components/ui/textarea';
 import { ImageZoomDialog } from '@/components/ui/image-zoom-dialog';
 import { FieldHelp } from '@/components/ui/field-help';
 
+const roomFormSchema = roomSchema.extend({
+  floor: z.number().int().min(-10).max(100).nullable().optional(),
+});
+
+export type RoomFormSubmitValues = Omit<RoomFormValues, 'floor'> & {
+  floor?: number | null;
+};
+
 interface RoomFormProps {
   facilityId: string;
   facilityCode?: string;
-  initialValues?: Partial<RoomFormValues>;
+  initialValues?: Partial<RoomFormSubmitValues>;
   onSubmit: (
-    values: RoomFormValues,
+    values: RoomFormSubmitValues,
     options?: { file?: File | null; clearImage?: boolean }
   ) => Promise<void> | void;
   onCancel: () => void;
@@ -32,13 +41,14 @@ export function RoomForm({
   onCancel,
   submitting,
 }: RoomFormProps) {
-  const [values, setValues] = useState<RoomFormValues>({
+  const [values, setValues] = useState<RoomFormSubmitValues>({
     facilityId,
     roomCode: initialValues?.roomCode ?? (facilityCode ? `${facilityCode} ` : ''),
     name: initialValues?.name ?? '',
     description: initialValues?.description ?? '',
-    floor: initialValues?.floor,
+    floor: initialValues?.floor ?? undefined,
     imageUrl: initialValues?.imageUrl ?? '',
+    imageCredit: initialValues?.imageCredit ?? '',
   });
   const [error, setError] = useState<string | null>(null);
   const [file, setFile] = useState<File | null>(null);
@@ -52,8 +62,9 @@ export function RoomForm({
       roomCode: initialValues?.roomCode ?? (facilityCode ? `${facilityCode} ` : ''),
       name: initialValues?.name ?? '',
       description: initialValues?.description ?? '',
-      floor: initialValues?.floor,
+      floor: initialValues?.floor ?? undefined,
       imageUrl: initialValues?.imageUrl ?? '',
+      imageCredit: initialValues?.imageCredit ?? '',
     });
     setFile(null);
     setPreview((prev) => {
@@ -75,7 +86,7 @@ export function RoomForm({
     event.preventDefault();
     setError(null);
 
-    const parsed = roomSchema.safeParse(values);
+    const parsed = roomFormSchema.safeParse(values);
     if (!parsed.success) {
       const message = parsed.error.issues[0]?.message ?? 'Invalid room data';
       setError(message);
@@ -123,7 +134,7 @@ export function RoomForm({
                   ...values,
                   floor:
                     event.target.value === ''
-                      ? undefined
+                      ? null
                       : Math.min(100, Math.max(-10, Number(event.target.value))),
                 })
               }
@@ -185,7 +196,7 @@ export function RoomForm({
                   setPreview(null);
                   setFile(null);
                   setClearImage(true);
-                  setValues({ ...values, imageUrl: '' });
+                  setValues({ ...values, imageUrl: '', imageCredit: '' });
                 }}
               >
                 Remove image
@@ -225,6 +236,25 @@ export function RoomForm({
             {' '}Saved as WebP at {STORAGE_LIMITS.compressedMaxMB} MB or less.
           </p>
         </div>
+
+        {(preview || values.imageUrl || values.imageCredit) && (
+          <div className="space-y-1.5">
+            <div className="flex items-center gap-1">
+              <Label htmlFor="roomImageCredit">Photo credit (optional)</Label>
+              <FieldHelp content="Mention the photographer or source of the image." />
+            </div>
+            <Input
+              id="roomImageCredit"
+              value={values.imageCredit ?? ''}
+              onChange={(event) => setValues({ ...values, imageCredit: event.target.value })}
+              maxLength={80}
+              placeholder="Photographer or source name"
+            />
+            <p className="text-xs text-muted-foreground">
+              Credit will be displayed with the image.
+            </p>
+          </div>
+        )}
 
         {error && <p className="text-sm text-destructive">{error}</p>}
 

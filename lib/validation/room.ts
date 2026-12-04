@@ -1,5 +1,8 @@
 import { z } from "zod";
 import { VALIDATION_LIMITS } from "@/lib/constants";
+import { safeHttpUrlSchema } from "@/lib/validation/facility";
+
+export { safeHttpUrlSchema };
 
 export const roomSchema = z.object({
   facilityId: z.string().uuid(),
@@ -16,10 +19,7 @@ export const roomSchema = z.object({
     z.string().max(VALIDATION_LIMITS.room.description.max).nullable().optional()
   ),
   floor: z.number().int().optional(),
-  imageUrl: z.preprocess(
-    (val) => (val === "" ? null : val),
-    z.string().url().nullable().optional()
-  ),
+  imageUrl: safeHttpUrlSchema,
   imageCredit: z.preprocess(
     (val) => (val === "" ? null : val),
     z.string().max(80).nullable().optional()

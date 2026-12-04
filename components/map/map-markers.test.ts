@@ -37,3 +37,7 @@ test("propagates an accepted navigation ID through the marker registry", () => {
   assert.match(source, /onDirections\?: \(item: MapItem\) => number \| null;/);
   assert.match(source, /onDirections=\{onDirections\}/);
 });
+
+test("lazy-mounts popup card content only when the marker is selected", () => {
+  assert.match(markerSource, /<Popup[\s\S]{0,400}\{isSelected && \(\s*<MapMarkerPopupShell/);
+});

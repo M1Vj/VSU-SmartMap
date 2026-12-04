@@ -8,6 +8,7 @@ let quotaCalls: Array<Record<string, unknown>> = [];
 let recordedBatches: unknown[][] = [];
 let recordError: Error | null = null;
 let quotaError: Error | null = null;
+let trustedIpOverride: string | null | undefined = undefined;
 const generatedRequestId = "20123456-7890-49e4-8f1d-be3669e84465";
 
 mock.module("node:crypto", {
@@ -20,6 +21,15 @@ mock.module("node:crypto", {
 
 mock.module("@/lib/security/rate-limit", {
   namedExports: {
+    getTrustedClientIp(requestHeaders: Pick<Headers, "get">) {
+      if (trustedIpOverride !== undefined) return trustedIpOverride;
+      return (
+        requestHeaders.get("x-vercel-forwarded-for")?.split(",", 1)[0]?.trim() ||
+        requestHeaders.get("x-forwarded-for")?.split(",", 1)[0]?.trim() ||
+        requestHeaders.get("x-real-ip")?.trim() ||
+        "127.0.0.1"
+      );
+    },
     async consumeRateLimit(input: Record<string, unknown>) {
       if (quotaError) throw quotaError;
       quotaCalls.push(input);
@@ -46,6 +56,7 @@ function reset() {
   recordedBatches = [];
   recordError = null;
   quotaError = null;
+  trustedIpOverride = undefined;
 }
 
 function requestWithBody(body: string, headers: Record<string, string> = {}) {
@@ -178,4 +189,19 @@ test("returns generic no-store errors when persistence fails", async () => {
   const responseText = await response.text();
   assert.deepEqual(JSON.parse(responseText), { error: "Unable to record telemetry." });
   assert.equal(responseText.includes("database secret detail"), false);
+});
+
+test("fails closed with 429, retry-after, and no-store when trusted client IP is missing", async () => {
+  trustedIpOverride = null;
+  const { POST } = await routeModule;
+  const response = await POST(requestWithBody(JSON.stringify({ eventName: "page.view" })));
+
+  assert.equal(response.status, 429);
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  assert.ok(Number(response.headers.get("retry-after")) >= 1);
+  assert.deepEqual(await response.json(), {
+    error: "Too many telemetry requests. Please try again later.",
+  });
+  assert.equal(quotaCalls.length, 0);
+  assert.equal(recordedBatches.length, 0);
 });

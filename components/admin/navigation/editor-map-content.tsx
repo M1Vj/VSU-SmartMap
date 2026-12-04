@@ -2,14 +2,14 @@
 
 import "leaflet/dist/leaflet.css";
 
-import { Fragment, useEffect, useRef } from "react";
+import { Fragment, useEffect, useMemo, useRef } from "react";
 import { useTheme } from "next-themes";
 import { MapContainer, TileLayer, Polyline, ZoomControl, useMap, useMapEvents, Marker } from "@/components/map/leaflet-react";
 import { toast } from "sonner";
 import L from "leaflet";
 import { MAP_MAX_ZOOM, MAP_MIN_ZOOM, MAP_TILES, MAP_DEFAULT_CENTER } from "@/lib/constants/map";
 import { useMapStyle } from "@/lib/context/map-style-context";
-import { isEdgeClosed } from "@/lib/pathfinding/astar";
+import { isEdgeClosed, isNodeClosed } from "@/lib/pathfinding/astar";
 import { VSU_CAMPUS_LEAFLET_BOUNDS } from "@/lib/map/vsu-campus-boundary";
 import { MAP_LEAFLET_ZOOM_OPTIONS, MAP_ZOOM_ANIMATION_OPTIONS } from "@/lib/map/wheel-zoom";
 import { isPointInsideRoutingBoundary } from "@/lib/pathfinding/transition-gates";
@@ -252,18 +252,27 @@ export default function EditorMapContent({
     return undefined;
   };
 
-  const groupedEdges = new Map<string, MapEdge[]>();
-  edges.forEach(edge => {
-    const key = [edge.source_id, edge.target_id].sort().join('-');
-    if (!groupedEdges.has(key)) {
-      groupedEdges.set(key, []);
-    }
-    groupedEdges.get(key)!.push(edge);
-  });
+  const nodesById = useMemo(
+    () => new Map(nodes.map((node) => [node.id, node])),
+    [nodes],
+  );
+
+  const groupedEdges = useMemo(() => {
+    const map = new Map<string, MapEdge[]>();
+    edges.forEach((edge) => {
+      const key = [edge.source_id, edge.target_id].sort().join("-");
+      if (!map.has(key)) {
+        map.set(key, []);
+      }
+      map.get(key)!.push(edge);
+    });
+    return map;
+  }, [edges]);
 
   const getNodeColor = (node: MapNode, isSelected: boolean, isChainStart: boolean) => {
     if (isSelected) return 'yellow';
     if (isChainStart) return 'cyan';
+    if (isNodeClosed(node)) return '#ef4444';
     
     switch (node.type) {
       case 'path_start': return '#22c55e';
@@ -310,8 +319,8 @@ export default function EditorMapContent({
 
       {Array.from(groupedEdges.values()).flatMap((group) => {
         return group.map((edge, index) => {
-          const source = nodes.find((n) => n.id === edge.source_id);
-          const target = nodes.find((n) => n.id === edge.target_id);
+          const source = nodesById.get(edge.source_id);
+          const target = nodesById.get(edge.target_id);
           if (!source || !target) return null;
 
           const isSelected = selectedEdgeIds.has(edge.id);

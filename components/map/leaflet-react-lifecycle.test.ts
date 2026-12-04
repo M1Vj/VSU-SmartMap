@@ -104,3 +104,91 @@ test("Leaflet cleanup uses the latest committed callback", async (t) => {
     }
   }
 });
+
+test("Marker keeps event listeners stable across re-renders and skips redundant setLatLng calls", async (t) => {
+  const require = createRequire(__filename);
+  const { JSDOM } = require("jsdom") as {
+    JSDOM: new (html: string, options: { pretendToBeVisual: boolean }) => {
+      window: Window & typeof globalThis;
+    };
+  };
+  const dom = new JSDOM("<main></main>", { pretendToBeVisual: true });
+  t.after(() => dom.window.close());
+  for (const key of ["window", "document", "navigator", "HTMLElement", "SVGElement", "Element"] as const) {
+    Object.defineProperty(globalThis, key, { value: dom.window[key], configurable: true });
+  }
+  Object.defineProperty(globalThis, "IS_REACT_ACT_ENVIRONMENT", { value: true, configurable: true });
+  Object.defineProperty(dom.window.SVGSVGElement.prototype, "createSVGRect", { value: () => ({}) });
+
+  const { createRoot } = await import("react-dom/client");
+  const { divIcon } = await import("leaflet");
+  const { MapContainer, Marker } = await import("./leaflet-react");
+  const rootElement = document.querySelector("main");
+  assert(rootElement);
+  const root = createRoot(rootElement);
+  const icon = divIcon();
+  let marker: import("leaflet").Marker | null = null;
+  const clicks: string[] = [];
+
+  function renderMarker(tag: string, coords: [number, number]) {
+    root.render(
+      createElement(
+        MapContainer,
+        { center: [10.744, 124.79], zoom: 16 },
+        createElement(Marker, {
+          position: coords,
+          icon,
+          onReady: (instance) => {
+            if (instance) marker = instance;
+          },
+          eventHandlers: {
+            click: () => {
+              clicks.push(tag);
+            },
+          },
+        }),
+      ),
+    );
+  }
+
+  try {
+    await act(async () => renderMarker("v1", [10.744, 124.79]));
+    assert(marker);
+    const nativeMarker = marker as import("leaflet").Marker;
+
+    let onCalls = 0;
+    let offCalls = 0;
+    let setLatLngCalls = 0;
+    const origOn = nativeMarker.on.bind(nativeMarker);
+    const origOff = nativeMarker.off.bind(nativeMarker);
+    const origSetLatLng = nativeMarker.setLatLng.bind(nativeMarker);
+    nativeMarker.on = ((...args: Parameters<typeof origOn>) => {
+      onCalls += 1;
+      return origOn(...args);
+    }) as typeof nativeMarker.on;
+    nativeMarker.off = ((...args: Parameters<typeof origOff>) => {
+      offCalls += 1;
+      return origOff(...args);
+    }) as typeof nativeMarker.off;
+    nativeMarker.setLatLng = ((...args: Parameters<typeof origSetLatLng>) => {
+      setLatLngCalls += 1;
+      return origSetLatLng(...args);
+    }) as typeof nativeMarker.setLatLng;
+
+    // Re-render with fresh inline eventHandlers and fresh array with same numeric coordinates
+    await act(async () => renderMarker("v2", [10.744, 124.79]));
+    assert.equal(onCalls, 0, "re-render must not rebind event handlers");
+    assert.equal(offCalls, 0, "re-render must not unbind event handlers");
+    assert.equal(setLatLngCalls, 0, "unchanged numeric lat/lng must not call setLatLng");
+
+    // Triggering click must invoke the latest v2 closure
+    nativeMarker.fire("click");
+    assert.deepEqual(clicks, ["v2"]);
+
+    // Changing coordinates must call setLatLng once
+    await act(async () => renderMarker("v3", [10.745, 124.791]));
+    assert.equal(setLatLngCalls, 1);
+  } finally {
+    await act(async () => root.unmount());
+  }
+});

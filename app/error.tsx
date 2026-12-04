@@ -48,7 +48,11 @@ export default function Error({
 
   if (isOffline || isChunkError) {
     return (
-      <div className="flex h-[calc(100vh-4rem)] flex-col items-center justify-center gap-4 text-center px-4">
+      <main
+        id="main-content"
+        tabIndex={-1}
+        className="flex min-h-dvh flex-col items-center justify-center gap-4 px-4 text-center outline-none"
+      >
         <div className="rounded-full bg-amber-500/10 p-4">
           <WifiOff className="h-8 w-8 text-amber-500" />
         </div>
@@ -67,12 +71,16 @@ export default function Error({
             <Link href="/offline">View Offline</Link>
           </Button>
         </div>
-      </div>
+      </main>
     );
   }
 
   return (
-    <div className="flex h-[calc(100vh-4rem)] flex-col items-center justify-center gap-4 text-center">
+    <main
+      id="main-content"
+      tabIndex={-1}
+      className="flex min-h-dvh flex-col items-center justify-center gap-4 px-4 text-center outline-none"
+    >
       <div className="rounded-full bg-destructive/10 p-4">
         <AlertCircle className="h-8 w-8 text-destructive" />
       </div>
@@ -87,6 +95,6 @@ export default function Error({
       >
         Try again
       </Button>
-    </div>
+    </main>
   )
 }

@@ -8,6 +8,7 @@ export interface BugReport {
   severity: BugSeverity;
   status: BugStatus;
   screenshot_url: string | null;
+  screenshot_object_path?: string | null;
   device_info: Record<string, unknown> | null;
   user_details: Record<string, unknown> | null;
   created_at: string;

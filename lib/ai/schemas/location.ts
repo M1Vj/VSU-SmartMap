@@ -62,6 +62,17 @@ export const LocationResponseSchema = z.object({
     )
     .optional()
     .describe("List of matched boarding house listings (optional, include when recommending listings)"),
+  followUp: z
+    .string()
+    .trim()
+    .max(120)
+    .optional()
+    .describe("Optional single short follow-up question the user can tap next"),
+  followUps: z
+    .array(z.string().trim().min(2).max(120))
+    .max(3)
+    .optional()
+    .describe("Optional list of up to 3 short, relevant campus follow-up questions"),
 });
 
 export type LocationQuery = z.infer<typeof LocationQuerySchema>;

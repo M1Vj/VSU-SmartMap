@@ -113,3 +113,21 @@ test("canonicalizes and sorts conflicts independently of caller order", () => {
     ["course-a", "meeting-b", "course-z", "meeting-z"],
   ]);
 });
+
+test("detects intra-course overlapping meetings when includeIntraCourse is enabled", () => {
+  const a = course("course-a", "A", [
+    meeting("a1", [1, 3], 480, 600),
+    meeting("a2", [1], 540, 660),
+    meeting("a3", [2], 540, 660),
+  ]);
+  const conflicts = findScheduleConflicts([a], { includeIntraCourse: true });
+  assert.deepEqual(
+    conflicts.map((conflict) => [
+      conflict.courseA.id,
+      conflict.meetingA.id,
+      conflict.courseB.id,
+      conflict.meetingB.id,
+    ]),
+    [["course-a", "a1", "course-a", "a2"]],
+  );
+});

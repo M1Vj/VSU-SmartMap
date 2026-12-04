@@ -36,6 +36,24 @@ export async function getCachedRooms(): Promise<(RoomRow | RoomRowWithFacility)[
   }
 }
 
+export async function getCachedRoomsByFacility(
+  facilityId: string,
+): Promise<(RoomRow | RoomRowWithFacility)[] | null> {
+  if (typeof window === "undefined" || !facilityId) return null;
+
+  try {
+    const rooms = await db.rooms
+      .where("facility_id")
+      .equals(facilityId)
+      .toArray();
+    if (rooms.length === 0) return null;
+    return rooms;
+  } catch (error) {
+    console.warn("Failed to get cached rooms by facility from IDB:", error);
+    return null;
+  }
+}
+
 export async function setCachedRooms(rooms: (RoomRow | RoomRowWithFacility)[]): Promise<void> {
   if (typeof window === "undefined") return;
 
@@ -58,7 +76,7 @@ export async function setCachedRooms(rooms: (RoomRow | RoomRowWithFacility)[]): 
 
     await db.transaction("rw", db.rooms, db.cache_meta, async () => {
       await db.rooms.clear();
-      await db.rooms.bulkAdd(processedRooms);
+      await db.rooms.bulkPut(processedRooms);
       await db.cache_meta.put({ key: ROOMS_META_KEY, updatedAt: Date.now() });
     });
   } catch (error) {

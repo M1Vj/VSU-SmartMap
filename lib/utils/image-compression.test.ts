@@ -8,6 +8,7 @@ type CompressionOptions = {
 
 const compressionInputs: Array<{ file: File; options: CompressionOptions }> = [];
 const heicConversions: Array<{ blob: Blob; type: string; quality?: number }> = [];
+let mockOutputMimeOverride: string | null = null;
 
 mock.module("browser-image-compression", {
   defaultExport: async (file: File, options: CompressionOptions) => {
@@ -16,7 +17,7 @@ mock.module("browser-image-compression", {
       throw new Error("The browser cannot decode HEIC directly");
     }
     return new Blob([new Uint8Array(512 * 1024)], {
-      type: options.fileType ?? "image/webp",
+      type: mockOutputMimeOverride ?? options.fileType ?? "image/webp",
     });
   },
 });
@@ -38,6 +39,7 @@ const imageCompressionModule = import("./image-compression.ts");
 test.beforeEach(() => {
   compressionInputs.length = 0;
   heicConversions.length = 0;
+  mockOutputMimeOverride = null;
 });
 
 test("decodes HEIC before converting it to a WebP no larger than 1 MB", async () => {
@@ -103,4 +105,18 @@ test("re-encodes browser-readable image previews as WebP", async () => {
   assert.equal(compressionInputs[0]?.options.fileType, "image/webp");
   assert.equal(preview.name, "preview.webp");
   assert.equal(preview.type, "image/webp");
+});
+
+test("preserves actual output MIME type on fallback when compressor does not emit WebP", async () => {
+  const { compressImage } = await imageCompressionModule;
+  mockOutputMimeOverride = "image/jpeg";
+  const source = new File([new Uint8Array(256 * 1024)], "photo.png", {
+    type: "image/png",
+  });
+
+  const result = await compressImage(source);
+
+  assert.equal(result.file.type, "image/jpeg");
+  assert.equal(result.file.name, "photo.jpg");
+  assert.equal(result.format, "jpeg");
 });

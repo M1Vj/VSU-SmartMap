@@ -1,3 +1,5 @@
+import type { BoardingHouseOffering } from "@/lib/boarding-houses/types";
+
 export type AdminListingPhoto = {
   url: string;
   alt: string;
@@ -27,6 +29,7 @@ export type AdminListing = {
     furnished: boolean;
     waterIncluded: boolean;
     electricityIncluded: boolean;
+    privateBathroom: boolean;
     airConditioning: boolean;
     laundryArea: boolean;
     dryingArea: boolean;
@@ -40,6 +43,8 @@ export type AdminListing = {
     allowsPets: boolean;
     smokingAllowed: boolean;
   };
+  advanceMonths: number | null;
+  depositMonths: number | null;
   safetyFeatures: string[];
   applianceFee: number | null;
   mobileCarriers: string[];
@@ -53,6 +58,7 @@ export type AdminListing = {
   submittedAt: string | null;
   publishedAt: string | null;
   photos: AdminListingPhoto[];
+  offerings: BoardingHouseOffering[];
 };
 
 export type AdminVerificationDocument = {

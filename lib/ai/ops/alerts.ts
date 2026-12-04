@@ -103,6 +103,47 @@ function textFor(details: SafeAlertDetails): string {
   return lines.join("\n");
 }
 
+async function didAdminNotificationDeliver(
+  client: ReturnType<typeof getSupabaseServiceRoleClient>,
+  result: unknown,
+  subject: string,
+  sinceIso: string,
+): Promise<boolean> {
+  if (typeof result === "boolean") return result;
+  if (result && typeof result === "object") {
+    if ("notified" in result && typeof (result as { notified?: unknown }).notified === "boolean") {
+      return (result as { notified: boolean }).notified;
+    }
+    if ("sent" in result && typeof (result as { sent?: unknown }).sent === "number") {
+      return (result as { sent: number }).sent > 0;
+    }
+    if ("status" in result && typeof (result as { status?: unknown }).status === "string") {
+      return (result as { status: string }).status === "sent";
+    }
+  }
+
+  if (typeof (client as { from?: unknown }).from !== "function") {
+    // Minimal mocked clients without delivery-log table access treat non-throwing void as delivered.
+    return true;
+  }
+
+  try {
+    const { data, error } = await client
+      .from("notification_delivery_logs")
+      .select("status")
+      .eq("event_type", "chat_ops_alert")
+      .eq("subject", subject)
+      .gte("created_at", sinceIso)
+      .order("created_at", { ascending: false })
+      .limit(10);
+
+    if (error || !Array.isArray(data)) return false;
+    return data.some((row) => (row as { status?: unknown })?.status === "sent");
+  } catch {
+    return false;
+  }
+}
+
 export async function notifyChatOpsAlert(
   input: ChatOpsAlertInput,
 ): Promise<{ claimed: boolean; notified: boolean }> {
@@ -113,21 +154,26 @@ export async function notifyChatOpsAlert(
   const fingerprint = `chat_ops:${details.outcome}:${details.errorClass ?? "none"}`;
 
   try {
-    const { data: claimed, error } = await getSupabaseServiceRoleClient().rpc("claim_ai_chat_alert", {
+    const client = getSupabaseServiceRoleClient();
+    const { data: claimed, error } = await client.rpc("claim_ai_chat_alert", {
       p_fingerprint: fingerprint,
       p_occurred_at: occurredAt.toISOString(),
       p_metadata: details,
     });
     if (error || claimed !== true) return { claimed: false, notified: false };
 
+    const subject = `Chat operations alert: ${details.outcome}${details.errorClass ? ` (${details.errorClass})` : ""}`;
+    const sinceIso = new Date(Date.now() - 5_000).toISOString();
+
     try {
-      await notifyAdmins({
+      const deliveryResult: unknown = await notifyAdmins({
         eventType: "chat_ops_alert",
-        subject: `Chat operations alert: ${details.outcome}${details.errorClass ? ` (${details.errorClass})` : ""}`,
+        subject,
         text: textFor(details),
         metadata: details,
       });
-      return { claimed: true, notified: true };
+      const notified = await didAdminNotificationDeliver(client, deliveryResult, subject, sinceIso);
+      return { claimed: true, notified };
     } catch {
       return { claimed: true, notified: false };
     }

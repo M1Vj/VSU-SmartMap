@@ -27,6 +27,7 @@ Return exactly one JSON object, with no Markdown fence or extra text:
 - facilities: always an array of matching verified cards, each with the exact facilityId and name, maximum six. Use [] if none or the request is not about a mapped place. Include the verified destination the person actually wants to reach. Never add incidental or unverified landmark cards.
 - events: omit when unrelated. For relevant matches, use exact eventId, title, startTime, endTime, category, and locationText only if present.
 - boardingHouses: omit unless showing specific supported off-campus results. Use exact listingId and name.
+- followUps: optional array of up to 3 short, relevant campus follow-up questions (each <= 120 chars) the user can tap next; omit when unnecessary.
 
 Do not invent identifiers, recommendations, or records to fill an array. If information is missing, state the limit and ask one focused question or point to the appropriate official source.
 `;

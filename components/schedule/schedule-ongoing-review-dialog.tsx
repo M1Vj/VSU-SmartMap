@@ -3,6 +3,7 @@
 import { ConfirmDialog } from "@/components/admin/confirm-dialog";
 import type { StoredScheduleConflict } from "@/lib/schedule/local-types";
 import type { ScheduleScope } from "@/lib/schedule/scope";
+import { getLocalConflictFingerprint } from "@/lib/schedule/sync/dexie-sync-store";
 import type { ReconciliationCandidate } from "@/lib/schedule/sync/types";
 import { ScheduleConflictDialog } from "./schedule-conflict-dialog";
 
@@ -16,7 +17,11 @@ export function ScheduleOngoingReviewDialog({
   review?: StoredScheduleConflict;
   scope: ScheduleScope;
   busy: boolean;
-  onResolve: (choice: "local" | "remote" | "discard-quarantine") => void;
+  onResolve: (
+    choice: "local" | "remote" | "discard-quarantine",
+    expectedServerRevision: number,
+    expectedLocalFingerprint?: string,
+  ) => void;
   onCancel: () => void;
 }) {
   if (!review) return null;
@@ -28,8 +33,10 @@ export function ScheduleOngoingReviewDialog({
         description="This cloud item could not be validated and was not shown in your schedule. You can discard this review notice without exposing its contents."
         confirmLabel="Discard invalid cloud item"
         loading={busy}
-        onCancel={onCancel}
-        onConfirm={() => onResolve("discard-quarantine")}
+        onCancel={() => {
+          if (!busy) onCancel();
+        }}
+        onConfirm={() => onResolve("discard-quarantine", review.serverRevision)}
       />
     );
   }
@@ -38,6 +45,11 @@ export function ScheduleOngoingReviewDialog({
       kind: "active" as const,
       source: "account-local" as const,
       course: review.local,
+      revision: review.serverRevision,
+    }] : review.localDeleted ? [{
+      kind: "tombstone" as const,
+      source: "account-local" as const,
+      courseId: review.courseId,
       revision: review.serverRevision,
     }] : []),
     ...(review.remote ? [{
@@ -54,7 +66,8 @@ export function ScheduleOngoingReviewDialog({
   ];
   return (
     <ScheduleConflictDialog
-      open={!busy}
+      open
+      busy={busy}
       scope={review.scope}
       activeScope={scope}
       courseId={review.courseId}
@@ -62,7 +75,11 @@ export function ScheduleOngoingReviewDialog({
       onCancel={onCancel}
       onResolve={(resolution) => {
         if (resolution.kind !== "choose-source") return;
-        onResolve(resolution.source === "cloud" ? "remote" : "local");
+        onResolve(
+          resolution.source === "cloud" ? "remote" : "local",
+          review.serverRevision,
+          getLocalConflictFingerprint(review),
+        );
       }}
     />
   );

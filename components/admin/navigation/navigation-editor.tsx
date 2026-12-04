@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useCallback, useEffect, useRef } from "react";
+import { useState, useCallback, useEffect, useMemo, useRef } from "react";
 import { v4 as uuidv4 } from "uuid";
 import { EditorMap } from "./editor-map";
 import type { MapNode, MapEdge, TransportMode, GraphNodeType } from "@/lib/types/graph";
@@ -31,6 +31,11 @@ import {
   type NavigationConflictSnapshotState,
 } from "@/lib/pathfinding/navigation-conflict";
 import type { FacilityLite } from "@/lib/types/facility";
+import {
+  formatClosureDateInputValue,
+  toClosureEndTimestamp,
+  toClosureStartTimestamp,
+} from "./closure-dates";
 import { toast } from "sonner";
 
 interface HistoryState {
@@ -337,9 +342,8 @@ export function NavigationEditor() {
       }
       const { nodes: serverNodes, edges: serverEdges, revision } = snapshotRes.data;
 
-      commitLoadedGraph(serverNodes, serverEdges, revision);
-
-      // The cache is replaced only after all server reads succeed.
+      // Update the offline cache before committing React state so a cache
+      // write failure leaves the editor on the last committed graph.
       if (db) {
         await db.transaction('rw', db.map_nodes, db.map_edges, async () => {
           await db.map_nodes.clear();
@@ -348,6 +352,8 @@ export function NavigationEditor() {
           await db.map_edges.bulkAdd(serverEdges);
         });
       }
+
+      commitLoadedGraph(serverNodes, serverEdges, revision);
 
       toast.success(`Synced ${serverNodes.length} nodes and ${serverEdges.length} edges from server`);
     } catch (e) {
@@ -889,34 +895,43 @@ export function NavigationEditor() {
       toast.success(`Swapped direction of ${edgesToSwap.size} edge(s) and updated node roles`);
   };
 
-  const getConnectedGroups = useCallback(() => {
-      const visited = new Set<string>();
-      const groups: string[][] = [];
+  const nodesById = useMemo(() => new Map(nodes.map((node) => [node.id, node])), [nodes]);
+  const edgesById = useMemo(() => new Map(edges.map((edge) => [edge.id, edge])), [edges]);
 
-      nodes.forEach(node => {
-          if (!visited.has(node.id)) {
-              const group: string[] = [];
-              const queue = [node.id];
-              visited.add(node.id);
+  const connectedGroups = useMemo(() => {
+    const adjacency = new Map<string, string[]>();
+    for (const edge of edges) {
+      adjacency.get(edge.source_id)?.push(edge.target_id) ?? adjacency.set(edge.source_id, [edge.target_id]);
+      adjacency.get(edge.target_id)?.push(edge.source_id) ?? adjacency.set(edge.target_id, [edge.source_id]);
+    }
 
-              while (queue.length > 0) {
-                  const curr = queue.shift()!;
-                  group.push(curr);
+    const visited = new Set<string>();
+    const groupSizeByNodeId = new Map<string, number>();
 
-                  edges.forEach(edge => {
-                      if (edge.source_id === curr && !visited.has(edge.target_id)) {
-                          visited.add(edge.target_id);
-                          queue.push(edge.target_id);
-                      } else if (edge.target_id === curr && !visited.has(edge.source_id)) {
-                          visited.add(edge.source_id);
-                          queue.push(edge.source_id);
-                      }
-                  });
-              }
-              groups.push(group);
+    for (const node of nodes) {
+      if (visited.has(node.id)) continue;
+      const group: string[] = [];
+      const queue = [node.id];
+      visited.add(node.id);
+
+      while (queue.length > 0) {
+        const curr = queue.shift()!;
+        group.push(curr);
+
+        for (const neighbor of adjacency.get(curr) ?? []) {
+          if (!visited.has(neighbor)) {
+            visited.add(neighbor);
+            queue.push(neighbor);
           }
-      });
-      return groups;
+        }
+      }
+
+      for (const id of group) {
+        groupSizeByNodeId.set(id, group.length);
+      }
+    }
+
+    return groupSizeByNodeId;
   }, [nodes, edges]);
 
   const handleNodeMove = useCallback((id: string, lat: number, lng: number) => {
@@ -924,23 +939,51 @@ export function NavigationEditor() {
       updateNodes(newNodes);
   }, [nodes, updateNodes]);
 
-  const firstNodeId = Array.from(selectedNodeIds)[0];
-  const firstNode = selectedNodeIds.size > 0 ? nodes.find(node => node.id === firstNodeId) : undefined;
-  const allSameType = firstNode !== undefined && Array.from(selectedNodeIds).every(id => nodes.find(n => n.id === id)?.type === firstNode.type);
-  const commonType = allSameType ? firstNode?.type : undefined;
-  const inferredTypes = firstNode ? Array.from(selectedNodeIds).map(id => ({ id, type: getInferredNodeType(id) })) : [];
-  const hasAnyInferred = firstNode !== undefined && (inferredTypes.some(t => t.type !== null) || Array.from(selectedNodeIds).some(id => nodes.find(n => n.id === id)?.group_id));
+  const selectedNodeIdList = Array.from(selectedNodeIds);
+  const firstNodeId = selectedNodeIdList[0];
+  const firstNode = firstNodeId ? nodesById.get(firstNodeId) : undefined;
+  const allSameNodeType = firstNode
+    ? selectedNodeIdList.every(id => nodesById.get(id)?.type === firstNode.type)
+    : false;
+  const commonType = firstNode && allSameNodeType ? firstNode.type : undefined;
+  const allSameNodeUntilToggled = firstNode
+    ? selectedNodeIdList.every(
+        id => (nodesById.get(id)?.closed_until_toggled ?? false) === (firstNode.closed_until_toggled ?? false)
+      )
+    : false;
+  const commonNodeUntilToggled = firstNode && allSameNodeUntilToggled
+    ? (firstNode.closed_until_toggled ?? false)
+    : false;
+  const inferredTypes = firstNode
+    ? selectedNodeIdList.map(id => ({ id, type: getInferredNodeType(id) }))
+    : [];
+  const hasAnyInferred = firstNode
+    ? inferredTypes.some(t => t.type !== null) || selectedNodeIdList.some(id => nodesById.get(id)?.group_id)
+    : false;
+  const supportsNodeClosureRules = firstNode
+    ? selectedNodeIdList.some((id) => {
+        const type = nodesById.get(id)?.type;
+        return type === 'building_entry' || type === 'gate' || type === 'node';
+      })
+    : false;
 
-  const firstEdgeId = Array.from(selectedEdgeIds)[0];
-  const firstEdge = selectedEdgeIds.size > 0 ? edges.find(edge => edge.id === firstEdgeId) : undefined;
-  const allEdgesSameType = firstEdge !== undefined && Array.from(selectedEdgeIds).every(id => {
-    const edge = edges.find(item => item.id === id);
-    return edge && getEdgeTypePreset(edge) === getEdgeTypePreset(firstEdge);
-  });
-  const commonPreset = firstEdge && allEdgesSameType ? getEdgeTypePreset(firstEdge) : undefined;
-  const allSameBidi = firstEdge !== undefined && Array.from(selectedEdgeIds).every(id => edges.find(e => e.id === id)?.bidirectional === firstEdge.bidirectional);
+  const selectedEdgeIdList = Array.from(selectedEdgeIds);
+  const firstEdgeId = selectedEdgeIdList[0];
+  const firstEdge = firstEdgeId ? edgesById.get(firstEdgeId) : undefined;
+  const allSameEdgeType = firstEdge
+    ? selectedEdgeIdList.every(id => {
+        const e = edgesById.get(id);
+        return e && getEdgeTypePreset(e) === getEdgeTypePreset(firstEdge);
+      })
+    : false;
+  const commonPreset = firstEdge && allSameEdgeType ? getEdgeTypePreset(firstEdge) : undefined;
+  const allSameBidi = firstEdge
+    ? selectedEdgeIdList.every(id => edgesById.get(id)?.bidirectional === firstEdge.bidirectional)
+    : false;
   const commonBidi = firstEdge && allSameBidi ? firstEdge.bidirectional : false;
-  const allSameUntilToggled = firstEdge !== undefined && Array.from(selectedEdgeIds).every(id => edges.find(e => e.id === id)?.closed_until_toggled === firstEdge.closed_until_toggled);
+  const allSameUntilToggled = firstEdge
+    ? selectedEdgeIdList.every(id => edgesById.get(id)?.closed_until_toggled === firstEdge.closed_until_toggled)
+    : false;
   const commonUntilToggled = firstEdge && allSameUntilToggled ? firstEdge.closed_until_toggled : false;
 
   return (
@@ -1166,7 +1209,7 @@ export function NavigationEditor() {
              </div>
          )}
 
-         {firstNode && (
+         {selectedNodeIds.size > 0 && firstNode && (
                 <div className="border rounded p-3 bg-card space-y-3">
                   <div className="font-medium flex justify-between items-center">
                       <span>Node Properties {selectedNodeIds.size > 1 && `(${selectedNodeIds.size})`}</span>
@@ -1246,7 +1289,7 @@ export function NavigationEditor() {
                             onValueChange={(v: GraphNodeType) => handleBulkNodeUpdate({ type: v }, selectedNodeIds)}
                         >
                             <SelectTrigger className="h-8 text-xs">
-                                <SelectValue placeholder={!allSameType ? "Multiple Types" : "Select Type..."} />
+                                <SelectValue placeholder={!allSameNodeType ? "Multiple Types" : "Select Type..."} />
                             </SelectTrigger>
                             <SelectContent>
                                  <SelectItem value="node">Standard Node</SelectItem>
@@ -1287,7 +1330,10 @@ export function NavigationEditor() {
                             multi
                             placeholder="Search & add facilities..."
                         />
+                    </div>
+                  )}
 
+                  {supportsNodeClosureRules && (
                         <div className="border-t pt-2 mt-2">
                            <details className="group open:pb-2">
                                <summary className="list-none cursor-pointer flex items-center justify-between text-xs font-semibold py-2 hover:bg-muted/50 px-1 -mx-1 rounded select-none">
@@ -1301,7 +1347,7 @@ export function NavigationEditor() {
                                    <div className="flex items-center gap-2">
                                        <Checkbox 
                                            id="node_until_toggled"
-                                           checked={firstNode.closed_until_toggled ?? false}
+                                           checked={commonNodeUntilToggled}
                                            onCheckedChange={(checked) => handleBulkNodeUpdate({ 
                                                closed_until_toggled: !!checked 
                                            }, selectedNodeIds)}
@@ -1311,7 +1357,7 @@ export function NavigationEditor() {
                                        </Label>
                                    </div>
 
-                                   {!firstNode.closed_until_toggled && (
+                                   {!commonNodeUntilToggled && (
                                      <>
                                        <div className="grid grid-cols-2 gap-2">
                                            <div>
@@ -1319,9 +1365,9 @@ export function NavigationEditor() {
                                                <Input 
                                                    type="date" 
                                                    className="h-7 text-[10px]"
-                                                   value={firstNode.closed_from?.split('T')[0] ?? ''}
+                                                   value={formatClosureDateInputValue(firstNode.closed_from)}
                                                    onChange={(e) => handleBulkNodeUpdate({ 
-                                                       closed_from: e.target.value ? new Date(e.target.value).toISOString() : undefined 
+                                                       closed_from: toClosureStartTimestamp(e.target.value)
                                                    }, selectedNodeIds)}
                                                />
                                            </div>
@@ -1330,9 +1376,9 @@ export function NavigationEditor() {
                                                <Input 
                                                    type="date" 
                                                    className="h-7 text-[10px]"
-                                                   value={firstNode.closed_until?.split('T')[0] ?? ''}
+                                                   value={formatClosureDateInputValue(firstNode.closed_until)}
                                                    onChange={(e) => handleBulkNodeUpdate({ 
-                                                       closed_until: e.target.value ? new Date(e.target.value).toISOString() : undefined 
+                                                       closed_until: toClosureEndTimestamp(e.target.value)
                                                    }, selectedNodeIds)}
                                                />
                                            </div>
@@ -1356,7 +1402,7 @@ export function NavigationEditor() {
                                            <Clock className="h-3 w-3" /> Opening Hours
                                        </Label>
                                        <p className="text-[10px] text-muted-foreground mt-1 mb-2">
-                                           Select times when this entry is <strong>OPEN</strong>.
+                                           Select times when this {firstNode.type === 'gate' ? 'gate' : firstNode.type === 'building_entry' ? 'entry' : 'node'} is <strong>OPEN</strong>.
                                        </p>
                                        
                                        <div className="space-y-2">
@@ -1420,8 +1466,7 @@ export function NavigationEditor() {
                            </div>
                            </details>
                         </div>
-                    </div>
-                )}
+                  )}
 
                 {selectedNodeIds.size === 1 && (
                     <div className="space-y-2 pt-2 border-t">
@@ -1441,16 +1486,15 @@ export function NavigationEditor() {
                             </div>
                             <div className="flex justify-between border-t border-white/5 pt-1 mt-1">
                                 <span className="text-muted-foreground">Group Size:</span>
-                                <span className="font-mono">{getConnectedGroups().find(g => g.includes(firstNodeId))?.length ?? 0} node(s)</span>
+                                <span className="font-mono">{connectedGroups.get(firstNodeId) ?? 0} node(s)</span>
                             </div>
                         </div>
                     </div>
                 )}
                </div>
-          )}
+         )}
 
-         {firstEdge && (
-
+         {selectedEdgeIds.size > 0 && firstEdge && (
              <div className="border rounded p-3 bg-card space-y-3">
                       <div className="font-medium flex justify-between items-center">
                           <span>Edge Properties {selectedEdgeIds.size > 1 && `(${selectedEdgeIds.size})`}</span>
@@ -1474,7 +1518,7 @@ export function NavigationEditor() {
                             onValueChange={(v) => handleBulkTypePresetChange(v, selectedEdgeIds)}
                         >
                             <SelectTrigger className="h-8 text-xs">
-                                <SelectValue placeholder={!allEdgesSameType ? "Multiple Types" : "Select Type..."} />
+                                <SelectValue placeholder={!allSameEdgeType ? "Multiple Types" : "Select Type..."} />
                             </SelectTrigger>
 
                             <SelectContent>
@@ -1547,9 +1591,9 @@ export function NavigationEditor() {
                                               <Input 
                                                   type="date" 
                                                   className="h-7 text-[10px]"
-                                                  value={firstEdge.closed_from?.split('T')[0] ?? ''}
+                                                  value={formatClosureDateInputValue(firstEdge.closed_from)}
                                                   onChange={(e) => handleBulkEdgeUpdate({ 
-                                                      closed_from: e.target.value ? new Date(e.target.value).toISOString() : undefined 
+                                                      closed_from: toClosureStartTimestamp(e.target.value)
                                                   }, selectedEdgeIds)}
                                               />
                                           </div>
@@ -1558,9 +1602,9 @@ export function NavigationEditor() {
                                               <Input 
                                                   type="date" 
                                                   className="h-7 text-[10px]"
-                                                  value={firstEdge.closed_until?.split('T')[0] ?? ''}
+                                                  value={formatClosureDateInputValue(firstEdge.closed_until)}
                                                   onChange={(e) => handleBulkEdgeUpdate({ 
-                                                      closed_until: e.target.value ? new Date(e.target.value).toISOString() : undefined 
+                                                      closed_until: toClosureEndTimestamp(e.target.value)
                                                   }, selectedEdgeIds)}
                                               />
                                           </div>
@@ -1651,7 +1695,7 @@ export function NavigationEditor() {
                   </div>
 
              </div>
-          )}
+         )}
       </Card>
     </div>
   );

@@ -51,6 +51,8 @@ type TurnRow = {
   injection_signals: string[] | null;
   error_class: string | null;
   review_status: string;
+  review_note?: string | null;
+  metadata?: Record<string, unknown> | null;
 };
 
 type FeedbackRow = {
@@ -60,6 +62,7 @@ type FeedbackRow = {
   reason: string | null;
   comment: string | null;
   review_status: string;
+  review_note?: string | null;
   created_at: string;
 };
 
@@ -83,6 +86,7 @@ export type ChatOpsTurn = {
   injectionSignals: string[];
   errorClass: string | null;
   reviewStatus: string;
+  reviewNote?: string | null;
 };
 
 export type ChatOpsFeedback = {
@@ -92,6 +96,7 @@ export type ChatOpsFeedback = {
   reason: string | null;
   comment: string | null;
   reviewStatus: string;
+  reviewNote?: string | null;
   createdAt: string;
 };
 
@@ -126,9 +131,9 @@ const TURN_COLUMNS = [
   "id", "created_at", "release_id", "request_id", "user_message", "assistant_message", "outcome",
   "requested_model", "selected_model", "latency_ms", "time_to_first_token_ms",
   "cache_state", "retrieved_record_ids", "validation_status", "validation_reasons", "injection_signals",
-  "error_class", "review_status",
+  "error_class", "review_status", "review_note",
 ].join(",");
-const FEEDBACK_COLUMNS = "id,turn_id,rating,reason,comment,review_status,created_at";
+const FEEDBACK_COLUMNS = "id,turn_id,rating,reason,comment,review_status,review_note,created_at";
 
 function sanitizeExcerpt(value: string | null, maxLength = 500): string | null {
   if (value === null) return null;
@@ -155,9 +160,17 @@ function percentile(values: Array<number | null>, quantile: number): number | nu
   return present[Math.max(0, Math.ceil(quantile * present.length) - 1)] ?? null;
 }
 
+function isSyntheticTurnRow(row: Pick<TurnRow, "outcome" | "cache_state" | "metadata">): boolean {
+  return (
+    row.outcome === "synthetic" ||
+    row.cache_state === "synthetic_direct" ||
+    row.metadata?.synthetic === true
+  );
+}
+
 function csvCell(value: unknown): string {
   const text = Array.isArray(value) ? value.join("|") : String(value ?? "");
-  const safe = /^[=+\-@]/.test(text) ? `'${text}` : text;
+  const safe = /^\s*[=+\-@\t\r]/.test(text) ? `'${text}` : text;
   return `"${safe.replaceAll('"', '""')}"`;
 }
 
@@ -165,7 +178,7 @@ export function serializeChatOpsCsv(turns: ChatOpsTurn[]): string {
   const columns: Array<[string, (turn: ChatOpsTurn) => unknown]> = [
     ["created_at", (turn) => turn.createdAt], ["request_id", (turn) => turn.requestId],
     ["release_id", (turn) => turn.releaseId], ["outcome", (turn) => turn.outcome],
-    ["traffic_type", (turn) => turn.outcome === "synthetic" ? "synthetic" : "user"],
+    ["traffic_type", (turn) => turn.outcome === "synthetic" || turn.cacheState === "synthetic_direct" ? "synthetic" : "user"],
     ["selected_model", (turn) => turn.selectedModel], ["latency_ms", (turn) => turn.latencyMs],
     ["ttft_ms", (turn) => turn.timeToFirstTokenMs], ["cache_state", (turn) => turn.cacheState],
     ["retrieved_ids", (turn) => turn.retrievedRecordIds],
@@ -180,11 +193,17 @@ export function serializeChatOpsCsv(turns: ChatOpsTurn[]): string {
 
 export async function getChatOpsDashboard(
   client: SupabaseClient,
-  params: { limit?: number; offset?: number; filters?: ChatOpsFilters } = {},
+  params: { limit?: number; offset?: number; filters?: ChatOpsFilters; throwOnError?: boolean } = {},
 ): Promise<ChatOpsDashboardData> {
-  const limit = Math.min(MAX_PAGE_SIZE, Math.max(1, Math.trunc(params.limit ?? DEFAULT_PAGE_SIZE)));
-  const offset = Math.max(0, Math.trunc(params.offset ?? 0));
-  const end = offset + limit - 1;
+  const rawLimit = typeof params.limit === "number" && Number.isFinite(params.limit)
+    ? Math.trunc(params.limit)
+    : DEFAULT_PAGE_SIZE;
+  const limit = Math.min(MAX_PAGE_SIZE, Math.max(1, rawLimit));
+  const rawOffset = typeof params.offset === "number" && Number.isFinite(params.offset)
+    ? Math.trunc(params.offset)
+    : 0;
+  const offset = Math.max(0, rawOffset);
+  const fetchEnd = offset + limit;
   const filters = params.filters ?? parseChatOpsFilters({});
   let turnQuery = client.from("ai_chat_turns").select(TURN_COLUMNS).order("created_at", { ascending: false }).gte("created_at", filters.since);
   let feedbackQuery = client.from("ai_chat_feedback").select(FEEDBACK_COLUMNS).order("created_at", { ascending: false }).gte("created_at", filters.since);
@@ -195,26 +214,39 @@ export async function getChatOpsDashboard(
     turnQuery = turnQuery.eq("review_status", filters.reviewStatus);
     feedbackQuery = feedbackQuery.eq("review_status", filters.reviewStatus);
   }
-  const [turnResult, feedbackResult] = await Promise.all([turnQuery.range(offset, end), feedbackQuery.range(offset, end)]);
+  const [turnResult, feedbackResult] = await Promise.all([turnQuery.range(offset, fetchEnd), feedbackQuery.range(offset, fetchEnd)]);
 
   if (turnResult.error) console.error("[chat-ops] turn list failed");
   if (feedbackResult.error) console.error("[chat-ops] feedback list failed");
-  const turnRows = (turnResult.error ? [] : turnResult.data ?? []) as unknown as TurnRow[];
-  const feedbackRows = (feedbackResult.error ? [] : feedbackResult.data ?? []) as unknown as FeedbackRow[];
-  const turns = turnRows.map((row): ChatOpsTurn => ({
-    id: row.id, createdAt: row.created_at, releaseId: row.release_id, requestId: row.request_id,
-    userMessage: sanitizeExcerpt(row.user_message) ?? "",
-    assistantMessage: sanitizeExcerpt(row.assistant_message), outcome: row.outcome,
-    requestedModel: row.requested_model, selectedModel: row.selected_model,
-    latencyMs: row.latency_ms, timeToFirstTokenMs: row.time_to_first_token_ms,
-    cacheState: row.cache_state, retrievedRecordIds: row.retrieved_record_ids ?? [],
-    grounded: (row.retrieved_record_ids?.length ?? 0) > 0,
-    validationStatus: row.validation_status, validationReasons: row.validation_reasons ?? [],
-    injectionSignals: row.injection_signals ?? [], errorClass: row.error_class, reviewStatus: row.review_status,
+  if (params.throwOnError && (turnResult.error || feedbackResult.error)) {
+    throw new Error("Failed to load chat operations data");
+  }
+  const rawTurnRows = (turnResult.error ? [] : turnResult.data ?? []) as unknown as TurnRow[];
+  const rawFeedbackRows = (feedbackResult.error ? [] : feedbackResult.data ?? []) as unknown as FeedbackRow[];
+  const hasMoreTurns = rawTurnRows.length > limit;
+  const hasMoreFeedback = rawFeedbackRows.length > limit;
+  const turnRows = rawTurnRows.slice(0, limit);
+  const feedbackRows = rawFeedbackRows.slice(0, limit);
+  const mappedTurns = turnRows.map((row) => ({
+    synthetic: isSyntheticTurnRow(row),
+    turn: {
+      id: row.id, createdAt: row.created_at, releaseId: row.release_id, requestId: row.request_id,
+      userMessage: sanitizeExcerpt(row.user_message) ?? "",
+      assistantMessage: sanitizeExcerpt(row.assistant_message), outcome: row.outcome,
+      requestedModel: row.requested_model, selectedModel: row.selected_model,
+      latencyMs: row.latency_ms, timeToFirstTokenMs: row.time_to_first_token_ms,
+      cacheState: row.cache_state, retrievedRecordIds: row.retrieved_record_ids ?? [],
+      grounded: (row.retrieved_record_ids?.length ?? 0) > 0,
+      validationStatus: row.validation_status, validationReasons: row.validation_reasons ?? [],
+      injectionSignals: row.injection_signals ?? [], errorClass: row.error_class,
+      reviewStatus: row.review_status, reviewNote: row.review_note ?? null,
+    } satisfies ChatOpsTurn,
   }));
+  const turns = mappedTurns.map((entry) => entry.turn);
   const feedback = feedbackRows.map((row): ChatOpsFeedback => ({
     id: row.id, turnId: row.turn_id, rating: row.rating, reason: row.reason,
-    comment: sanitizeExcerpt(row.comment, 300), reviewStatus: row.review_status, createdAt: row.created_at,
+    comment: sanitizeExcerpt(row.comment, 300), reviewStatus: row.review_status,
+    reviewNote: row.review_note ?? null, createdAt: row.created_at,
   }));
   const outcomes: Record<string, number> = {};
   const injectionSignals: Record<string, number> = {};
@@ -222,7 +254,7 @@ export async function getChatOpsDashboard(
   turns.forEach((turn) => {
     increment(outcomes, turn.outcome);
   });
-  const userTurns = turns.filter((turn) => turn.outcome !== "synthetic");
+  const userTurns = mappedTurns.filter((entry) => !entry.synthetic).map((entry) => entry.turn);
   const syntheticTurns = turns.length - userTurns.length;
   userTurns.forEach((turn) => {
     increment(models, turn.selectedModel ?? turn.requestedModel);
@@ -250,7 +282,7 @@ export async function getChatOpsDashboard(
       negativeFeedback: feedback.filter((item) => item.rating === "negative").length,
     },
     turns, feedback,
-    page: { limit, offset, hasMoreTurns: turns.length === limit, hasMoreFeedback: feedback.length === limit },
+    page: { limit, offset, hasMoreTurns, hasMoreFeedback },
     retention: { turnsDays: 90, feedbackDays: 90, alertClaimsDays: 30, alertWindowMinutes: 15 },
   };
 }

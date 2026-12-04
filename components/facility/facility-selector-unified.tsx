@@ -4,9 +4,9 @@ import * as React from "react";
 import { Search, MapPin, Check, X, Plus } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { Input } from "@/components/ui/input";
-import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { getFacilitiesLite } from "@/lib/supabase/queries/facilities";
+import { getCachedFacilities } from "@/lib/cache/facilities-cache";
 import type { FacilityLite } from "@/lib/types/facility";
 
 const UUID_RE =
@@ -38,15 +38,39 @@ export function FacilitySelectorUnified({
   const [loading, setLoading] = React.useState(false);
   const [isOpen, setIsOpen] = React.useState(false);
   const containerRef = React.useRef<HTMLDivElement>(null);
+  const skipNextBlurCommitRef = React.useRef(false);
 
   React.useEffect(() => {
+    let cancelled = false;
+
     async function load() {
       setLoading(true);
-      const { data } = await getFacilitiesLite();
-      if (data) setFacilities(data);
-      setLoading(false);
+      try {
+        const { data, error } = await getFacilitiesLite();
+        if (!cancelled && !error && data && data.length > 0) {
+          setFacilities(data);
+          return;
+        }
+        const cached = await getCachedFacilities();
+        if (!cancelled && cached && cached.length > 0) {
+          setFacilities(cached);
+        }
+      } catch {
+        const cached = await getCachedFacilities();
+        if (!cancelled && cached && cached.length > 0) {
+          setFacilities(cached);
+        }
+      } finally {
+        if (!cancelled) {
+          setLoading(false);
+        }
+      }
     }
-    load();
+
+    void load();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   React.useEffect(() => {
@@ -71,9 +95,10 @@ export function FacilitySelectorUnified({
   }, [facilities, isOpen, multi, value]);
 
   const filtered = React.useMemo(() => {
-    const fv = facilities.filter((f) => 
-      f.name.toLowerCase().includes(query.toLowerCase()) || 
-      f.code?.toLowerCase().includes(query.toLowerCase())
+    const normalizedQuery = query.toLowerCase();
+    const fv = facilities.filter((f) =>
+      f.name.toLowerCase().includes(normalizedQuery) ||
+      f.code?.toLowerCase().includes(normalizedQuery)
     );
     if (!query) return fv.slice(0, 10);
     return fv.slice(0, 20);
@@ -85,26 +110,75 @@ export function FacilitySelectorUnified({
     return new Set([value]);
   }, [value]);
 
-  const exactMatch = React.useMemo(() => {
-    return facilities.some(f => f.name.toLowerCase() === query.toLowerCase());
+  const exactMatchFacility = React.useMemo(() => {
+    const trimmed = query.trim().toLowerCase();
+    if (!trimmed) return undefined;
+    return facilities.find((f) => f.name.toLowerCase() === trimmed);
   }, [facilities, query]);
+
+  const commitTypedValue = React.useCallback(() => {
+    if (!allowCustom || multi) return;
+
+    const trimmed = query.trim();
+    const currentValue = typeof value === "string" ? value.trim() : "";
+
+    if (!trimmed) {
+      if (currentValue) {
+        onCustomEntry?.("");
+      }
+      return;
+    }
+
+    if (exactMatchFacility) {
+      if (currentValue !== exactMatchFacility.id && currentValue.toLowerCase() !== exactMatchFacility.name.toLowerCase()) {
+        onSelect(exactMatchFacility);
+      }
+      setQuery(exactMatchFacility.name);
+      return;
+    }
+
+    if (currentValue !== trimmed) {
+      onCustomEntry?.(trimmed);
+    }
+    if (query !== trimmed) {
+      setQuery(trimmed);
+    }
+  }, [allowCustom, exactMatchFacility, multi, onCustomEntry, onSelect, query, value]);
 
   React.useEffect(() => {
     function handleClickOutside(event: MouseEvent) {
       if (containerRef.current && !containerRef.current.contains(event.target as Node)) {
-        setIsOpen(false);
+        if (isOpen) {
+          commitTypedValue();
+          setIsOpen(false);
+        }
       }
     }
     document.addEventListener("mousedown", handleClickOutside);
     return () => document.removeEventListener("mousedown", handleClickOutside);
-  }, []);
+  }, [commitTypedValue, isOpen]);
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === "Enter" && allowCustom && query && !exactMatch) {
+    if (e.key === "Enter" && allowCustom && !multi) {
       e.preventDefault();
-      onCustomEntry?.(query);
+      skipNextBlurCommitRef.current = true;
+      commitTypedValue();
+      setIsOpen(false);
+    } else if (e.key === "Escape") {
       setIsOpen(false);
     }
+  };
+
+  const handleBlur = (e: React.FocusEvent<HTMLInputElement>) => {
+    if (containerRef.current?.contains(e.relatedTarget as Node)) {
+      return;
+    }
+    if (skipNextBlurCommitRef.current) {
+      skipNextBlurCommitRef.current = false;
+      return;
+    }
+    commitTypedValue();
+    setIsOpen(false);
   };
 
   return (
@@ -119,13 +193,17 @@ export function FacilitySelectorUnified({
             setIsOpen(true);
           }}
           onFocus={() => setIsOpen(true)}
+          onBlur={handleBlur}
           onKeyDown={handleKeyDown}
-          className="pl-9 pr-4 py-2 text-sm"
+          className="pl-9 pr-8 py-2 text-sm"
         />
         {query && (
           <button
             type="button"
+            aria-label="Clear location"
+            onPointerDown={(e) => e.preventDefault()}
             onClick={() => {
+               skipNextBlurCommitRef.current = true;
                setQuery("");
                if (allowCustom) onCustomEntry?.("");
             }}
@@ -144,14 +222,17 @@ export function FacilitySelectorUnified({
             </div>
           ) : (
             <div className="p-1">
-              {allowCustom && query && !exactMatch && (
+              {allowCustom && query.trim() && !exactMatchFacility && (
                 <>
                   <button
                     key="custom-entry"
                     type="button"
                     onPointerDown={(e) => e.preventDefault()}
                     onClick={() => {
-                      onCustomEntry?.(query);
+                      const trimmed = query.trim();
+                      skipNextBlurCommitRef.current = true;
+                      setQuery(trimmed);
+                      onCustomEntry?.(trimmed);
                       setIsOpen(false);
                     }}
                     className="w-full flex items-center gap-3 px-3 py-3 text-sm rounded-sm transition-colors text-left hover:bg-accent hover:text-accent-foreground border-b mb-1"
@@ -160,7 +241,7 @@ export function FacilitySelectorUnified({
                       <Plus className="h-3.5 w-3.5" />
                     </div>
                     <div className="flex-1 truncate">
-                      <div className="font-medium truncate text-primary">Use &quot;{query}&quot;</div>
+                      <div className="font-medium truncate text-primary">Use &quot;{query.trim()}&quot;</div>
                       <div className="text-[10px] opacity-70">Custom location</div>
                     </div>
                   </button>
@@ -185,6 +266,7 @@ export function FacilitySelectorUnified({
                         if (multi && isSelected) {
                           onDeselect?.(f.id);
                         } else {
+                          skipNextBlurCommitRef.current = true;
                           onSelect(f);
                           if (!multi) {
                              setIsOpen(false);

@@ -8,7 +8,6 @@ import { NavigationProgress } from "@/components/navigation-progress";
 import { Toaster } from "@/components/ui/sonner";
 import { TourNudge } from "@/components/help/tour-nudge";
 import { MapStyleProvider } from "@/lib/context/map-style-context";
-import Script from "next/script";
 import { Analytics } from "@vercel/analytics/react";
 import { SpeedInsights } from "@vercel/speed-insights/next";
 import { SyncProvider } from "@/components/providers/sync-provider";
@@ -21,12 +20,26 @@ import "./globals.css";
 // lib/seo so robots.txt and the sitemap cannot claim a different origin.
 const defaultUrl = SITE_URL;
 const shouldEnableVercelAnalytics = Boolean(process.env.VERCEL || process.env.VERCEL_ENV);
+const supabaseOrigin = (() => {
+  const raw = process.env.NEXT_PUBLIC_SUPABASE_URL;
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === "https:" || parsed.protocol === "http:" ? parsed.origin : null;
+  } catch {
+    return null;
+  }
+})();
 
 export const viewport: Viewport = {
   width: "device-width",
   initialScale: 1,
   viewportFit: "cover",
-  themeColor: "#166534",
+  interactiveWidget: "resizes-content",
+  themeColor: [
+    { media: "(prefers-color-scheme: light)", color: "#166534" },
+    { media: "(prefers-color-scheme: dark)", color: "#121b15" },
+  ],
 };
 
 export const metadata: Metadata = {
@@ -40,9 +53,6 @@ export const metadata: Metadata = {
   generator: "Next.js",
   publisher: SITE_TITLE,
   manifest: "/manifest.json",
-  alternates: {
-    canonical: defaultUrl,
-  },
   appleWebApp: {
     capable: true,
     statusBarStyle: "default",
@@ -52,7 +62,7 @@ export const metadata: Metadata = {
     icon: [
       { url: "/favicon.ico?v=20260709", sizes: "any" },
       { url: "/icons/icon-192x192.png?v=20260709", sizes: "192x192", type: "image/png" },
-      { url: "/icons/icon-512x512.png?v=20260709", sizes: "512x512", type: "image/png" },
+      { url: "/icons/icon-512x512.png?v=20260709", sizes: "1024x1024", type: "image/png" },
     ],
     apple: "/icons/apple-touch-icon.png?v=20260709",
   },
@@ -97,6 +107,13 @@ export default async function RootLayout({
     );
   return (
     <html lang="en" suppressHydrationWarning>
+      <head>
+        {supabaseOrigin && (
+          <link rel="preconnect" href={supabaseOrigin} crossOrigin="anonymous" />
+        )}
+        <link rel="dns-prefetch" href="https://tiles.openfreemap.org" />
+        <link rel="dns-prefetch" href="https://server.arcgisonline.com" />
+      </head>
       <body className={`${ptSans.variable} ${sourceCodePro.variable} antialiased`} suppressHydrationWarning>
           <ThemeProvider
             attribute="class"
@@ -107,10 +124,6 @@ export default async function RootLayout({
           >
           <MapStyleProvider>
             <SyncProvider>
-              <Script
-                src="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit"
-                strategy="afterInteractive"
-              />
               <NavigationProgress />
               <Toaster />
               <TourNudge />
@@ -120,7 +133,7 @@ export default async function RootLayout({
               {children}
             </SyncProvider>
             {shouldEnableVercelAnalytics && <Analytics />}
-            <SpeedInsights />
+            {shouldEnableVercelAnalytics && <SpeedInsights />}
           </MapStyleProvider>
         </ThemeProvider>
       </body>

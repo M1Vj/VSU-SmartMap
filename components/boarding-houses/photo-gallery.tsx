@@ -5,6 +5,8 @@ import Image from "next/image";
 import { ChevronLeft, ChevronRight, MapPinned } from "lucide-react";
 
 import { ImageZoomDialog } from "@/components/ui/image-zoom-dialog";
+import { isSignedSupabaseUrl } from "@/lib/boarding-houses/image-url";
+import { cn } from "@/lib/utils";
 
 type GalleryPhoto = {
   url: string;
@@ -102,6 +104,7 @@ export function PhotoGallery({ photos }: PhotoGalleryProps) {
               src={photo.url}
               alt={photo.alt}
               fill
+              unoptimized={isSignedSupabaseUrl(photo.url)}
               sizes="(min-width: 1024px) 768px, 100vw"
               className="object-cover"
               priority={photoIndex === 0}
@@ -144,6 +147,39 @@ export function PhotoGallery({ photos }: PhotoGalleryProps) {
           </>
         )}
       </div>
+
+      {count > 1 && (
+        <div
+          className="flex gap-2 overflow-x-auto border-t bg-muted/40 px-3 py-2"
+          aria-label="Photo thumbnails"
+        >
+          {photos.map((photo, photoIndex) => (
+            <button
+              key={`thumb-${photo.url}-${photoIndex}`}
+              type="button"
+              onClick={() => goTo(photoIndex)}
+              aria-label={`View photo ${photoIndex + 1} of ${count}`}
+              aria-current={photoIndex === index ? "true" : undefined}
+              className={cn(
+                "relative h-12 w-16 shrink-0 overflow-hidden rounded-lg border-2 transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                photoIndex === index
+                  ? "border-primary ring-1 ring-primary/40"
+                  : "border-transparent opacity-70 hover:opacity-100",
+              )}
+            >
+              <Image
+                src={photo.url}
+                alt={photo.alt}
+                fill
+                loading="lazy"
+                unoptimized={isSignedSupabaseUrl(photo.url)}
+                sizes="64px"
+                className="object-cover"
+              />
+            </button>
+          ))}
+        </div>
+      )}
 
       {currentPhoto && (
         <ImageZoomDialog

@@ -8,7 +8,13 @@ import { Button } from "@/components/ui/button";
 import type { Facility } from "@/lib/types/facility";
 import { useApp } from "@/lib/context/app-context";
 import { searchRooms } from "@/lib/supabase/queries/rooms";
-import { getRoomMatchedFacilityIds } from "@/lib/map/search-suggestions";
+import { getCachedRooms } from "@/lib/cache/rooms-cache";
+import {
+  facilityMatchesDirectorySearch,
+  groupMatchedRoomsByFacility,
+  hasActiveDirectoryFilters,
+  type MatchedRoomChip,
+} from "./directory-helpers";
 
 
 export interface DirectoryContainerProps {
@@ -24,24 +30,38 @@ export function DirectoryContainer({ facilities }: DirectoryContainerProps) {
     selectFacility,
   } = useApp();
 
-  const [roomMatchFacilityIds, setRoomMatchFacilityIds] = useState<Set<string>>(new Set());
+  const [matchedRoomsByFacility, setMatchedRoomsByFacility] = useState<
+    Map<string, MatchedRoomChip[]>
+  >(() => new Map());
 
   useEffect(() => {
-    const searchLower = searchQuery.toLowerCase().trim();
-    if (searchLower.length < 2) {
-      setRoomMatchFacilityIds(new Set());
+    const trimmed = searchQuery.trim();
+    if (trimmed.length < 2) {
+      setMatchedRoomsByFacility(new Map());
       return;
     }
 
     let cancelled = false;
     const doRoomSearch = async () => {
-      const { data } = await searchRooms({ term: searchLower, includeFacility: true });
+      try {
+        const { data, error } = await searchRooms({ term: trimmed, includeFacility: true });
+        if (cancelled) return;
+
+        if (!error && data) {
+          setMatchedRoomsByFacility(groupMatchedRoomsByFacility(data, trimmed));
+          return;
+        }
+      } catch {
+        // Fall through to offline IndexedDB cache when remote room lookup fails.
+      }
+
+      const cachedRooms = await getCachedRooms();
       if (cancelled) return;
 
-      if (data && data.length > 0) {
-        setRoomMatchFacilityIds(getRoomMatchedFacilityIds(data, searchLower));
+      if (cachedRooms && cachedRooms.length > 0) {
+        setMatchedRoomsByFacility(groupMatchedRoomsByFacility(cachedRooms, trimmed));
       } else {
-        setRoomMatchFacilityIds(new Set());
+        setMatchedRoomsByFacility(new Map());
       }
     };
 
@@ -54,16 +74,8 @@ export function DirectoryContainer({ facilities }: DirectoryContainerProps) {
 
   const filteredFacilities = useMemo(() => {
     return facilities.filter((facility) => {
-      const searchLower = searchQuery.toLowerCase().trim();
-
-      const matchesFacilitySearch =
-        searchLower === "" ||
-        facility.name.toLowerCase().includes(searchLower) ||
-        facility.code?.toLowerCase().includes(searchLower) ||
-        facility.description?.toLowerCase().includes(searchLower);
-
-      const matchesRoomSearch = roomMatchFacilityIds.has(facility.id);
-
+      const matchesFacilitySearch = facilityMatchesDirectorySearch(facility, searchQuery);
+      const matchesRoomSearch = matchedRoomsByFacility.has(facility.id);
       const matchesSearch = matchesFacilitySearch || matchesRoomSearch;
 
       // If no categories selected, show NO items. Otherwise, filter by selected categories.
@@ -72,15 +84,21 @@ export function DirectoryContainer({ facilities }: DirectoryContainerProps) {
 
       return matchesSearch && matchesCategory;
     });
-  }, [facilities, searchQuery, selectedCategories, roomMatchFacilityIds]);
+  }, [facilities, searchQuery, selectedCategories, matchedRoomsByFacility]);
 
-  const hasActiveFilters = searchQuery !== "" || selectedCategories.length > 0;
+  const hasActiveFilters = hasActiveDirectoryFilters(searchQuery, selectedCategories);
 
   const handleViewOnMap = (facility: Facility) => {
-    router.push(`/?facility=${facility.id}`, { scroll: false });
+    router.push(`/?facility=${encodeURIComponent(facility.id)}`, { scroll: false });
   };
 
-
+  const handleRoomClick = (facility: Facility, roomCode: string) => {
+    const params = new URLSearchParams({
+      facility: facility.id,
+      room: roomCode,
+    });
+    router.push(`/?${params.toString()}`, { scroll: false });
+  };
 
   return (
     <>
@@ -108,8 +126,10 @@ export function DirectoryContainer({ facilities }: DirectoryContainerProps) {
         ) : (
           <DirectoryList
             facilities={filteredFacilities}
+            matchedRoomsByFacility={matchedRoomsByFacility}
             onFacilityClick={selectFacility}
             onViewOnMap={handleViewOnMap}
+            onRoomClick={handleRoomClick}
           />
         )}
       </div>

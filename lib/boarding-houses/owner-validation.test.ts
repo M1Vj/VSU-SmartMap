@@ -86,17 +86,29 @@ test("ownerListingDraftSchema parses utility inclusions and move-in terms", () =
   }
 });
 
-test("ownerListingDraftSchema treats blank move-in terms as null", () => {
-  const parsed = ownerListingDraftSchema.safeParse({
+test("ownerListingDraftSchema treats blank move-in terms as null and accepts 0 months", () => {
+  const blank = ownerListingDraftSchema.safeParse({
     ...baseDraft,
     advanceMonths: "",
     depositMonths: "",
   });
 
-  assert.equal(parsed.success, true);
-  if (parsed.success) {
-    assert.equal(parsed.data.advanceMonths, null);
-    assert.equal(parsed.data.depositMonths, null);
+  assert.equal(blank.success, true);
+  if (blank.success) {
+    assert.equal(blank.data.advanceMonths, null);
+    assert.equal(blank.data.depositMonths, null);
+  }
+
+  const zero = ownerListingDraftSchema.safeParse({
+    ...baseDraft,
+    advanceMonths: "0",
+    depositMonths: "0",
+  });
+
+  assert.equal(zero.success, true);
+  if (zero.success) {
+    assert.equal(zero.data.advanceMonths, 0);
+    assert.equal(zero.data.depositMonths, 0);
   }
 });
 

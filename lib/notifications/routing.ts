@@ -57,8 +57,14 @@ export function sanitizeRecipientEmail(value: FormDataEntryValue | string | null
   return email;
 }
 
-export function normalizeRecipientEvents(values: readonly unknown[]): NotificationEventType[] {
-  const events = Array.from(
+export function normalizeRecipientEvents(
+  values: readonly unknown[] | null | undefined,
+): NotificationEventType[] {
+  if (values == null) {
+    return NOTIFICATION_EVENTS.map((event) => event.value);
+  }
+
+  return Array.from(
     new Set(
       values.filter(
         (value): value is NotificationEventType =>
@@ -66,8 +72,6 @@ export function normalizeRecipientEvents(values: readonly unknown[]): Notificati
       ),
     ),
   );
-
-  return events.length > 0 ? events : NOTIFICATION_EVENTS.map((event) => event.value);
 }
 
 export function recipientReceivesEvent(

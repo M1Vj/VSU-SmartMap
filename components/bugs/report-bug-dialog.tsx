@@ -6,13 +6,11 @@ import { zodResolver } from "@hookform/resolvers/zod";
 import * as z from "zod";
 import { Loader2, Bug, Upload, X } from "lucide-react";
 import { toast } from "sonner";
-import { createClient } from "@/lib/supabase/client";
-import { uploadBugScreenshotClient } from "@/lib/supabase/storage-client";
+import { submitBugReportAction } from "@/app/actions/bug-reports";
 import { STORAGE_LIMITS } from "@/lib/constants/storage";
 import { prepareImagePreviewFile, validateImageSource } from "@/lib/utils/image-compression";
 import { TurnstileWidget } from "@/components/ui/turnstile-widget";
 import type { TurnstileToken } from "@/lib/types/turnstile";
-import { verifyTurnstileToken } from "@/lib/turnstile";
 
 import { Button } from "@/components/ui/button";
 import {
@@ -56,8 +54,16 @@ export function ReportBugDialog({ open, onOpenChange }: ReportBugDialogProps) {
   const [captchaError, setCaptchaError] = useState<string | null>(null);
   const [turnstileResetKey, setTurnstileResetKey] = useState(0);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const imagePreviewRef = useRef<string | null>(null);
   const turnstileTokenRef = useRef<TurnstileToken | null>(null);
-  const supabase = createClient();
+
+  const clearImagePreview = useCallback(() => {
+    if (imagePreviewRef.current) {
+      URL.revokeObjectURL(imagePreviewRef.current);
+      imagePreviewRef.current = null;
+    }
+    setImagePreview(null);
+  }, []);
 
   const resetTurnstile = useCallback(() => {
     turnstileTokenRef.current = null;
@@ -102,19 +108,29 @@ export function ReportBugDialog({ open, onOpenChange }: ReportBugDialogProps) {
 
   const severityValue = watch("severity");
 
-  // Reset form when dialog opens/closes
+  // Revoke object URL on unmount without touching form state
+  useEffect(() => {
+    return () => {
+      if (imagePreviewRef.current) {
+        URL.revokeObjectURL(imagePreviewRef.current);
+        imagePreviewRef.current = null;
+      }
+    };
+  }, []);
+
+  // Reset form when dialog closes
   useEffect(() => {
     if (!open) {
       reset();
       setSelectedImage(null);
       setCaptchaError(null);
       resetTurnstile();
-      if (imagePreview) {
-        URL.revokeObjectURL(imagePreview);
-        setImagePreview(null);
+      clearImagePreview();
+      if (fileInputRef.current) {
+        fileInputRef.current.value = "";
       }
     }
-  }, [open, reset, imagePreview, resetTurnstile]);
+  }, [open, reset, resetTurnstile, clearImagePreview]);
 
   const handleImageSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -128,12 +144,13 @@ export function ReportBugDialog({ open, onOpenChange }: ReportBugDialogProps) {
 
       try {
         const previewFile = await prepareImagePreviewFile(file);
-        if (imagePreview) {
-          URL.revokeObjectURL(imagePreview);
+        if (imagePreviewRef.current) {
+          URL.revokeObjectURL(imagePreviewRef.current);
         }
 
-        setSelectedImage(file);
         const url = URL.createObjectURL(previewFile);
+        imagePreviewRef.current = url;
+        setSelectedImage(previewFile);
         setImagePreview(url);
       } catch (previewError) {
         toast.error(previewError instanceof Error ? previewError.message : "Could not preview this image.");
@@ -144,10 +161,7 @@ export function ReportBugDialog({ open, onOpenChange }: ReportBugDialogProps) {
 
   const removeImage = () => {
     setSelectedImage(null);
-    if (imagePreview) {
-      URL.revokeObjectURL(imagePreview);
-      setImagePreview(null);
-    }
+    clearImagePreview();
     if (fileInputRef.current) {
       fileInputRef.current.value = "";
     }
@@ -171,67 +185,37 @@ export function ReportBugDialog({ open, onOpenChange }: ReportBugDialogProps) {
 
     startTransition(async () => {
       try {
-        // Verify turnstile token server-side
-        const verifyResult = await verifyTurnstileToken(
-          turnstilePayload.token,
-          turnstilePayload.idempotencyKey
+        const formData = new FormData();
+        formData.set("title", values.title.trim());
+        formData.set("description", values.description.trim());
+        formData.set("severity", values.severity);
+        formData.set("turnstileToken", turnstilePayload.token);
+        if (turnstilePayload.idempotencyKey) {
+          formData.set("turnstileIdempotencyKey", turnstilePayload.idempotencyKey);
+        }
+        formData.set(
+          "deviceInfo",
+          JSON.stringify({
+            userAgent: navigator.userAgent,
+            pathname: window.location.pathname,
+            viewport: `${window.innerWidth}x${window.innerHeight}`,
+            screen: `${window.screen.width}x${window.screen.height}`,
+            language: navigator.language,
+            timestamp: new Date().toISOString(),
+          }),
         );
-        if (!verifyResult.success) {
-          setCaptchaError(verifyResult.error || "Captcha verification failed.");
+        if (selectedImage) {
+          formData.set("screenshot", selectedImage);
+        }
+
+        const result = await submitBugReportAction(formData);
+        if (!result.success) {
+          if (result.captchaError) {
+            setCaptchaError(result.error);
+          }
+          toast.error(result.error || "Failed to submit bug report. Please try again.");
           resetTurnstile();
           return;
-        }
-
-        const reportId = crypto.randomUUID();
-        let screenshotUrl = null;
-
-        // 1. Upload image if selected (FIRST, to avoid RLS issues with public users updating)
-        if (selectedImage) {
-          const { data: uploadData, error: uploadError } = await uploadBugScreenshotClient(
-            reportId,
-            selectedImage
-          );
-
-          if (uploadError) {
-            console.error("Failed to upload screenshot", uploadError);
-            toast.warning("Bug report submitting, but screenshot upload failed.");
-          } else if (uploadData?.publicUrl) {
-            screenshotUrl = uploadData.publicUrl;
-          }
-        }
-
-        // 2. Create the bug report with the screenshot URL already included
-        const { error: reportError } = await supabase
-          .from("bug_reports")
-          .insert({
-            id: reportId,
-            title: values.title,
-            description: values.description,
-            severity: values.severity,
-            screenshot_url: screenshotUrl,
-            device_info: {
-              userAgent: navigator.userAgent,
-              pathname: window.location.pathname,
-              viewport: `${window.innerWidth}x${window.innerHeight}`,
-              screen: `${window.screen.width}x${window.screen.height}`,
-              language: navigator.language,
-              timestamp: new Date().toISOString(),
-            },
-            status: "OPEN",
-          });
-
-        if (reportError) {
-          if (process.env.NODE_ENV === 'development') {
-            console.error("Supabase Report Insert Error:", {
-              message: reportError.message,
-              details: reportError.details,
-              hint: reportError.hint,
-              code: reportError.code
-            });
-          } else {
-            console.error("Failed to create bug report:", reportError.message);
-          }
-          throw reportError;
         }
 
         toast.success("Bug report submitted successfully! Thank you for your feedback.");

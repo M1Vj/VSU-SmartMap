@@ -23,7 +23,9 @@ Run:
 npm run typecheck
 npm run lint
 npm test
+npm run eval:chat
 npm run build
+npm audit --omit=dev --audit-level=high
 npm run db:reset
 node tools/dev/bootstrap-local.mjs --skip-env-file
 npm run qa:rls
@@ -31,15 +33,23 @@ npm run qa:rls:schedules
 node tools/qa/rls-authenticated-student-hardening.mjs
 ```
 
+`npm test` (`tools/run-tests.mjs`) discovers and runs tests across `app/`,
+`components/`, `hooks/`, `lib/`, and `tools/` (including
+`tools/map-attribution.test.mjs`). `npm run eval:chat` runs the 2-stage
+offline evaluation (12 golden fixtures + 8 production pipeline checks) without
+calling Gemini.
+
 Use Conventional Commits and explain user-visible behavior, data provenance,
 security impact, and verification evidence in the pull request. New campus data
 or media must follow `docs/DATA_AND_ASSETS.md`. Report vulnerabilities through
 `SECURITY.md`, not a public issue.
 
-Pull requests must come from a branch, stay current with `main`, pass every
-required Quality, Security, and CodeQL check, and resolve all review threads.
-Repository owners may close changes that bypass data provenance, privacy,
-dependency review, or least-privilege requirements.
+Pull requests must come from a focused branch (`feature/<slug>`, `fix/<slug>`,
+`docs/<slug>`, or `chore/<slug>`), stay current with `main`, pass every
+required Quality, Security (`--audit-level=high`, sensitive-file policy,
+`zizmor`), and CodeQL check, and resolve all review threads. Repository owners
+may close changes that bypass data provenance, privacy, dependency review, or
+least-privilege requirements.
 
 ## Dependency notes
 

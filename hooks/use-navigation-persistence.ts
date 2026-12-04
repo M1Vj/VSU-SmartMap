@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import type { LatLng } from 'leaflet';
 import type { NavigationOrigin } from '@/lib/map/map-runtime';
 import type { TransportMode } from '@/lib/types/graph';
@@ -95,10 +95,26 @@ function readStoredNavigationState(): NavigationState {
 }
 
 export function useNavigationPersistence() {
-  const [navigationState, setNavigationState] = useState<NavigationState>(readStoredNavigationState);
+  const [navigationState, setNavigationState] = useState<NavigationState>(EMPTY_NAVIGATION_STATE);
+  const [isHydrated, setIsHydrated] = useState(false);
+  const hasHydratedRef = useRef(false);
 
   useEffect(() => {
-    if (typeof window === 'undefined') return;
+    try {
+      const stored = readStoredNavigationState();
+      if (stored !== EMPTY_NAVIGATION_STATE) {
+        setNavigationState(stored);
+      }
+    } catch (error) {
+      console.error("Failed to hydrate navigation state from localStorage", error);
+    } finally {
+      hasHydratedRef.current = true;
+      setIsHydrated(true);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || !hasHydratedRef.current) return;
 
     try {
       if (
@@ -169,6 +185,7 @@ export function useNavigationPersistence() {
     destinationId: navigationState.destinationId,
     mode: navigationState.mode,
     origin: navigationState.origin,
+    isHydrated,
     setNavigationRoute,
     clearNavigation,
   };

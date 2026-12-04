@@ -1,17 +1,16 @@
 import Link from "next/link";
 import {
   AlertTriangle,
+  CheckCircle2,
   ExternalLink,
   Footprints,
   Home,
   Pencil,
   Plus,
-  Send,
 } from "lucide-react";
 
 import { requireOwnerSession } from "@/lib/auth/server";
 import { getSupabaseServiceRoleClient } from "@/lib/supabase/server-client";
-import { submitListingForReview } from "@/app/owner/actions";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import {
@@ -22,7 +21,9 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import { OfferingSlotsQuickEdit } from "@/components/owner/offering-slots-quick-edit";
+import { SubmitReviewButton } from "@/components/owner/submit-review-button";
 import { HelpGuideButton } from "@/components/help/help-guide-dialog";
+import { calculateListingCompleteness } from "@/lib/boarding-houses/completeness";
 import { formatSlotsListedLabel } from "@/lib/boarding-houses/labels";
 import { cn } from "@/lib/utils";
 
@@ -38,6 +39,7 @@ type OwnerListing = {
   id: string;
   slug: string;
   name: string;
+  description: string | null;
   status: ListingStatus;
   verification_status: string;
   available_slots: number | null;
@@ -46,10 +48,33 @@ type OwnerListing = {
   walking_minutes_to_campus_gate: number | null;
   moderation_note: string | null;
   updated_at: string;
+  contact_phone: string | null;
+  contact_facebook: string | null;
+  contact_email: string | null;
+  latitude: number | null;
+  longitude: number | null;
+  wifi: boolean | null;
+  cooking_allowed: boolean | null;
+  furnished: boolean | null;
+  water_included: boolean | null;
+  electricity_included: boolean | null;
+  air_conditioning: boolean | null;
+  laundry_area: boolean | null;
+  drying_area: boolean | null;
+  parking: boolean | null;
+  study_area: boolean | null;
+  occupancy_policies: string[] | null;
+  advance_months: number | null;
+  deposit_months: number | null;
+  has_curfew: boolean | null;
+  curfew_time: string | null;
+  safety_features: string[] | null;
+  boarding_house_photos: Array<{ id: string }>;
   boarding_house_offerings: Array<{
     id: string;
     label: string;
     available_slots: number;
+    monthly_price: number | null;
   }>;
 };
 
@@ -156,6 +181,47 @@ function ListingCard({
     listing.status === "rejected" ||
     listing.status === "suspended" ||
     listing.status === "unpublished";
+  const isSuspended = listing.status === "suspended";
+
+  const completeness = calculateListingCompleteness({
+    photoCount: listing.boarding_house_photos?.length ?? 0,
+    description: listing.description,
+    offeringCount: listing.boarding_house_offerings?.length ?? 0,
+    hasPricedOffering: (listing.boarding_house_offerings ?? []).some(
+      (offering) => typeof offering.monthly_price === "number" && offering.monthly_price > 0,
+    ),
+    contactPhone: listing.contact_phone,
+    contactFacebook: listing.contact_facebook,
+    contactEmail: listing.contact_email,
+    latitude: listing.latitude,
+    longitude: listing.longitude,
+    walkingMinutesToCampusGate: listing.walking_minutes_to_campus_gate,
+    amenities: {
+      wifi: listing.wifi,
+      cookingAllowed: listing.cooking_allowed,
+      furnished: listing.furnished,
+      waterIncluded: listing.water_included,
+      electricityIncluded: listing.electricity_included,
+      airConditioning: listing.air_conditioning,
+      laundryArea: listing.laundry_area,
+      dryingArea: listing.drying_area,
+      parking: listing.parking,
+      studyArea: listing.study_area,
+    },
+    occupancyPolicies: listing.occupancy_policies,
+    advanceMonths: listing.advance_months,
+    depositMonths: listing.deposit_months,
+    hasCurfew: listing.has_curfew,
+    curfewTime: listing.curfew_time,
+    safetyFeatures: listing.safety_features,
+  });
+
+  const barColor =
+    completeness.tier === "great"
+      ? "bg-emerald-500"
+      : completeness.tier === "good"
+        ? "bg-amber-500"
+        : "bg-red-500";
 
   return (
     <Card className={cn("shadow-sm", featured && "border-primary/30")}>
@@ -176,6 +242,44 @@ function ListingCard({
             note={listing.moderation_note}
           />
         ) : null}
+
+        <div className="space-y-2 rounded-xl border bg-muted/30 p-3">
+          <div className="flex items-center justify-between gap-2 text-xs">
+            <span className="font-semibold text-foreground">Listing completeness</span>
+            <span className="font-semibold tabular-nums text-foreground">
+              {completeness.score}/100
+            </span>
+          </div>
+          <div
+            className="h-2 w-full overflow-hidden rounded-full bg-muted"
+            role="progressbar"
+            aria-valuenow={completeness.score}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-label={`Listing completeness ${completeness.score} percent`}
+          >
+            <div
+              className={cn("h-full rounded-full transition-all", barColor)}
+              style={{ width: `${completeness.score}%` }}
+            />
+          </div>
+          {completeness.missingItems.length === 0 ? (
+            <p className="flex items-center gap-1.5 text-xs text-emerald-700 dark:text-emerald-300">
+              <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              All profile essentials completed.
+            </p>
+          ) : (
+            <ul className="space-y-1 text-xs text-muted-foreground">
+              {completeness.missingItems.slice(0, 3).map((item) => (
+                <li key={item.id} className="flex items-start gap-1.5">
+                  <span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500" />
+                  <span>{item.tip}</span>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+
         <p className="text-base font-semibold text-foreground">
           ₱{listing.price_min?.toLocaleString("en-PH") ?? "—"}–₱
           {listing.price_max?.toLocaleString("en-PH") ?? "—"}{" "}
@@ -184,14 +288,16 @@ function ListingCard({
           </span>
         </p>
         <p>{formatSlotsListedLabel(listing.available_slots)}</p>
-        <OfferingSlotsQuickEdit
-          listingId={listing.id}
-          offerings={listing.boarding_house_offerings.map((offering) => ({
-            id: offering.id,
-            label: offering.label,
-            availableSlots: offering.available_slots,
-          }))}
-        />
+        {!isSuspended && (
+          <OfferingSlotsQuickEdit
+            listingId={listing.id}
+            offerings={listing.boarding_house_offerings.map((offering) => ({
+              id: offering.id,
+              label: offering.label,
+              availableSlots: offering.available_slots,
+            }))}
+          />
+        )}
         <p>Verification: {listing.verification_status}</p>
         {listing.walking_minutes_to_campus_gate != null ? (
           <p className="flex items-center gap-1.5">
@@ -200,31 +306,16 @@ function ListingCard({
           </p>
         ) : null}
       </CardContent>
-      <CardFooter className="flex flex-wrap gap-2">
-        <Button asChild size="sm" className="rounded-full">
-          <Link href={`/owner/listings/${listing.id}/edit`}>
-            <Pencil className="mr-2 h-4 w-4" aria-hidden="true" />
-            Edit listing
-          </Link>
-        </Button>
-        {canSubmit ? (
-          <form
-            action={async () => {
-              "use server";
-              await submitListingForReview(listing.id);
-            }}
-          >
-            <Button
-              type="submit"
-              size="sm"
-              variant="secondary"
-              className="rounded-full"
-            >
-              <Send className="mr-2 h-4 w-4" aria-hidden="true" />
-              Submit for review
-            </Button>
-          </form>
-        ) : null}
+      <CardFooter className="flex flex-wrap items-start gap-2">
+        {!isSuspended && (
+          <Button asChild size="sm" className="rounded-full">
+            <Link href={`/owner/listings/${listing.id}/edit`}>
+              <Pencil className="mr-2 h-4 w-4" aria-hidden="true" />
+              Edit listing
+            </Link>
+          </Button>
+        )}
+        {canSubmit ? <SubmitReviewButton listingId={listing.id} /> : null}
         {listing.status === "published" ? (
           <Button
             asChild
@@ -256,7 +347,7 @@ export default async function OwnerDashboardPage() {
     ? await serviceClient
         .from("boarding_house_listings")
         .select(
-          "id, slug, name, status, verification_status, available_slots, price_min, price_max, walking_minutes_to_campus_gate, moderation_note, updated_at, boarding_house_offerings(id, label, available_slots)",
+          "id, slug, name, description, status, verification_status, available_slots, price_min, price_max, walking_minutes_to_campus_gate, moderation_note, updated_at, contact_phone, contact_facebook, contact_email, latitude, longitude, wifi, cooking_allowed, furnished, water_included, electricity_included, air_conditioning, laundry_area, drying_area, parking, study_area, occupancy_policies, advance_months, deposit_months, has_curfew, curfew_time, safety_features, boarding_house_photos(id), boarding_house_offerings(id, label, available_slots, monthly_price)",
         )
         .eq("owner_id", ownerProfile.id)
         .order("updated_at", { ascending: false })
@@ -267,7 +358,7 @@ export default async function OwnerDashboardPage() {
   const isSingle = ownerListings.length === 1;
 
   return (
-    <main className="min-h-[100dvh] bg-muted/30 px-4 py-6">
+    <div className="px-4 py-6">
       <div className="mx-auto max-w-6xl">
         <header className="mb-6 flex flex-col gap-4 rounded-3xl border bg-card p-5 shadow-sm md:flex-row md:items-end md:justify-between">
           <div>
@@ -320,6 +411,6 @@ export default async function OwnerDashboardPage() {
           </section>
         )}
       </div>
-    </main>
+    </div>
   );
 }

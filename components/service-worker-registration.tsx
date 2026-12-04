@@ -1,8 +1,15 @@
 "use client";
 
 import { useEffect } from "react";
-import { getServiceWorkerMode, getServiceWorkerUrl } from "@/lib/pwa/service-worker";
+import { toast } from "sonner";
+import {
+  getServiceWorkerMode,
+  getServiceWorkerUrl,
+  wireServiceWorkerUpdates,
+} from "@/lib/pwa/service-worker";
 import { captureClientLogEvent } from "@/components/observability/app-logging-provider";
+
+const UPDATE_TOAST_ID = "sw-update-ready";
 
 export function ServiceWorkerRegistration() {
   useEffect(() => {
@@ -40,8 +47,31 @@ export function ServiceWorkerRegistration() {
       window.location.hostname,
     );
 
+    let cancelled = false;
+    let cleanupUpdates: (() => void) | undefined;
+
     navigator.serviceWorker
       .register(serviceWorkerUrl)
+      .then((registration) => {
+        if (cancelled) return;
+        cleanupUpdates = wireServiceWorkerUpdates({
+          registration,
+          container: navigator.serviceWorker,
+          onUpdateReady: (activateUpdate) => {
+            toast("App update ready", {
+              id: UPDATE_TOAST_ID,
+              duration: Infinity,
+              action: {
+                label: "Reload",
+                onClick: activateUpdate,
+              },
+            });
+          },
+          onReload: () => {
+            window.location.reload();
+          },
+        });
+      })
       .catch((error: unknown) => {
         const errorType = error instanceof Error ? error.name || "Error" : typeof error;
 
@@ -80,6 +110,11 @@ export function ServiceWorkerRegistration() {
             },
         );
       });
+
+    return () => {
+      cancelled = true;
+      cleanupUpdates?.();
+    };
   }, []);
 
   return null;

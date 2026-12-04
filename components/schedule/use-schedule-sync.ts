@@ -6,7 +6,11 @@ import type { StoredScheduleConflict } from "@/lib/schedule/local-types";
 import { GUEST_SCHEDULE_SCOPE, type ScheduleScope } from "@/lib/schedule/scope";
 import { SupabaseScheduleGateway } from "@/lib/schedule/sync/cloud-gateway";
 import { ScheduleSyncCoordinator, type SyncRunResult } from "@/lib/schedule/sync/coordinator";
-import { createDexieScheduleSyncLocalStore, resolveDexieScheduleReview } from "@/lib/schedule/sync/dexie-sync-store";
+import {
+  createDexieScheduleSyncLocalStore,
+  getLocalConflictFingerprint,
+  resolveDexieScheduleReview,
+} from "@/lib/schedule/sync/dexie-sync-store";
 import { createScheduleSyncRuntimeController, type ScheduleSyncRuntimeController } from "@/lib/schedule/sync/runtime-controller";
 import {
   initialScheduleSyncState,
@@ -19,6 +23,10 @@ const GENERIC_SYNC_SETUP_ERROR =
   "Private schedule sync could not start. Select Sync now to retry.";
 const GENERIC_REVIEW_ERROR =
   "This schedule review could not be completed. Try again.";
+const STALE_REVIEW_NOTICE =
+  "This schedule conflict was updated by a newer cloud sync or local edit. Review the updated version before choosing.";
+const QUOTA_EXCEEDED_SYNC_ERROR =
+  "Cloud schedule course limit reached. Your local changes were kept — remove a course and select Sync now to retry.";
 
 export function useScheduleSync(input: {
   enabled: boolean;
@@ -33,6 +41,7 @@ export function useScheduleSync(input: {
   const [review, setReview] = useState<StoredScheduleConflict>();
   const [reviewBusy, setReviewBusy] = useState(false);
   const [reviewError, setReviewError] = useState("");
+  const [syncError, setSyncError] = useState("");
   const [initializationError, setInitializationError] = useState("");
   const [initializationRetry, setInitializationRetry] = useState(0);
   const runtime = useRef<ScheduleSyncRuntimeController | undefined>(undefined);
@@ -48,11 +57,27 @@ export function useScheduleSync(input: {
   }, [input.scope, quarantined, state]);
 
   useEffect(() => {
+    if (typeof navigator !== "undefined") {
+      dispatch({ type: navigator.onLine ? "ONLINE" : "OFFLINE" });
+    }
+    if (typeof window === "undefined") return;
+    const handleOnline = () => dispatch({ type: "ONLINE" });
+    const handleOffline = () => dispatch({ type: "OFFLINE" });
+    window.addEventListener("online", handleOnline);
+    window.addEventListener("offline", handleOffline);
+    return () => {
+      window.removeEventListener("online", handleOnline);
+      window.removeEventListener("offline", handleOffline);
+    };
+  }, []);
+
+  useEffect(() => {
     runtime.current?.dispose();
     runtime.current = undefined;
     setReview(undefined);
     setReviewBusy(false);
     setReviewError("");
+    setSyncError("");
     setInitializationError("");
     let alive = true;
     const generation = ++generationRef.current;
@@ -117,6 +142,7 @@ export function useScheduleSync(input: {
           !accountId
         ) return;
         if (result.kind === "synced" || result.kind === "pending") {
+          setSyncError("");
           const now = new Date().toISOString();
           dispatch({
             type: "PULL_APPLIED",
@@ -132,18 +158,44 @@ export function useScheduleSync(input: {
             lastError: undefined,
           });
         } else if (result.kind === "needs-review") {
+          setSyncError("");
           setQuarantined(result.quarantined);
           dispatch({
             type: "CONFLICT",
             accountId,
             generation,
             runToken: result.runToken,
+            pending: result.pending,
             conflicts: result.conflicts + result.quarantined,
           });
         } else if (result.kind === "auth-required") {
-          dispatch({ type: "AUTH_EXPIRED", accountId, generation, runToken: result.runToken });
+          setSyncError("");
+          dispatch({
+            type: "AUTH_EXPIRED",
+            accountId,
+            generation,
+            runToken: result.runToken,
+            pending: result.pending,
+          });
+        } else if (result.kind === "quota-exceeded") {
+          setSyncError(QUOTA_EXCEEDED_SYNC_ERROR);
+          dispatch({
+            type: "FAILED",
+            accountId,
+            generation,
+            runToken: result.runToken,
+            pending: result.pending,
+          });
+          void db.schedule_sync_state.update(input.scope, { lastError: "sync-failed" });
         } else if (result.kind === "failed") {
-          dispatch({ type: "FAILED", accountId, generation, runToken: result.runToken });
+          setSyncError("");
+          dispatch({
+            type: "FAILED",
+            accountId,
+            generation,
+            runToken: result.runToken,
+            pending: result.pending,
+          });
           void db.schedule_sync_state.update(input.scope, { lastError: "sync-failed" });
         }
       };
@@ -215,6 +267,29 @@ export function useScheduleSync(input: {
 
   const requestSync = useCallback((scope: ScheduleScope) => {
     if (scope === input.scope && scope !== GUEST_SCHEDULE_SCOPE) {
+      const generation = generationRef.current;
+      const accountId = scope.slice(5);
+      void db.schedule_outbox
+        .where("scope")
+        .equals(scope)
+        .count()
+        .then((pending) => {
+          if (
+            generationRef.current !== generation ||
+            scopeRef.current !== scope
+          ) {
+            return;
+          }
+          dispatch({
+            type: "PENDING_COUNT_UPDATED",
+            accountId,
+            generation,
+            pending,
+          });
+        })
+        .catch(() => {
+          // Keep the last visible pending count when local outbox read fails.
+        });
       runtime.current?.requestSync();
     }
   }, [input.scope]);
@@ -258,29 +333,87 @@ export function useScheduleSync(input: {
   }, []);
   const resolveReview = useCallback(async (
     choice: "local" | "remote" | "discard-quarantine",
-  ) => {
-    if (!review || review.scope !== input.scope) return;
+    expectedServerRevision?: number,
+    expectedLocalFingerprint?: string,
+  ): Promise<"resolved" | "stale-review" | "error" | "skipped"> => {
+    if (!review || review.scope !== input.scope) return "skipped";
+    const targetRevision = expectedServerRevision ?? review.serverRevision;
+    const targetLocalFingerprint =
+      expectedLocalFingerprint ??
+      (review.reviewKind === "quarantine"
+        ? undefined
+        : getLocalConflictFingerprint(review));
     const generation = reviewGeneration.current;
     const scope = input.scope;
     if (
       generationRef.current !== generation ||
       scopeRef.current !== scope
-    ) return;
+    ) return "skipped";
     setReviewBusy(true);
     setReviewError("");
     try {
-      await resolveDexieScheduleReview(db, scope, review.key, choice);
+      const outcome = await resolveDexieScheduleReview(
+        db,
+        scope,
+        review.key,
+        choice,
+        targetRevision,
+        targetLocalFingerprint,
+      );
       if (
         generationRef.current !== generation ||
         scopeRef.current !== scope
-      ) return;
-      setReview(undefined);
+      ) return "skipped";
+      const isStale = outcome.resolved === false && outcome.reason === "stale-review";
+      try {
+        const [remainingRows, pending] = await Promise.all([
+          db.schedule_conflicts.where("scope").equals(scope).sortBy("key"),
+          db.schedule_outbox.where("scope").equals(scope).count(),
+        ]);
+        if (
+          generationRef.current !== generation ||
+          scopeRef.current !== scope
+        ) return "skipped";
+        const remainingQuarantined = remainingRows.filter(
+          (row) => row.reviewKind === "quarantine",
+        ).length;
+        setQuarantined(remainingQuarantined);
+        const accountId =
+          scope === GUEST_SCHEDULE_SCOPE ? undefined : scope.slice(5);
+        if (accountId) {
+          dispatch({
+            type: "REVIEW_COUNTS_UPDATED",
+            accountId,
+            generation,
+            pending,
+            conflicts: remainingRows.length,
+          });
+        }
+        if (isStale) {
+          const refreshedSame = remainingRows.find((row) => row.key === review.key);
+          setReview(refreshedSame ?? remainingRows[0]);
+          setReviewError(STALE_REVIEW_NOTICE);
+          return "stale-review";
+        }
+        setReview(remainingRows[0]);
+      } catch {
+        if (
+          generationRef.current === generation &&
+          scopeRef.current === scope
+        ) {
+          setReview(undefined);
+          if (isStale) setReviewError(STALE_REVIEW_NOTICE);
+        }
+        if (isStale) return "stale-review";
+      }
       runtime.current?.requestSync();
+      return "resolved";
     } catch {
       if (
         generationRef.current === generation &&
         scopeRef.current === scope
       ) setReviewError(GENERIC_REVIEW_ERROR);
+      return "error";
     } finally {
       if (
         generationRef.current === generation &&
@@ -289,8 +422,14 @@ export function useScheduleSync(input: {
     }
   }, [input.scope, review]);
 
+  const baseStatus = scheduleSyncStatus(state);
+  const status =
+    baseStatus.kind === "error" && syncError
+      ? { ...baseStatus, message: syncError }
+      : baseStatus;
+
   return {
-    status: scheduleSyncStatus(state),
+    status,
     pending: state.pending,
     conflicts: Math.max(0, state.conflicts - quarantined),
     quarantined,
@@ -302,6 +441,6 @@ export function useScheduleSync(input: {
     openReview,
     closeReview,
     resolveReview,
-    error: reviewError || initializationError,
+    error: reviewError || syncError || initializationError,
   };
 }

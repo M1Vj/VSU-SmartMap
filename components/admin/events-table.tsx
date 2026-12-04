@@ -27,6 +27,7 @@ import { Badge } from "@/components/ui/badge";
 import type { Event } from "@/lib/types/events";
 import { deleteEvent } from "@/lib/actions/events";
 import { AdminEditEventDialog } from "@/components/admin/admin-edit-event-dialog";
+import { ConfirmDialog } from "@/components/admin/confirm-dialog";
 
 interface EventsTableProps {
   events: Event[];
@@ -39,6 +40,7 @@ export function EventsTable({
 }: EventsTableProps) {
   const router = useRouter();
   const [isDeleting, setIsDeleting] = React.useState<string | null>(null);
+  const [pendingDelete, setPendingDelete] = React.useState<Event | null>(null);
   const [editOpen, setEditOpen] = React.useState(false);
   const [selectedEvent, setSelectedEvent] = React.useState<Event | null>(null);
 
@@ -54,22 +56,30 @@ export function EventsTable({
     }
   };
 
-  const handleDelete = async (id: string) => {
+  const confirmDelete = async () => {
+    if (!pendingDelete) return;
+
     try {
-      setIsDeleting(id);
-      const result = await deleteEvent(id);
-      
+      setIsDeleting(pendingDelete.id);
+      const result = await deleteEvent(pendingDelete.id);
+
       if (result.error) {
         throw new Error(result.error.message);
       }
-      
+
       toast.success("Event deleted successfully");
+      setPendingDelete(null);
       router.refresh();
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "Failed to delete event");
     } finally {
       setIsDeleting(null);
     }
+  };
+
+  const cancelDelete = () => {
+    if (isDeleting) return;
+    setPendingDelete(null);
   };
 
   return (
@@ -145,7 +155,7 @@ export function EventsTable({
                         <DropdownMenuItem
                           className="text-destructive focus:text-destructive"
                           disabled={isDeleting === event.id}
-                          onSelect={() => void handleDelete(event.id)}
+                          onSelect={() => setPendingDelete(event)}
                         >
                           <Trash2 className="mr-2 h-4 w-4" />
                           Delete
@@ -164,6 +174,21 @@ export function EventsTable({
         open={editOpen}
         onOpenChange={handleEditOpenChange}
         event={selectedEvent}
+      />
+
+      <ConfirmDialog
+        open={Boolean(pendingDelete)}
+        title="Delete event"
+        description={
+          pendingDelete
+            ? `Are you sure you want to delete "${pendingDelete.title}"? This action cannot be undone.`
+            : undefined
+        }
+        confirmLabel={isDeleting ? "Deleting..." : "Delete"}
+        confirmVariant="destructive"
+        loading={Boolean(isDeleting)}
+        onConfirm={() => void confirmDelete()}
+        onCancel={cancelDelete}
       />
     </>
   );

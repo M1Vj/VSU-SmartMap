@@ -1,24 +1,53 @@
 import { getSupabaseServiceRoleClient } from "@/lib/supabase/server-client";
 import {
   VERIFICATION_DOCUMENT_BUCKET,
-  isValidVerificationDocumentLocation,
+  isValidOwnerVerificationDocumentBinding,
 } from "@/lib/storage/verification-document-path";
 
 const MAX_BATCH_SIZE = 100;
+const TEN_MINUTES_MS = 10 * 60 * 1000;
 
 type ServiceClient = ReturnType<typeof getSupabaseServiceRoleClient>;
 type StorageRemovalError = {
   message?: string;
-  status?: number;
-  statusCode?: number;
+  status?: number | string;
+  statusCode?: number | string;
   code?: string;
 };
 
-type VerificationDocumentClaim = {
+export type ClaimedVerificationDocument = {
   id: string;
+  user_id?: string | null;
+  application_id?: string | null;
   storage_bucket: string;
   storage_path: string;
   claim_token: string;
+  upload_state?: string | null;
+  cleanup_absence_checks?: number | null;
+  cleanup_last_checked_at?: string | null;
+  upload_started_at?: string | null;
+  created_at?: string | null;
+};
+
+export type SignableVerificationDocumentRow = {
+  id: string;
+  application_id: string;
+  user_id: string;
+  storage_bucket: string;
+  storage_path: string;
+  original_filename: string;
+  size_bytes: number;
+  upload_state?: string | null;
+  uploaded_at?: string | null;
+  deletion_started_at?: string | null;
+  delete_after?: string | null;
+};
+
+export type SignedVerificationDocument = {
+  id: string;
+  filename: string;
+  sizeBytes: number;
+  url: string | null;
 };
 
 export class VerificationDocumentCleanupError extends Error {
@@ -33,13 +62,37 @@ function boundedBatchSize(value?: number) {
   return Math.min(value, MAX_BATCH_SIZE);
 }
 
-function isMissingObjectError(error: StorageRemovalError) {
+function isMissingObjectError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const err = error as StorageRemovalError;
+  const status =
+    typeof err.statusCode === "number"
+      ? err.statusCode
+      : typeof err.status === "number"
+        ? err.status
+        : typeof err.statusCode === "string" && /^\d+$/.test(err.statusCode)
+          ? Number(err.statusCode)
+          : typeof err.status === "string" && /^\d+$/.test(err.status)
+            ? Number(err.status)
+            : null;
   return (
-    error.status === 404
-    || error.statusCode === 404
-    || error.code?.toLowerCase() === "not_found"
-    || error.message?.toLowerCase().includes("not found") === true
+    status === 404
+    || (typeof err.code === "string" && err.code.toLowerCase() === "not_found")
+    || (typeof err.message === "string" && err.message.toLowerCase().includes("not found"))
   );
+}
+
+function resolveUploadStartedAt(row: ClaimedVerificationDocument): string | null {
+  return row.upload_started_at ?? row.created_at ?? null;
+}
+
+function isWithinActiveUploadGrace(row: ClaimedVerificationDocument, nowMs: number): boolean {
+  const startedAt = resolveUploadStartedAt(row);
+  if (typeof startedAt !== "string" || startedAt.trim().length === 0) {
+    return false;
+  }
+  const startedMs = Date.parse(startedAt);
+  return Number.isFinite(startedMs) && nowMs - startedMs < TEN_MINUTES_MS;
 }
 
 export async function reclaimExpiredVerificationDocuments(options?: {
@@ -69,12 +122,40 @@ export async function reclaimExpiredVerificationDocuments(options?: {
   });
   if (error) throw new VerificationDocumentCleanupError();
 
-  const rows = (data ?? []) as VerificationDocumentClaim[];
+  const rows = (data ?? []) as ClaimedVerificationDocument[];
   let reclaimed = 0;
   let retry = 0;
+  let quarantined = 0;
 
   for (const row of rows.slice(0, MAX_BATCH_SIZE)) {
-    if (!isValidVerificationDocumentLocation(row.storage_bucket, row.storage_path)) {
+    if (
+      !isValidOwnerVerificationDocumentBinding({
+        storageBucket: row.storage_bucket,
+        storagePath: row.storage_path,
+        userId: row.user_id,
+        applicationId: row.application_id,
+      })
+    ) {
+      await client.rpc("release_verification_document_deletion", {
+        p_document_id: row.id,
+        p_claim_token: row.claim_token,
+      });
+      if (typeof client.from === "function") {
+        try {
+          await client
+            .from("owner_verification_documents")
+            .update({ upload_state: "quarantined", uploaded_at: null })
+            .eq("id", row.id);
+        } catch {
+          // Best-effort quarantine update; Storage object was never touched.
+        }
+      }
+      quarantined += 1;
+      retry += 1;
+      continue;
+    }
+
+    if (row.upload_state === "uploading" && isWithinActiveUploadGrace(row, now.getTime())) {
       await client.rpc("release_verification_document_deletion", {
         p_document_id: row.id,
         p_claim_token: row.claim_token,
@@ -83,15 +164,57 @@ export async function reclaimExpiredVerificationDocuments(options?: {
       continue;
     }
 
-    const { error: storageError } = await client.storage
-      .from(VERIFICATION_DOCUMENT_BUCKET)
-      .remove([row.storage_path]);
+    let removedData: unknown = null;
+    let storageError: unknown = null;
+    try {
+      const removal = await client.storage
+        .from(VERIFICATION_DOCUMENT_BUCKET)
+        .remove([row.storage_path]);
+      removedData = removal?.data ?? null;
+      storageError = removal?.error ?? null;
+    } catch {
+      storageError = { message: "unknown storage removal error" };
+    }
+
     if (storageError && !isMissingObjectError(storageError)) {
       await client.rpc("release_verification_document_deletion", {
         p_document_id: row.id,
         p_claim_token: row.claim_token,
       });
       retry += 1;
+      continue;
+    }
+
+    if (row.upload_state === "uploading") {
+      const confirmedObjectRemoved =
+        !storageError && Array.isArray(removedData) && removedData.length > 0;
+
+      if (!confirmedObjectRemoved) {
+        // Never age out an unresolved upload on absence: preserve a durable
+        // retryable tombstone indefinitely until Storage confirms object
+        // removal or an explicit administrative resolution occurs.
+        await client.rpc("record_verification_document_absence_check", {
+          p_document_id: row.id,
+          p_claim_token: row.claim_token,
+          p_now: nowIso,
+        });
+        retry += 1;
+        continue;
+      }
+
+      const { data: completed, error: completeError } = await client.rpc(
+        "complete_verification_document_deletion",
+        {
+          p_document_id: row.id,
+          p_claim_token: row.claim_token,
+          p_object_confirmed_removed: true,
+        },
+      );
+      if (completeError || completed !== true) {
+        retry += 1;
+        continue;
+      }
+      reclaimed += 1;
       continue;
     }
 
@@ -113,5 +236,117 @@ export async function reclaimExpiredVerificationDocuments(options?: {
     scanned: Math.min(rows.length, MAX_BATCH_SIZE),
     reclaimed,
     retry,
+    quarantined,
   };
+}
+
+/**
+ * Signs verification documents strictly under the single bucket/user/application/path
+ * contract AND requires confirmed, retained evidence without an active deletion claim.
+ * Any row violating the path/owner contract is never signed (url = null) and is
+ * quarantined in metadata without deleting any underlying Storage object.
+ */
+export async function signBoundVerificationDocuments({
+  rows,
+  applicationUserById,
+  signPaths,
+  serviceClient,
+  now = new Date(),
+}: {
+  rows: readonly SignableVerificationDocumentRow[];
+  applicationUserById: ReadonlyMap<string, string>;
+  signPaths: (bucket: string, paths: string[]) => Promise<Array<string | null>>;
+  serviceClient?: Pick<ServiceClient, "from">;
+  now?: Date;
+}): Promise<Map<string, SignedVerificationDocument[]>> {
+  const validRows: SignableVerificationDocumentRow[] = [];
+  const invalidRowIdsToQuarantine: string[] = [];
+  const result = new Map<string, SignedVerificationDocument[]>();
+  const nowMs = now.getTime();
+
+  for (const row of rows) {
+    const expectedUserId = applicationUserById.get(row.application_id);
+    const matchesContract =
+      Boolean(expectedUserId)
+      && row.user_id === expectedUserId
+      && isValidOwnerVerificationDocumentBinding({
+        storageBucket: row.storage_bucket,
+        storagePath: row.storage_path,
+        userId: expectedUserId,
+        applicationId: row.application_id,
+      });
+
+    if (!matchesContract) {
+      if (row.upload_state !== "quarantined") {
+        invalidRowIdsToQuarantine.push(row.id);
+      }
+      const list = result.get(row.application_id) ?? [];
+      list.push({
+        id: row.id,
+        filename: row.original_filename,
+        sizeBytes: row.size_bytes,
+        url: null,
+      });
+      result.set(row.application_id, list);
+      continue;
+    }
+
+    const hasValidUploadedAt =
+      typeof row.uploaded_at === "string"
+      && row.uploaded_at.trim().length > 0
+      && !Number.isNaN(Date.parse(row.uploaded_at));
+    const isConfirmed =
+      hasValidUploadedAt
+      && (row.upload_state === "confirmed" || row.upload_state === undefined);
+    const hasActiveDeletionClaim = row.deletion_started_at != null;
+    const deleteAfterMs =
+      row.delete_after != null ? Date.parse(row.delete_after) : null;
+    const isRetained =
+      row.delete_after == null
+      || (Number.isFinite(deleteAfterMs) && (deleteAfterMs as number) > nowMs);
+
+    if (!isConfirmed || hasActiveDeletionClaim || !isRetained) {
+      const list = result.get(row.application_id) ?? [];
+      list.push({
+        id: row.id,
+        filename: row.original_filename,
+        sizeBytes: row.size_bytes,
+        url: null,
+      });
+      result.set(row.application_id, list);
+      continue;
+    }
+
+    validRows.push(row);
+  }
+
+  if (invalidRowIdsToQuarantine.length > 0 && serviceClient) {
+    try {
+      await serviceClient
+        .from("owner_verification_documents")
+        .update({ upload_state: "quarantined", uploaded_at: null })
+        .in("id", invalidRowIdsToQuarantine);
+    } catch {
+      // Best-effort quarantine; unmatched rows were never signed or deleted.
+    }
+  }
+
+  if (validRows.length > 0) {
+    const signedUrls = await signPaths(
+      VERIFICATION_DOCUMENT_BUCKET,
+      validRows.map((row) => row.storage_path),
+    );
+    validRows.forEach((row, index) => {
+      const list = result.get(row.application_id) ?? [];
+      list.push({
+        id: row.id,
+        filename: row.original_filename,
+        sizeBytes: row.size_bytes,
+        url: signedUrls[index] ?? null,
+      });
+      result.set(row.application_id, list);
+    });
+  }
+
+  return result;
 }

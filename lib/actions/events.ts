@@ -4,19 +4,30 @@ import { revalidatePath, unstable_cache, updateTag } from "next/cache";
 import { headers } from "next/headers";
 import { z } from "zod";
 import { assertAdminAction } from "@/lib/auth/server";
-import { consumeRateLimit, hashRateLimitSubject } from "@/lib/security/rate-limit";
+import {
+  consumeRateLimit,
+  getTrustedClientIp,
+  hashRateLimitSubject,
+} from "@/lib/security/rate-limit";
+import { safeHttpUrlSchema } from "@/lib/validation/facility";
 import {
   getSupabasePublicClient,
   getSupabaseServiceRoleClient,
 } from "@/lib/supabase/server-client";
+import {
+  buildEventSearchFilter,
+  normalizeEventFilters,
+  type EventQueryFilters,
+  type NormalizedEventFilters,
+} from "@/lib/events/filters";
 import type { PostgrestError } from "@supabase/supabase-js";
-import type {
-  Event,
-  EventRow,
-  EventSuggestion,
-  EventSuggestionRow,
-  EventFilters,
-  SuggestionStatus,
+import {
+  EVENT_CATEGORIES,
+  type Event,
+  type EventRow,
+  type EventSuggestion,
+  type EventSuggestionRow,
+  type SuggestionStatus,
 } from "@/lib/types/events";
 
 type SerializablePostgrestError = {
@@ -106,37 +117,44 @@ const isTransientNetworkError = (error: unknown) => {
   return /fetch failed|network|econnreset|etimedout|socket hang up/i.test(message);
 };
 
-async function loadEvents(filters?: EventFilters): Promise<Event[]> {
+async function loadNormalizedEvents(filters: NormalizedEventFilters): Promise<Event[]> {
   const execute = async () => {
     const supabase = getSupabasePublicClient();
     let query = supabase.from("events").select(eventSelectBase);
 
     const nowIso = new Date().toISOString();
-    if (filters?.timeframe === "upcoming") {
+    if (filters.timeframe === "upcoming") {
       query = query.gte("end_time", nowIso);
-    } else if (filters?.timeframe === "past") {
+    } else if (filters.timeframe === "past") {
       query = query.lt("end_time", nowIso);
     }
 
-    if (filters?.category) {
-      query = Array.isArray(filters.category)
-        ? query.in("category", filters.category)
-        : query.eq("category", filters.category);
+    if (filters.category && filters.category.length > 0) {
+      query =
+        filters.category.length === 1
+          ? query.eq("category", filters.category[0])
+          : query.in("category", filters.category);
     }
 
-    if (filters?.query) {
-      query = query.or(`title.ilike.%${filters.query}%,description.ilike.%${filters.query}%`);
+    if (filters.locationId) {
+      query = query.eq("location_id", filters.locationId);
     }
 
-    if (filters?.startDate) {
-      query = query.gte("start_time", filters.startDate.toISOString());
+    if (filters.query) {
+      query = query.or(buildEventSearchFilter(filters.query));
     }
 
-    if (filters?.endDate) {
-      query = query.lte("end_time", filters.endDate.toISOString());
+    // Overlap range semantics: return every event intersecting [startDate, endDate]
+    // (`end_time >= startDate AND start_time <= endDate`). Both columns are NOT NULL in Postgres.
+    if (filters.startDateIso) {
+      query = query.gte("end_time", filters.startDateIso);
     }
 
-    const sortAscending = filters?.timeframe !== "past";
+    if (filters.endDateIso) {
+      query = query.lte("start_time", filters.endDateIso);
+    }
+
+    const sortAscending = filters.timeframe !== "past";
     const { data, error } = await query.order("start_time", { ascending: sortAscending });
     if (error) throw error;
     return (data as EventRow[] | null)?.map(toEvent) ?? [];
@@ -151,11 +169,12 @@ async function loadEvents(filters?: EventFilters): Promise<Event[]> {
 }
 
 export async function getEvents(
-  filters?: EventFilters
+  filters?: EventQueryFilters
 ): Promise<BaseResult<Event[]>> {
   try {
+    const normalized = normalizeEventFilters(filters, { bucketDates: false });
     return {
-      data: await loadEvents(filters),
+      data: await loadNormalizedEvents(normalized),
       error: null,
     };
   } catch (err) {
@@ -167,7 +186,7 @@ export async function getEvents(
 }
 
 const getEventsDataCached = unstable_cache(
-  loadEvents,
+  loadNormalizedEvents,
   ["events"],
   {
     revalidate: EVENTS_CACHE_SECONDS,
@@ -175,9 +194,12 @@ const getEventsDataCached = unstable_cache(
   }
 );
 
-export async function getEventsCached(filters?: EventFilters): Promise<BaseResult<Event[]>> {
+export async function getEventsCached(
+  filters?: EventQueryFilters
+): Promise<BaseResult<Event[]>> {
   try {
-    return { data: await getEventsDataCached(filters), error: null };
+    const normalized = normalizeEventFilters(filters, { bucketDates: true });
+    return { data: await getEventsDataCached(normalized), error: null };
   } catch (err) {
     return {
       data: [],
@@ -186,16 +208,31 @@ export async function getEventsCached(filters?: EventFilters): Promise<BaseResul
   }
 }
 
-const eventInsertSchema = z.object({
-  title: z.string().min(1, "Title is required"),
+const isoDatetimeSchema = z.string().datetime({ offset: true });
+
+const eventBaseSchema = z.object({
+  title: z.string().trim().min(1, "Title is required"),
   description: z.string().optional().nullable(),
-  startTime: z.string(),
-  endTime: z.string(),
+  startTime: isoDatetimeSchema,
+  endTime: isoDatetimeSchema,
   locationText: z.string().optional().nullable(),
   locationId: z.string().uuid().optional().nullable(),
-  category: z.enum(["academic", "sports", "cultural", "religious", "other"]),
-  imageUrl: z.string().optional().nullable(),
+  category: z.enum(EVENT_CATEGORIES),
+  imageUrl: safeHttpUrlSchema,
 });
+
+const eventInsertSchema = eventBaseSchema.refine(
+  (value) => new Date(value.endTime).getTime() > new Date(value.startTime).getTime(),
+  { message: "End time must follow start time." },
+);
+
+const eventUpdateSchema = eventBaseSchema.partial().refine(
+  (value) =>
+    !value.startTime ||
+    !value.endTime ||
+    new Date(value.endTime).getTime() > new Date(value.startTime).getTime(),
+  { message: "End time must follow start time." },
+);
 
 export async function createEvent(
   data: unknown
@@ -264,7 +301,7 @@ export async function updateEvent(
       return { data: null, error: normalizeError(new Error(session.error)) };
     }
 
-    const parsed = eventInsertSchema.partial().safeParse(data);
+    const parsed = eventUpdateSchema.safeParse(data);
     if (!parsed.success) {
       return {
         data: null,
@@ -344,10 +381,11 @@ export async function deleteEvent(id: string): Promise<BaseResult<void>> {
 const suggestionInsertSchema = z.object({
   title: z.string().trim().min(1).max(200),
   description: z.string().max(4000).optional().nullable(),
-  startTime: z.string().datetime(),
-  endTime: z.string().datetime(),
+  startTime: isoDatetimeSchema,
+  endTime: isoDatetimeSchema,
   locationText: z.string().max(300).optional().nullable(),
-  category: z.enum(["academic", "sports", "cultural", "religious", "other"]),
+  locationId: z.string().uuid().optional().nullable(),
+  category: z.enum(EVENT_CATEGORIES),
   uploadId: z.string().uuid(),
 }).strict().refine(
   (value) => new Date(value.endTime).getTime() > new Date(value.startTime).getTime(),
@@ -355,14 +393,6 @@ const suggestionInsertSchema = z.object({
 );
 
 const GENERIC_SUGGESTION_ERROR = "Unable to submit suggestion. Please try again.";
-
-function submissionClientIp(requestHeaders: Headers) {
-  return (
-    requestHeaders.get("x-forwarded-for")?.split(",", 1)[0]?.trim() ||
-    requestHeaders.get("x-real-ip")?.trim() ||
-    "127.0.0.1"
-  );
-}
 
 export async function submitEventSuggestion(
   data: unknown
@@ -377,7 +407,10 @@ export async function submitEventSuggestion(
     }
 
     const requestHeaders = await headers();
-    const ip = submissionClientIp(requestHeaders);
+    const ip = getTrustedClientIp(requestHeaders);
+    if (!ip) {
+      return { data: null, error: normalizeError(new Error(GENERIC_SUGGESTION_ERROR)) };
+    }
     const ownerHash = hashRateLimitSubject(ip);
     if (!ownerHash) {
       return { data: null, error: normalizeError(new Error(GENERIC_SUGGESTION_ERROR)) };

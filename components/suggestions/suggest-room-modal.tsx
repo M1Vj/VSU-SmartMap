@@ -28,6 +28,9 @@ import { FieldHelp } from "@/components/ui/field-help";
 import { STORAGE_LIMITS } from "@/lib/constants/storage";
 import { prepareImagePreviewFile, validateImageSource } from "@/lib/utils/image-compression";
 
+const MIN_ROOM_FLOOR = -2;
+const MAX_ROOM_FLOOR = 20;
+
 function hasRoomChanges(
   initialData: RoomFormValues,
   values: RoomFormValues,
@@ -86,6 +89,7 @@ export function SuggestRoomModal({
 
   useEffect(() => {
     if (open) {
+      setFile(null);
       if (initialData) {
         setValues({
           facilityId,
@@ -96,9 +100,10 @@ export function SuggestRoomModal({
           imageUrl: initialData.imageUrl,
           imageCredit: initialData.imageCredit ?? "",
         });
-        if (initialData.imageUrl) {
-          setPreview(initialData.imageUrl);
-        }
+        setPreview((prev) => {
+          if (prev?.startsWith("blob:")) URL.revokeObjectURL(prev);
+          return initialData.imageUrl ?? null;
+        });
       } else {
         setValues({
           facilityId,
@@ -106,20 +111,25 @@ export function SuggestRoomModal({
           name: "",
           description: "",
           floor: undefined,
+          imageUrl: undefined,
           imageCredit: "",
         });
-        setFile(null);
         setPreview((prev) => {
           if (prev?.startsWith("blob:")) URL.revokeObjectURL(prev);
           return null;
         });
-        resetTurnstile();
       }
+      resetTurnstile();
       setError(null);
     } else {
+      setFile(null);
+      setPreview((prev) => {
+        if (prev?.startsWith("blob:")) URL.revokeObjectURL(prev);
+        return null;
+      });
       resetTurnstile();
     }
-  }, [open, facilityId, initialData, facilityCode, resetTurnstile]);
+  }, [open, facilityId, initialData, roomId, facilityCode, resetTurnstile]);
 
   useEffect(() => {
     return () => {
@@ -132,6 +142,14 @@ export function SuggestRoomModal({
   const handleSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
     setError(null);
+
+    if (
+      values.floor !== undefined &&
+      (!Number.isInteger(values.floor) || values.floor < MIN_ROOM_FLOOR || values.floor > MAX_ROOM_FLOOR)
+    ) {
+      setError(`Floor must be a whole number between ${MIN_ROOM_FLOOR} and ${MAX_ROOM_FLOOR}.`);
+      return;
+    }
 
     const parsed = roomSchema.safeParse(values);
     if (!parsed.success) {
@@ -208,7 +226,7 @@ export function SuggestRoomModal({
 
     try {
       const previewFile = await prepareImagePreviewFile(selected);
-      if (preview) URL.revokeObjectURL(preview);
+      if (preview?.startsWith("blob:")) URL.revokeObjectURL(preview);
       setFile(selected);
       setPreview(URL.createObjectURL(previewFile));
       // Clear the existing imageUrl in values so we know we have a new file
@@ -288,14 +306,25 @@ export function SuggestRoomModal({
                   <Input
                     id="floor"
                     type="number"
+                    min={MIN_ROOM_FLOOR}
+                    max={MAX_ROOM_FLOOR}
+                    step={1}
                     placeholder="e.g. 1"
                     value={values.floor ?? ""}
-                    onChange={(e) =>
-                      setValues({
-                        ...values,
-                        floor: e.target.value ? parseInt(e.target.value) : undefined,
-                      })
-                    }
+                    onChange={(e) => {
+                      const raw = e.target.value.trim();
+                      if (!raw) {
+                        setValues({ ...values, floor: undefined });
+                        return;
+                      }
+                      const parsedFloor = Number.parseInt(raw, 10);
+                      if (!Number.isNaN(parsedFloor)) {
+                        setValues({
+                          ...values,
+                          floor: Math.max(MIN_ROOM_FLOOR, Math.min(MAX_ROOM_FLOOR, parsedFloor)),
+                        });
+                      }
+                    }}
                     disabled={submitting}
                   />
                 </div>

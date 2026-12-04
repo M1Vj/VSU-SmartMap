@@ -1,10 +1,11 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Image from "next/image";
 import { ImagePlus, Loader2, Plus, Trash2, X } from "lucide-react";
 
 import { BOARDING_HOUSE_ROOM_TYPES } from "@/lib/boarding-houses/types";
+import { isSignedSupabaseUrl } from "@/lib/boarding-houses/image-url";
 import { ROOM_TYPE_LABELS } from "@/lib/boarding-houses/labels";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -49,6 +50,12 @@ export function makeEmptyOffering(): OfferingRow {
   };
 }
 
+function revokeBlobUrl(url: string | null | undefined) {
+  if (url && url.startsWith("blob:")) {
+    URL.revokeObjectURL(url);
+  }
+}
+
 export function ListingOfferingsEditor({
   rows,
   onRowsChange,
@@ -56,6 +63,20 @@ export function ListingOfferingsEditor({
   rows: OfferingRow[];
   onRowsChange: (rows: OfferingRow[]) => void;
 }) {
+  const rowsRef = useRef(rows);
+
+  useEffect(() => {
+    rowsRef.current = rows;
+  }, [rows]);
+
+  useEffect(() => {
+    return () => {
+      for (const row of rowsRef.current) {
+        if (row.image.kind === "new") revokeBlobUrl(row.image.url);
+      }
+    };
+  }, []);
+
   function update(index: number, patch: Partial<OfferingRow>) {
     onRowsChange(rows.map((row, i) => (i === index ? { ...row, ...patch } : row)));
   }
@@ -63,7 +84,7 @@ export function ListingOfferingsEditor({
   function setImage(index: number, next: OfferingImageState) {
     const previous = rows[index].image;
     if (previous.kind === "new" && previous.url !== (next.kind === "new" ? next.url : "")) {
-      URL.revokeObjectURL(previous.url);
+      revokeBlobUrl(previous.url);
     }
     update(index, { image: next });
   }
@@ -76,7 +97,7 @@ export function ListingOfferingsEditor({
   function remove(index: number) {
     if (rows.length <= 1) return;
     const target = rows[index].image;
-    if (target.kind === "new") URL.revokeObjectURL(target.url);
+    if (target.kind === "new") revokeBlobUrl(target.url);
     onRowsChange(rows.filter((_, i) => i !== index));
   }
 
@@ -269,7 +290,7 @@ function RoomImageField({
               src={preview}
               alt={`Room ${index + 1} photo`}
               fill
-              unoptimized
+              unoptimized={image.kind === "new" || isSignedSupabaseUrl(preview)}
               sizes="112px"
               className="object-cover"
             />

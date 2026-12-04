@@ -138,6 +138,10 @@ export async function pruneHistory(params: {
   limit: number;
   client?: MaybeClient;
 }): Promise<void> {
+  if (params.limit <= 0) {
+    return;
+  }
+
   const supabase = await resolveClient(params.client);
   const types = Array.isArray(params.type) ? params.type : [params.type];
 
@@ -145,6 +149,7 @@ export async function pruneHistory(params: {
     .from("suggestions")
     .select("id")
     .eq("target_id", params.targetId)
+    .eq("status", "APPROVED")
     .in("type", types)
     .order("created_at", { ascending: false })
     .limit(params.limit);
@@ -159,6 +164,7 @@ export async function pruneHistory(params: {
     .from("suggestions")
     .select("id")
     .eq("target_id", params.targetId)
+    .eq("status", "APPROVED")
     .in("type", types);
 
   if (!allEntries) return;
@@ -171,6 +177,7 @@ export async function pruneHistory(params: {
     await supabase
       .from("suggestions")
       .delete()
-      .in("id", idsToDelete);
+      .in("id", idsToDelete)
+      .eq("status", "APPROVED");
   }
 }

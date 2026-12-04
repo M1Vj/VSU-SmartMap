@@ -16,3 +16,14 @@ test("event proof chooser accepts 30 MB image sources and advertises HEIC/HEIF W
   assert.doesNotMatch(source, /ACCEPTED_IMAGE_TYPES/);
   assert.doesNotMatch(source, /Only \.jpg, \.png, and \.webp formats are supported/);
 });
+
+test("event suggestion form enforces endTime > startTime, controlled Select, crypto.randomUUID, and preserves locationId", async () => {
+  const source = await readFile(new URL("./suggestion-form.tsx", import.meta.url), "utf8");
+
+  assert.match(source, /endMs > startMs/);
+  assert.match(source, /End time must be after start time/);
+  assert.match(source, /<Select\s+value=\{field\.value\}\s+onValueChange=\{field\.onChange\}>/);
+  assert.match(source, /crypto\.randomUUID\(\)/);
+  assert.doesNotMatch(source, /uuidv4|Math\.random/);
+  assert.match(source, /form\.setValue\("locationId",\s*f\.id/);
+});

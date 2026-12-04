@@ -22,3 +22,12 @@ test("ignores unpriced and zero-priced peers when counting the minimum", () => {
 test("never flags an unpriced listing", () => {
   assert.equal(isSuspiciouslyCheap(null, [2500, 3000, 3500, 4000]), false);
 });
+
+test("does not falsely flag budget listings when peer listings share the same priceMin", () => {
+  // Regression test: previously filtering `value !== priceMin` dropped all other ₱1,500
+  // peers, leaving only [4000, 4500, 5000] (median 4500) and falsely flagging 1500.
+  assert.equal(
+    isSuspiciouslyCheap(1500, [1500, 1500, 1500, 4000, 4500, 5000]),
+    false,
+  );
+});

@@ -362,18 +362,217 @@ test("mid-request offline preserves pending and returns offline", async () => {
   assert.equal(store.outbox.length, 1);
 });
 
-test("quota enters review, preserves mutation, and still pulls", async () => {
+test("quota error returns quota-exceeded, preserves outbox mutation, and never records a fake deletion conflict", async () => {
   const store = new Store();
   store.outbox = [mutation("22222222-2222-4222-8222-222222222222")];
-  let pulled = false;
   const gateway = {
-    async push() { throw Object.assign(new Error("safe"), { category: "conflict" }); },
-    async pull() { pulled = true; return []; },
+    async push() { throw Object.assign(new Error("safe"), { category: "quota-exceeded" }); },
+    async pull() { return []; },
   };
   const result = await new ScheduleSyncCoordinator({ store, gateway }).sync(scope);
-  assert.equal(pulled, true);
-  assert.equal(result.kind, "needs-review");
+  assert.equal(result.kind, "quota-exceeded");
+  if (result.kind === "quota-exceeded") assert.equal(result.pending, 1);
   assert.equal(store.outbox.length, 1);
+  assert.equal(store.conflicts.length, 0);
+});
+
+test("queued deletion executes before queued addition to unblock a cloud schedule at quota", async () => {
+  const existingId = "55555555-5555-4555-8555-555555555555";
+  const addedId = courseId;
+  const cloudQuota = 1;
+  const cloudCourses = new Map<string, CloudScheduleRow>([
+    [
+      existingId,
+      {
+        id: existingId,
+        payload: { ...course, id: existingId, title: "Existing" },
+        revision: 1,
+        serverVersion: 1,
+        createdAt: course.createdAt,
+        updatedAt: course.updatedAt,
+      },
+    ],
+  ]);
+
+  const store = new Store();
+  // User first attempted to add a new course (seq 1), then deleted an existing course (seq 2).
+  store.outbox = [
+    {
+      ...mutation("22222222-2222-4222-8222-222222222222", 0),
+      sequence: 1,
+      courseId: addedId,
+      operation: "upsert",
+      course: { ...course, id: addedId, title: "Added" },
+    },
+    {
+      sequence: 2,
+      mutationId: "77777777-7777-4777-8777-777777777777",
+      scope,
+      courseId: existingId,
+      expectedRevision: 1,
+      operation: "delete",
+      createdAt: "2026-07-28T00:01:00.000Z",
+    },
+  ];
+  const pushedOrder: string[] = [];
+  let serverVersion = 1;
+  const gateway = {
+    async push(item: ScheduleOutboxMutation): Promise<CloudMutationResult> {
+      pushedOrder.push(`${item.operation}:${item.courseId}`);
+      if (item.operation === "delete") {
+        cloudCourses.delete(item.courseId);
+        serverVersion += 1;
+        return {
+          kind: "accepted",
+          status: "deleted",
+          row: {
+            id: item.courseId,
+            payload: null,
+            revision: item.expectedRevision + 1,
+            serverVersion,
+            createdAt: course.createdAt,
+            updatedAt: item.createdAt,
+            deletedAt: item.createdAt,
+          },
+        };
+      }
+      if (!cloudCourses.has(item.courseId) && cloudCourses.size >= cloudQuota) {
+        throw Object.assign(new Error("Course limit reached"), { category: "quota-exceeded" });
+      }
+      serverVersion += 1;
+      const saved: CloudScheduleRow = {
+        id: item.courseId,
+        payload: item.course,
+        revision: item.expectedRevision + 1,
+        serverVersion,
+        createdAt: course.createdAt,
+        updatedAt: item.createdAt,
+      };
+      cloudCourses.set(item.courseId, saved);
+      return { kind: "accepted", status: "upserted", row: saved };
+    },
+    async pull() {
+      return [];
+    },
+  };
+
+  const result = await new ScheduleSyncCoordinator({ store, gateway }).sync(scope);
+  assert.equal(result.kind, "synced");
+  assert.deepEqual(pushedOrder, [`delete:${existingId}`, `upsert:${addedId}`]);
+  assert.equal(store.outbox.length, 0);
+  assert.equal(cloudCourses.has(existingId), false);
+  assert.equal(cloudCourses.has(addedId), true);
+});
+
+test("queued deletion frees one slot at quota while extra blocked addition stays safely queued", async () => {
+  const existingId = "55555555-5555-4555-8555-555555555555";
+  const firstAddedId = courseId;
+  const secondAddedId = "66666666-6666-4666-8666-666666666666";
+  const cloudQuota = 1;
+  const cloudCourses = new Map<string, CloudScheduleRow>([
+    [
+      existingId,
+      {
+        id: existingId,
+        payload: { ...course, id: existingId, title: "Existing" },
+        revision: 1,
+        serverVersion: 1,
+        createdAt: course.createdAt,
+        updatedAt: course.updatedAt,
+      },
+    ],
+  ]);
+
+  const store = new Store();
+  store.outbox = [
+    {
+      ...mutation("22222222-2222-4222-8222-222222222222", 0),
+      sequence: 1,
+      courseId: firstAddedId,
+      operation: "upsert",
+      course: { ...course, id: firstAddedId, title: "First added" },
+    },
+    {
+      ...mutation("88888888-8888-4888-8888-888888888888", 0),
+      sequence: 2,
+      courseId: secondAddedId,
+      operation: "upsert",
+      course: { ...course, id: secondAddedId, title: "Second added" },
+    },
+    {
+      sequence: 3,
+      mutationId: "77777777-7777-4777-8777-777777777777",
+      scope,
+      courseId: existingId,
+      expectedRevision: 1,
+      operation: "delete",
+      createdAt: "2026-07-28T00:01:00.000Z",
+    },
+  ];
+  let serverVersion = 1;
+  const gateway = {
+    async push(item: ScheduleOutboxMutation): Promise<CloudMutationResult> {
+      if (item.operation === "delete") {
+        cloudCourses.delete(item.courseId);
+        serverVersion += 1;
+        return {
+          kind: "accepted",
+          status: "deleted",
+          row: {
+            id: item.courseId,
+            payload: null,
+            revision: item.expectedRevision + 1,
+            serverVersion,
+            createdAt: course.createdAt,
+            updatedAt: item.createdAt,
+            deletedAt: item.createdAt,
+          },
+        };
+      }
+      if (!cloudCourses.has(item.courseId) && cloudCourses.size >= cloudQuota) {
+        throw Object.assign(new Error("Course limit reached"), { category: "quota-exceeded" });
+      }
+      serverVersion += 1;
+      const saved: CloudScheduleRow = {
+        id: item.courseId,
+        payload: item.course,
+        revision: item.expectedRevision + 1,
+        serverVersion,
+        createdAt: course.createdAt,
+        updatedAt: item.createdAt,
+      };
+      cloudCourses.set(item.courseId, saved);
+      return { kind: "accepted", status: "upserted", row: saved };
+    },
+    async pull() {
+      return [];
+    },
+  };
+
+  const result = await new ScheduleSyncCoordinator({ store, gateway }).sync(scope);
+  assert.equal(result.kind, "quota-exceeded");
+  if (result.kind === "quota-exceeded") assert.equal(result.pending, 1);
+  assert.equal(cloudCourses.has(existingId), false);
+  assert.equal(cloudCourses.has(firstAddedId), true);
+  assert.equal(store.outbox.length, 1);
+  assert.equal(store.outbox[0]?.courseId, secondAddedId);
+});
+
+test("conflict error or conflict without confirmed cloud record returns failed and preserves outbox mutation", async () => {
+  for (const push of [
+    async () => { throw Object.assign(new Error("safe"), { category: "conflict" }); },
+    async (): Promise<CloudMutationResult> => ({ kind: "conflict", courseId }),
+  ]) {
+    const store = new Store();
+    store.outbox = [mutation("22222222-2222-4222-8222-222222222222")];
+    const result = await new ScheduleSyncCoordinator({
+      store,
+      gateway: { push, async pull() { return []; } },
+    }).sync(scope);
+    assert.equal(result.kind, "failed");
+    assert.equal(store.outbox.length, 1);
+    assert.equal(store.conflicts.length, 0);
+  }
 });
 
 test("unverified auth preflight storage failure resolves deterministically", async () => {

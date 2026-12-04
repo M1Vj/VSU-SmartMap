@@ -313,6 +313,13 @@ export async function updateBugIncidentStatus(id: string, status: IncidentStatus
   return error ? { error: error.message } : {};
 }
 
+export const BUG_INCIDENT_CSV_EXPORT_LIMIT = 500;
+
+export type ExportBugIncidentsCsvResult = {
+  csv: string;
+  truncated: boolean;
+};
+
 export async function buildBugIncidentExport(id: string) {
   noStore();
   const supabase = getSupabaseServiceRoleClient();
@@ -320,23 +327,39 @@ export async function buildBugIncidentExport(id: string) {
     .from("app_bug_incidents")
     .select("*")
     .eq("id", id)
-    .single<AppBugIncidentRow>();
+    .maybeSingle<AppBugIncidentRow>();
 
-  if (incidentError || !incident) return null;
+  if (incidentError) {
+    console.error("[observability] incident export lookup failed", incidentError.message);
+    throw new Error("Failed to load bug incident.");
+  }
+  if (!incident) return null;
 
-  const { data: sampleEvent } = await supabase
-    .from("app_log_events")
-    .select("*")
-    .eq("id", incident.sample_event_id ?? "")
-    .maybeSingle<AppLogEventRow>();
+  const { data: sampleEvent, error: sampleEventError } = incident.sample_event_id
+    ? await supabase
+        .from("app_log_events")
+        .select("*")
+        .eq("id", incident.sample_event_id)
+        .maybeSingle<AppLogEventRow>()
+    : { data: null, error: null };
 
-  const { data: relatedEvents } = await supabase
+  if (sampleEventError) {
+    console.error("[observability] sample event lookup failed", sampleEventError.message);
+    throw new Error("Failed to load sample log event.");
+  }
+
+  const { data: relatedEvents, error: relatedEventsError } = await supabase
     .from("app_log_events")
     .select("*")
     .eq("fingerprint", incident.fingerprint)
     .order("occurred_at", { ascending: false })
     .limit(25)
     .returns<AppLogEventRow[]>();
+
+  if (relatedEventsError) {
+    console.error("[observability] related events lookup failed", relatedEventsError.message);
+    throw new Error("Failed to load related log events.");
+  }
 
   const fallbackEvent =
     sampleEvent ??
@@ -359,7 +382,28 @@ export async function buildBugIncidentExport(id: string) {
   });
 }
 
-export async function exportBugIncidentsCsv(): Promise<string> {
-  const incidents = await listBugIncidents({ limit: 500 });
-  return serializeIncidentsToCsv(incidents);
+export async function exportBugIncidentsCsv(
+  limit = BUG_INCIDENT_CSV_EXPORT_LIMIT,
+): Promise<ExportBugIncidentsCsvResult> {
+  noStore();
+  const supabase = getSupabaseServiceRoleClient();
+  const { data, error } = await supabase
+    .from("app_bug_incidents")
+    .select("*, sample_event:app_log_events!app_bug_incidents_sample_event_fk(*)")
+    .order("last_seen_at", { ascending: false })
+    .limit(limit + 1)
+    .returns<(AppBugIncidentRow & { sample_event?: AppLogEventRow | null })[]>();
+
+  if (error) {
+    console.error("[observability] CSV incident export failed", error.message);
+    throw new Error("Failed to export bug incidents.");
+  }
+
+  const rows = data ?? [];
+  const truncated = rows.length > limit;
+  const incidents = rows.slice(0, limit).map(toIncidentWithSample);
+  return {
+    csv: serializeIncidentsToCsv(incidents),
+    truncated,
+  };
 }

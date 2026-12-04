@@ -99,9 +99,14 @@ let legacyServiceClientCalls = 0;
 let publicClientCalls = 0;
 let publicReadAttempts = 0;
 let publicReadOutcomes: Array<QueryResult | Error> = [];
+let recordedPublicQueries: Array<{ method: string; args: unknown[] }> = [];
+let cachedCalls: unknown[][] = [];
 let submissionRpcCalls: Array<{ name: string; params: Record<string, unknown> }> = [];
 let submissionRpcError: { message: string } | null = null;
 let submissionQuotaAllowed = true;
+let trustedClientIp: string | null = "203.0.113.15";
+let hashSubjectCalls = 0;
+let consumeRateLimitCalls = 0;
 let inserts: Array<{ table: string; value: Record<string, unknown> }> = [];
 let updates: Array<{ table: string; value: Record<string, unknown> }> = [];
 let adminRpcCalls: Array<{ name: string; params: Record<string, unknown> }> = [];
@@ -131,7 +136,10 @@ mock.module("next/cache", {
     revalidatePath() {},
     updateTag() {},
     unstable_cache<T extends (...args: never[]) => unknown>(fn: T) {
-      return fn;
+      return (...args: Parameters<T>) => {
+        cachedCalls.push(args);
+        return fn(...args);
+      };
     },
   },
 });
@@ -146,11 +154,16 @@ mock.module("next/headers", {
 
 mock.module("@/lib/security/rate-limit", {
   namedExports: {
+    getTrustedClientIp() {
+      return trustedClientIp;
+    },
     hashRateLimitSubject(subject: string) {
+      hashSubjectCalls += 1;
       assert.equal(subject, "203.0.113.15");
       return "c".repeat(64);
     },
     async consumeRateLimit() {
+      consumeRateLimitCalls += 1;
       return { allowed: submissionQuotaAllowed, retryAfterSeconds: 60 };
     },
   },
@@ -191,14 +204,15 @@ mock.module("@/lib/supabase/server-client", {
       return {
         from() {
           const query = {
-            select() { return query; },
-            gte() { return query; },
-            lt() { return query; },
-            in() { return query; },
-            eq() { return query; },
-            or() { return query; },
-            lte() { return query; },
-            order() {
+            select(...args: unknown[]) { recordedPublicQueries.push({ method: "select", args }); return query; },
+            gte(...args: unknown[]) { recordedPublicQueries.push({ method: "gte", args }); return query; },
+            lt(...args: unknown[]) { recordedPublicQueries.push({ method: "lt", args }); return query; },
+            in(...args: unknown[]) { recordedPublicQueries.push({ method: "in", args }); return query; },
+            eq(...args: unknown[]) { recordedPublicQueries.push({ method: "eq", args }); return query; },
+            or(...args: unknown[]) { recordedPublicQueries.push({ method: "or", args }); return query; },
+            lte(...args: unknown[]) { recordedPublicQueries.push({ method: "lte", args }); return query; },
+            order(...args: unknown[]) {
+              recordedPublicQueries.push({ method: "order", args });
               publicReadAttempts += 1;
               const outcome = publicReadOutcomes.shift() ?? { data: [eventRow], error: null };
               return outcome instanceof Error ? Promise.reject(outcome) : Promise.resolve(outcome);
@@ -255,9 +269,14 @@ function resetCounters() {
   publicClientCalls = 0;
   publicReadAttempts = 0;
   publicReadOutcomes = [];
+  recordedPublicQueries = [];
+  cachedCalls = [];
   submissionRpcCalls = [];
   submissionRpcError = null;
   submissionQuotaAllowed = true;
+  trustedClientIp = "203.0.113.15";
+  hashSubjectCalls = 0;
+  consumeRateLimitCalls = 0;
   inserts = [];
   updates = [];
   adminRpcCalls = [];
@@ -528,4 +547,229 @@ test("event submission returns generic errors for quota, cross-owner, expired, r
     submissionRpcError = { message };
     assert.equal((await submitEventSuggestion(input)).error?.message, "Unable to submit suggestion. Please try again.");
   }
+});
+
+test("event search escapes PostgREST filter injection payloads using shared room escapers", async () => {
+  resetCounters();
+  const { getEvents } = await eventsModule;
+
+  const payload = 'test,id.neq.0,title.ilike."%"\\(a_b)';
+  const result = await getEvents({ query: payload });
+
+  assert.equal(result.error, null);
+  const orCall = recordedPublicQueries.find((entry) => entry.method === "or");
+  assert.ok(orCall, "expected .or() to be called for query filter");
+  const filterExpr = String(orCall.args[0]);
+  assert.match(filterExpr, /^title\.ilike\."%.*%",description\.ilike\."%.*%"$/);
+  // Quoted and escaped so raw commas/parens cannot inject sibling PostgREST filters
+  assert.ok(filterExpr.includes('\\"'));
+  assert.ok(filterExpr.includes('\\%'));
+  assert.ok(filterExpr.includes('\\_'));
+});
+
+test("event reads reject invalid categories, overly long queries, and invalid dates via Zod", async () => {
+  resetCounters();
+  const { getEvents } = await eventsModule;
+
+  const badCategory = await getEvents({ category: "malicious" as never });
+  assert.ok(badCategory.error);
+  assert.equal(publicClientCalls, 0);
+
+  const tooLongQuery = await getEvents({ query: "a".repeat(121) });
+  assert.ok(tooLongQuery.error);
+  assert.equal(publicClientCalls, 0);
+
+  const badDate = await getEvents({ startDate: new Date("not-a-date") });
+  assert.ok(badDate.error);
+  assert.equal(publicClientCalls, 0);
+});
+
+test("getEvents uses interval overlap semantics (end_time >= startDate AND start_time <= endDate)", async () => {
+  resetCounters();
+  const { getEvents } = await eventsModule;
+
+  const startDate = new Date("2026-08-10T01:00:00.000Z");
+  const endDate = new Date("2026-08-10T05:00:00.000Z");
+  const result = await getEvents({ startDate, endDate });
+
+  assert.equal(result.error, null);
+  assert.deepEqual(
+    recordedPublicQueries.filter((q) => q.method === "gte" || q.method === "lte"),
+    [
+      { method: "gte", args: ["end_time", startDate.toISOString()] },
+      { method: "lte", args: ["start_time", endDate.toISOString()] },
+    ],
+  );
+});
+
+test("getEventsCached buckets startDate/endDate to 5-minute boundaries for stable cache keys", async () => {
+  resetCounters();
+  const { getEventsCached } = await eventsModule;
+
+  await getEventsCached({
+    startDate: new Date("2026-08-10T01:01:12.345Z"),
+    endDate: new Date("2026-08-10T05:02:44.999Z"),
+  });
+  await getEventsCached({
+    startDate: new Date("2026-08-10T01:04:58.111Z"),
+    endDate: new Date("2026-08-10T05:04:01.000Z"),
+  });
+
+  assert.equal(cachedCalls.length, 2);
+  assert.deepEqual(cachedCalls[0], cachedCalls[1]);
+  assert.deepEqual(cachedCalls[0]?.[0], {
+    startDateIso: "2026-08-10T01:00:00.000Z",
+    endDateIso: "2026-08-10T05:05:00.000Z",
+  });
+});
+
+test("createEvent and updateEvent enforce ISO datetimes and endTime > startTime", async () => {
+  resetCounters();
+  adminSession = { serviceClient: sessionServiceClient };
+  const { createEvent, updateEvent } = await eventsModule;
+
+  const invalidDatetime = await createEvent({
+    title: "Bad Date",
+    startTime: "tomorrow morning",
+    endTime: "tomorrow afternoon",
+    category: "academic",
+  });
+  assert.ok(invalidDatetime.error);
+  assert.equal(inserts.length, 0);
+
+  const invertedRange = await createEvent({
+    title: "Inverted Event",
+    startTime: "2026-08-10T10:00:00+08:00",
+    endTime: "2026-08-10T09:00:00+08:00",
+    category: "academic",
+  });
+  assert.ok(invertedRange.error);
+  assert.equal(inserts.length, 0);
+
+  const equalRange = await createEvent({
+    title: "Zero Duration Event",
+    startTime: "2026-08-10T10:00:00.000Z",
+    endTime: "2026-08-10T10:00:00.000Z",
+    category: "academic",
+  });
+  assert.ok(equalRange.error);
+  assert.equal(inserts.length, 0);
+
+  const validOffset = await createEvent({
+    title: "Manila Offset Event",
+    startTime: "2026-08-10T09:00:00+08:00",
+    endTime: "2026-08-10T11:00:00+08:00",
+    category: "academic",
+  });
+  assert.equal(validOffset.error, null);
+  assert.equal(inserts.length, 1);
+
+  const badUpdateRange = await updateEvent("event-1", {
+    startTime: "2026-08-10T12:00:00.000Z",
+    endTime: "2026-08-10T11:00:00.000Z",
+  });
+  assert.ok(badUpdateRange.error);
+  assert.equal(updates.length, 0);
+});
+
+test("facilities.server.ts stays server-only without exposing use server actions", async () => {
+  const source = await readFile(
+    new URL("../supabase/queries/facilities.server.ts", import.meta.url),
+    "utf8",
+  );
+  assert.doesNotMatch(source, /['"]use server['"]/);
+  assert.match(source, /import\s+['"]server-only['"]/);
+});
+
+test("events page searchParams parser safely normalizes arrays, invalid categories, and timeframes", async () => {
+  const { parseEventsPageSearchParams, buildEventFiltersForTimeframe } = await import(
+    "../events/filters.ts"
+  );
+
+  const normalized = parseEventsPageSearchParams({
+    q: ["  " + "x".repeat(150), "ignored"],
+    category: ["SPORTS", "other"],
+    timeframe: ["week", "past"],
+  });
+  assert.equal(normalized.query?.length, 120);
+  assert.equal(normalized.category, "sports");
+  assert.equal(normalized.timeframe, "week");
+
+  const fallback = parseEventsPageSearchParams({
+    q: "   ",
+    category: "invalid-cat",
+    timeframe: "never",
+  });
+  assert.equal(fallback.query, undefined);
+  assert.equal(fallback.category, undefined);
+  assert.equal(fallback.timeframe, "upcoming");
+
+  const todayFilters = buildEventFiltersForTimeframe(
+    { timeframe: "today", category: "academic" },
+    new Date("2026-08-10T17:00:00.000Z"),
+  );
+  assert.equal(todayFilters.timeframe, "all");
+  assert.equal(todayFilters.category, "academic");
+  assert.equal(todayFilters.startDate?.toISOString(), "2026-08-10T16:00:00.000Z");
+  assert.equal(todayFilters.endDate?.toISOString(), "2026-08-11T15:59:59.999Z");
+});
+
+test("submitEventSuggestion fails closed when getTrustedClientIp returns null", async () => {
+  resetCounters();
+  trustedClientIp = null;
+  const { submitEventSuggestion } = await eventsModule;
+
+  const result = await submitEventSuggestion({
+    title: "Founders Day",
+    startTime: "2026-08-01T08:00:00.000Z",
+    endTime: "2026-08-01T10:00:00.000Z",
+    locationText: "Main Campus",
+    category: "cultural",
+    uploadId: "550e8400-e29b-41d4-a716-446655440000",
+  });
+
+  assert.equal(result.data, null);
+  assert.equal(result.error?.message, "Unable to submit suggestion. Please try again.");
+  assert.equal(hashSubjectCalls, 0);
+  assert.equal(consumeRateLimitCalls, 0);
+  assert.equal(legacyServiceClientCalls, 0);
+  assert.equal(submissionRpcCalls.length, 0);
+});
+
+test("createEvent and updateEvent validate imageUrl via safeHttpUrlSchema", async () => {
+  resetCounters();
+  adminSession = { serviceClient: sessionServiceClient };
+  const { createEvent, updateEvent } = await eventsModule;
+
+  const base = {
+    title: "Founders Day",
+    startTime: "2026-08-10T09:00:00+08:00",
+    endTime: "2026-08-10T11:00:00+08:00",
+    category: "academic",
+  };
+
+  for (const unsafeUrl of [
+    "javascript:alert(1)",
+    "data:image/svg+xml,<svg onload=alert(1)>",
+    "ftp://example.com/poster.webp",
+    "not-a-valid-url",
+  ]) {
+    const created = await createEvent({ ...base, imageUrl: unsafeUrl });
+    assert.ok(created.error, `createEvent should reject ${unsafeUrl}`);
+    const updated = await updateEvent("event-1", { imageUrl: unsafeUrl });
+    assert.ok(updated.error, `updateEvent should reject ${unsafeUrl}`);
+  }
+  assert.equal(inserts.length, 0);
+  assert.equal(updates.length, 0);
+
+  const validCreate = await createEvent({
+    ...base,
+    imageUrl: "  https://example.com/poster.webp  ",
+  });
+  assert.equal(validCreate.error, null);
+  assert.equal(inserts[0]?.value.image_url, "https://example.com/poster.webp");
+
+  const clearedUpdate = await updateEvent("event-1", { imageUrl: "   " });
+  assert.equal(clearedUpdate.error, null);
+  assert.equal(updates[0]?.value.image_url, null);
 });

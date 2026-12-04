@@ -3,11 +3,13 @@ import test, { mock } from "node:test";
 
 let rowContent: string;
 let clientCalls = 0;
+let throwOnDb = false;
 const writes: Array<Record<string, unknown>> = [];
 mock.module("@/lib/supabase/server-client", {
   namedExports: {
     getSupabaseServiceRoleClient() {
       clientCalls++;
+      if (throwOnDb) throw new Error("Simulated Supabase outage");
       return {
         from(table: string) {
           assert.equal(table, "chat_answer_cache");
@@ -50,4 +52,62 @@ test("blank answers skip cache writes; valid cache records keep their normal exp
   assert.equal(writes.length, 1);
   assert.equal(writes[0].content, "Synthetic complete answer");
   assert.equal(writes[0].expires_at, "2026-01-02T00:00:00.000Z");
+});
+
+test("DB errors in getCachedChatAnswer and upsertCachedChatAnswer fail open without throwing", async () => {
+  const { getCachedChatAnswer, upsertCachedChatAnswer } = await cache;
+  throwOnDb = true;
+  try {
+    assert.equal(await getCachedChatAnswer("hash"), null);
+    await assert.doesNotReject(() =>
+      upsertCachedChatAnswer("hash", { question: "Q", content: "A" }),
+    );
+  } finally {
+    throwOnDb = false;
+  }
+});
+
+test("upsertCachedChatAnswer caps event expiry to earliest event endTime and skips already-ended events", async () => {
+  const { upsertCachedChatAnswer } = await cache;
+  writes.length = 0;
+  const now = new Date("2026-01-01T10:00:00.000Z");
+
+  await upsertCachedChatAnswer(
+    "hash-ended",
+    {
+      question: "What happened earlier?",
+      content: "An earlier event.",
+      events: [
+        {
+          eventId: "ev-past",
+          title: "Past Event",
+          startTime: "2026-01-01T08:00:00.000Z",
+          endTime: "2026-01-01T09:00:00.000Z",
+          category: "academic",
+        },
+      ],
+    },
+    now,
+  );
+  assert.equal(writes.length, 0);
+
+  await upsertCachedChatAnswer(
+    "hash-capped",
+    {
+      question: "Events today?",
+      content: "Event at noon.",
+      events: [
+        {
+          eventId: "ev-soon",
+          title: "Noon Talk",
+          startTime: "2026-01-01T11:00:00.000Z",
+          endTime: "2026-01-01T12:30:00.000Z",
+          category: "academic",
+        },
+      ],
+    },
+    now,
+  );
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].expires_at, "2026-01-01T12:30:00.000Z");
 });

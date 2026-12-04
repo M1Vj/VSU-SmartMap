@@ -419,7 +419,7 @@ export const MapMarker = memo(function MapMarker({
     popup.options.autoPanPaddingTopLeft = [12, popupAutoPanPadding.top];
     popup.options.autoPanPaddingBottomRight = [12, popupAutoPanPadding.bottom];
     popup.update();
-  }, [popupAutoPanPadding, readyMarker]);
+  }, [popupAutoPanPadding, readyMarker, isSelected]);
 
   useEffect(() => {
     const marker = markerRef.current;
@@ -631,24 +631,26 @@ export const MapMarker = memo(function MapMarker({
           autoPanPaddingTopLeft={[12, popupAutoPanPadding.top]}
           autoPanPaddingBottomRight={[12, popupAutoPanPadding.bottom]}
         >
-          <MapMarkerPopupShell
-            label={accessibleName}
-            onClose={() => closePopup("dismiss")}
-          >
-            {item.kind === "boarding_house" ? (
-              <BoardingHouseMapPopupCard
-                listing={item.summary}
-                onDetails={handleDetails}
-                onDirections={handleDirections}
-              />
-            ) : (
-              <MapPopupCard
-                facility={item as unknown as Facility}
-                onViewDetails={handleViewDetails}
-                onDirections={handleDirections}
-              />
-            )}
-          </MapMarkerPopupShell>
+          {isSelected && (
+            <MapMarkerPopupShell
+              label={accessibleName}
+              onClose={() => closePopup("dismiss")}
+            >
+              {item.kind === "boarding_house" ? (
+                <BoardingHouseMapPopupCard
+                  listing={item.summary}
+                  onDetails={handleDetails}
+                  onDirections={handleDirections}
+                />
+              ) : (
+                <MapPopupCard
+                  facility={item as unknown as Facility}
+                  onViewDetails={handleViewDetails}
+                  onDirections={handleDirections}
+                />
+              )}
+            </MapMarkerPopupShell>
+          )}
         </Popup>
       )}
     </Marker>

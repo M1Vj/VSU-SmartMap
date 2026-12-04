@@ -5,9 +5,59 @@ export class IncompleteChatGenerationError extends Error {
   }
 }
 
+export type TokenUsageMetadata = {
+  promptTokenCount?: number;
+  candidatesTokenCount?: number;
+  totalTokenCount?: number;
+};
+
+export type GenerationRunMetadata = {
+  selectedModel: string;
+  attemptCount: number;
+  usageMetadata?: TokenUsageMetadata;
+};
+
+const errorMetadataMap = new WeakMap<object, GenerationRunMetadata>();
+const errorUsageMap = new WeakMap<object, TokenUsageMetadata>();
+
+export function attachGenerationErrorUsage(error: unknown, usageMetadata: TokenUsageMetadata): void {
+  if (error !== null && (typeof error === "object" || typeof error === "function")) {
+    errorUsageMap.set(error as object, usageMetadata);
+  }
+}
+
+export function getGenerationErrorUsage(error: unknown): TokenUsageMetadata | undefined {
+  if (error !== null && (typeof error === "object" || typeof error === "function")) {
+    return errorUsageMap.get(error as object);
+  }
+  return undefined;
+}
+
+export function attachGenerationErrorMetadata(
+  error: unknown,
+  metadata: GenerationRunMetadata,
+): void {
+  if (error !== null && (typeof error === "object" || typeof error === "function")) {
+    errorMetadataMap.set(error as object, metadata);
+  }
+}
+
+export function getGenerationErrorMetadata(error: unknown): GenerationRunMetadata | undefined {
+  if (error !== null && (typeof error === "object" || typeof error === "function")) {
+    return errorMetadataMap.get(error as object);
+  }
+  return undefined;
+}
+
 export function getProviderErrorStatus(error: unknown): number | undefined {
   const providerError = error as { status?: number; response?: { status?: number } } | null;
   return providerError?.status ?? providerError?.response?.status;
+}
+
+const TRANSIENT_PROVIDER_STATUSES = new Set([429, 500, 502, 503, 504]);
+
+export function isTransientProviderStatus(status: number | undefined): boolean {
+  return status !== undefined && TRANSIENT_PROVIDER_STATUSES.has(status);
 }
 
 const FALLBACK_ERROR_PATTERNS = [
@@ -17,18 +67,37 @@ const FALLBACK_ERROR_PATTERNS = [
   "404",
   "quota",
   "429",
+  "500",
+  "502",
+  "503",
+  "504",
   "rate limit",
   "too many requests",
   "timeout",
+  "timed out",
   "etimedout",
   "network",
   "econnrefused",
+  "econnreset",
+  "fetch failed",
+  "unavailable",
+  "overloaded",
+  "bad gateway",
+  "gateway timeout",
   "max retries",
 ];
 
 export function shouldUseChatFallback(errorMessage: string): boolean {
   const normalized = errorMessage.toLowerCase();
   return FALLBACK_ERROR_PATTERNS.some((pattern) => normalized.includes(pattern));
+}
+
+export function shouldFallbackForChatError(error: unknown): boolean {
+  if (error instanceof IncompleteChatGenerationError) return true;
+  const status = getProviderErrorStatus(error);
+  if (status === 404 || isTransientProviderStatus(status)) return true;
+  const errorMessage = error instanceof Error ? error.message : "";
+  return shouldUseChatFallback(errorMessage);
 }
 
 // Match an explicit VSU or campus name, not a bare town in a facility name.

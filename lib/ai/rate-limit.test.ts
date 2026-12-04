@@ -76,7 +76,7 @@ test("ChatRateLimiter sweeps idle clients so the map stays bounded", () => {
   assert.equal(limiter.trackedClients, 1);
 });
 
-test("consumeDurableChatRateLimit enforces fixed minute and day scopes", async () => {
+test("consumeDurableChatRateLimit enforces fixed day then minute scopes", async () => {
   const calls: Array<Record<string, unknown>> = [];
   const result = await consumeDurableChatRateLimit({
     subject: "203.0.113.12",
@@ -90,14 +90,6 @@ test("consumeDurableChatRateLimit enforces fixed minute and day scopes", async (
   assert.deepEqual(result, { allowed: true });
   assert.deepEqual(calls, [
     {
-      scope: "chat:minute",
-      subject: "203.0.113.12",
-      requestLimit: 8,
-      byteLimit: 8 * 32 * 1024,
-      windowSeconds: 60,
-      costBytes: 512,
-    },
-    {
       scope: "chat:day",
       subject: "203.0.113.12",
       requestLimit: 80,
@@ -105,41 +97,49 @@ test("consumeDurableChatRateLimit enforces fixed minute and day scopes", async (
       windowSeconds: 86_400,
       costBytes: 512,
     },
+    {
+      scope: "chat:minute",
+      subject: "203.0.113.12",
+      requestLimit: 8,
+      byteLimit: 8 * 32 * 1024,
+      windowSeconds: 60,
+      costBytes: 512,
+    },
   ]);
 });
 
-test("consumeDurableChatRateLimit fails closed and preserves retry timing", async () => {
-  let calls = 0;
-  const minute = await consumeDurableChatRateLimit({
-    subject: "203.0.113.12",
-    costBytes: 10,
-    consume: async () => {
-      calls += 1;
-      return { allowed: false, retryAfterSeconds: 37 };
-    },
-  });
-
-  assert.deepEqual(minute, {
-    allowed: false,
-    reason: "minute",
-    retryAfterSeconds: 37,
-    message: "You're sending messages too quickly. Please wait a moment.",
-  });
-  assert.equal(calls, 1);
-
+test("consumeDurableChatRateLimit fails closed on day before burning minute quota and preserves retry timing", async () => {
+  const dayScopesCalled: string[] = [];
   const day = await consumeDurableChatRateLimit({
     subject: "203.0.113.12",
     costBytes: 10,
-    consume: async (input) => ({
-      allowed: input.scope !== "chat:day",
-      retryAfterSeconds: input.scope === "chat:day" ? 4_200 : 0,
-    }),
+    consume: async (input) => {
+      dayScopesCalled.push(input.scope);
+      return { allowed: false, retryAfterSeconds: 4_200 };
+    },
   });
+
   assert.deepEqual(day, {
     allowed: false,
     reason: "day",
     retryAfterSeconds: 4_200,
     message: "You've reached today's chat limit. Please try again tomorrow.",
+  });
+  assert.deepEqual(dayScopesCalled, ["chat:day"]);
+
+  const minute = await consumeDurableChatRateLimit({
+    subject: "203.0.113.12",
+    costBytes: 10,
+    consume: async (input) => ({
+      allowed: input.scope !== "chat:minute",
+      retryAfterSeconds: input.scope === "chat:minute" ? 37 : 0,
+    }),
+  });
+  assert.deepEqual(minute, {
+    allowed: false,
+    reason: "minute",
+    retryAfterSeconds: 37,
+    message: "You're sending messages too quickly. Please wait a moment.",
   });
 });
 

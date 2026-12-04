@@ -115,7 +115,7 @@ export async function parseChatRequest(
 
 export function getTrustedClientIp(headers: Headers): string {
   return (
-    headers.get("x-vercel-forwarded-for")?.trim() ||
+    headers.get("x-vercel-forwarded-for")?.split(",")[0]?.trim() ||
     headers.get("x-real-ip")?.trim() ||
     headers.get("x-forwarded-for")?.split(",")[0]?.trim() ||
     (process.env.NODE_ENV === "development" ? "127.0.0.1" : "unknown")

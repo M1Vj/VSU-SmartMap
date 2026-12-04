@@ -1,6 +1,7 @@
 "use client";
 
 import { useMemo, useState, useTransition } from "react";
+import { useRouter } from "next/navigation";
 import { formatDistanceToNow } from "date-fns";
 import { Activity, AlertTriangle, Copy, Download, ExternalLink, FileJson, Loader2 } from "lucide-react";
 import { toast } from "sonner";
@@ -25,12 +26,14 @@ const SEVERITY_CLASS: Record<string, string> = {
 };
 
 const STATUS_OPTIONS: IncidentStatus[] = ["OPEN", "IN_PROGRESS", "RESOLVED", "CLOSED"];
+const SAFE_INTERNAL_ROUTE_PATTERN = /^\/(?!\/)/;
 
 type LogsDashboardProps = {
   incidents: IncidentWithSample[];
 };
 
 export function LogsDashboard({ incidents }: LogsDashboardProps) {
+  const router = useRouter();
   const [selectedId, setSelectedId] = useState(incidents[0]?.id ?? null);
   const [statusFilter, setStatusFilter] = useState<IncidentStatus | "ALL">("ALL");
   const [sourceFilter, setSourceFilter] = useState<"client" | "server" | "ALL">("ALL");
@@ -66,6 +69,7 @@ export function LogsDashboard({ incidents }: LogsDashboardProps) {
         return;
       }
       toast.success("Incident status updated");
+      router.refresh();
     });
   };
 
@@ -266,14 +270,19 @@ export function LogsDashboard({ incidents }: LogsDashboardProps) {
                     JSON
                   </a>
                 </Button>
-                {selectedIncident.route && (
-                  <Button asChild variant="outline" size="sm">
-                    <a href={selectedIncident.route} target="_blank" rel="noreferrer">
-                      <ExternalLink className="mr-2 h-4 w-4" />
-                      Open route
-                    </a>
-                  </Button>
-                )}
+                {selectedIncident.route &&
+                  (SAFE_INTERNAL_ROUTE_PATTERN.test(selectedIncident.route) ? (
+                    <Button asChild variant="outline" size="sm">
+                      <a href={selectedIncident.route} target="_blank" rel="noreferrer">
+                        <ExternalLink className="mr-2 h-4 w-4" />
+                        Open route
+                      </a>
+                    </Button>
+                  ) : (
+                    <span className="inline-flex items-center rounded-md border px-2.5 py-1.5 text-xs text-muted-foreground">
+                      {selectedIncident.route}
+                    </span>
+                  ))}
                 {isPending && <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />}
               </div>
             </div>

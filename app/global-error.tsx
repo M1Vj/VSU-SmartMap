@@ -27,9 +27,15 @@ export default function GlobalError({
 
   return (
     <html lang="en" suppressHydrationWarning>
-      <body className="flex h-screen flex-col items-center justify-center gap-4 text-center">
-        <h2 className="text-2xl font-bold">Something went wrong!</h2>
-        <Button onClick={() => reset()}>Try again</Button>
+      <body className="min-h-dvh bg-background text-foreground antialiased">
+        <main
+          id="main-content"
+          tabIndex={-1}
+          className="flex min-h-dvh flex-col items-center justify-center gap-4 px-4 text-center outline-none"
+        >
+          <h2 className="text-2xl font-bold">Something went wrong!</h2>
+          <Button onClick={() => reset()}>Try again</Button>
+        </main>
       </body>
     </html>
   )

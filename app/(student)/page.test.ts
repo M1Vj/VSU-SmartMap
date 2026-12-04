@@ -38,4 +38,22 @@ test("navigation preload waits for service-worker readiness and control", async 
     /const NavigationLayer = dynamic\([\s\S]*waitForServiceWorkerControl\(\)/,
   );
   assert.match(source, /preloadNavigationLayer[\s\S]*catch\(\(\) => undefined\)/);
+  assert.match(source, /SW_CONTROL_TIMEOUT_MS = 1500/);
+  assert.match(source, /Promise\.race\(\[waitForControl, timeoutPromise\]\)/);
+});
+
+test("student map gates live GPS reroutes, protects boarding-house loading/storage, and wires search + HUD upgrades", async () => {
+  const source = await readFile(new URL("./page.tsx", import.meta.url), "utf8");
+
+  assert.match(source, /shouldTriggerLiveReroute\(/);
+  assert.match(source, /boardingOverlayHydratedRef/);
+  assert.match(source, /consumedBoardingHouseParamRef/);
+  assert.match(source, /async function loadBoardingHouses\(\)[\s\S]{0,1200}try \{[\s\S]{0,1200}catch[\s\S]{0,400}finally \{[\s\S]{0,200}setIsBoardingLoading\(false\)/);
+  assert.match(source, /const searchableItems = useMemo/);
+  assert.match(source, /<MapSearchPanel[\s\S]{0,120}items=\{searchableItems\}/);
+  assert.match(source, /handleSwitchTransportMode\("walking"\)/);
+  assert.match(source, /handleSwitchTransportMode\("driving"\)/);
+  assert.match(source, /deriveTurnByTurnSteps/);
+  assert.match(source, /Detour around closed path/);
+  assert.match(source, /You have arrived at your destination!/);
 });

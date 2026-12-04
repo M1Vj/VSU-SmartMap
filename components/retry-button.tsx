@@ -1,36 +1,24 @@
 "use client";
 
 import { RefreshCw } from "lucide-react";
-import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
+import { useOnlineStatus } from "@/hooks/use-online-status";
 
 export function RetryButton() {
-  const [isOnline, setIsOnline] = useState(false);
-
-  useEffect(() => {
-    const updateOnlineState = () => setIsOnline(navigator.onLine);
-
-    updateOnlineState();
-    window.addEventListener("online", updateOnlineState);
-    window.addEventListener("offline", updateOnlineState);
-
-    return () => {
-      window.removeEventListener("online", updateOnlineState);
-      window.removeEventListener("offline", updateOnlineState);
-    };
-  }, []);
+  const isOnline = useOnlineStatus();
 
   return (
     <Button
       onClick={() => {
-        if (navigator.onLine) {
-          window.location.reload();
+        if (window.location.pathname === "/offline") {
+          window.location.assign("/");
+          return;
         }
+        window.location.reload();
       }}
       variant="outline"
       className="gap-2"
-      disabled={!isOnline}
-      title={isOnline ? "Retry loading the app" : "Reconnect to retry"}
+      title={isOnline ? "Retry loading the app" : "Try reconnecting now"}
     >
       <RefreshCw className="h-4 w-4" aria-hidden />
       Try Again

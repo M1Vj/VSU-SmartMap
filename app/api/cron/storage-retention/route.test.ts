@@ -10,7 +10,16 @@ let proofCleanupError: Error | null = null;
 let proofCleanupResult = { scanned: 4, reclaimed: 3, retry: 1 };
 let verificationCleanupCalls = 0;
 let verificationCleanupError: Error | null = null;
-let verificationCleanupResult = { scanned: 2, reclaimed: 1, retry: 1 };
+let verificationCleanupResult = { scanned: 2, reclaimed: 1, retry: 1, quarantined: 0 };
+let listingRecoveryCalls = 0;
+let listingRecoveryError: Error | null = null;
+let listingRecoveryResult = {
+  scanned: 1,
+  reclaimed: 1,
+  reconciled: 1,
+  retry: 0,
+  quarantinedPaths: 0,
+};
 let chatOpsCalls = 0;
 let chatOpsError: Error | null = null;
 let chatOpsDeleted = {
@@ -18,6 +27,9 @@ let chatOpsDeleted = {
   turns_deleted: 3,
   alert_claims_deleted: 5,
 };
+let rateLimitCleanupCalls = 0;
+let rateLimitCleanupError: Error | null = null;
+let rateLimitBucketsDeleted: unknown = 14;
 
 mock.module("@/lib/storage/pending-uploads", {
   namedExports: {
@@ -49,17 +61,36 @@ mock.module("@/lib/storage/verification-documents", {
   },
 });
 
+mock.module("@/lib/boarding-houses/listing-write-recovery", {
+  namedExports: {
+    async reconcilePendingOwnerListingWriteOperations() {
+      listingRecoveryCalls += 1;
+      if (listingRecoveryError) throw listingRecoveryError;
+      return listingRecoveryResult;
+    },
+  },
+});
+
 mock.module("@/lib/supabase/server-client", {
   namedExports: {
     getSupabaseServiceRoleClient() {
       return {
-        async rpc(name: string, args: { p_batch_size: number }) {
-          assert.equal(name, "purge_ai_chat_ops");
-          assert.deepEqual(args, { p_batch_size: 5_000 });
-          chatOpsCalls += 1;
-          return chatOpsError
-            ? { data: null, error: chatOpsError }
-            : { data: [chatOpsDeleted], error: null };
+        async rpc(name: string, args?: Record<string, unknown>) {
+          if (name === "purge_ai_chat_ops") {
+            assert.deepEqual(args, { p_batch_size: 5_000 });
+            chatOpsCalls += 1;
+            return chatOpsError
+              ? { data: null, error: chatOpsError }
+              : { data: [chatOpsDeleted], error: null };
+          }
+          if (name === "cleanup_security_rate_limit_buckets") {
+            assert.deepEqual(args, { p_limit: 1_000 });
+            rateLimitCleanupCalls += 1;
+            return rateLimitCleanupError
+              ? { data: null, error: rateLimitCleanupError }
+              : { data: rateLimitBucketsDeleted, error: null };
+          }
+          throw new Error(`Unexpected RPC ${name}`);
         },
       };
     },
@@ -84,7 +115,16 @@ function reset() {
   proofCleanupResult = { scanned: 4, reclaimed: 3, retry: 1 };
   verificationCleanupCalls = 0;
   verificationCleanupError = null;
-  verificationCleanupResult = { scanned: 2, reclaimed: 1, retry: 1 };
+  verificationCleanupResult = { scanned: 2, reclaimed: 1, retry: 1, quarantined: 0 };
+  listingRecoveryCalls = 0;
+  listingRecoveryError = null;
+  listingRecoveryResult = {
+    scanned: 1,
+    reclaimed: 1,
+    reconciled: 1,
+    retry: 0,
+    quarantinedPaths: 0,
+  };
   chatOpsCalls = 0;
   chatOpsError = null;
   chatOpsDeleted = {
@@ -92,6 +132,9 @@ function reset() {
     turns_deleted: 3,
     alert_claims_deleted: 5,
   };
+  rateLimitCleanupCalls = 0;
+  rateLimitCleanupError = null;
+  rateLimitBucketsDeleted = 14;
 }
 
 test.beforeEach(reset);
@@ -105,7 +148,9 @@ test("fails closed without CRON_SECRET", async () => {
   assert.equal(cleanupCalls, 0);
   assert.equal(proofCleanupCalls, 0);
   assert.equal(verificationCleanupCalls, 0);
+  assert.equal(listingRecoveryCalls, 0);
   assert.equal(chatOpsCalls, 0);
+  assert.equal(rateLimitCleanupCalls, 0);
 });
 
 test("requires the exact bearer authorization value", async () => {
@@ -117,7 +162,9 @@ test("requires the exact bearer authorization value", async () => {
   assert.equal(cleanupCalls, 0);
   assert.equal(proofCleanupCalls, 0);
   assert.equal(verificationCleanupCalls, 0);
+  assert.equal(listingRecoveryCalls, 0);
   assert.equal(chatOpsCalls, 0);
+  assert.equal(rateLimitCleanupCalls, 0);
 });
 
 test("runs bounded reclamation for an authorized cron request without caching", async () => {
@@ -129,16 +176,22 @@ test("runs bounded reclamation for an authorized cron request without caching", 
     pendingUploads: cleanupResult,
     eventProofs: proofCleanupResult,
     verificationDocuments: verificationCleanupResult,
+    listingWriteOperations: listingRecoveryResult,
     chatOps: {
       feedbackDeleted: 2,
       turnsDeleted: 3,
       alertClaimsDeleted: 5,
     },
+    rateLimitBuckets: {
+      deleted: 14,
+    },
   });
   assert.equal(cleanupCalls, 1);
   assert.equal(proofCleanupCalls, 1);
   assert.equal(verificationCleanupCalls, 1);
+  assert.equal(listingRecoveryCalls, 1);
   assert.equal(chatOpsCalls, 1);
+  assert.equal(rateLimitCleanupCalls, 1);
 });
 
 test("caps the reported chat-ops deletion count", async () => {
@@ -165,6 +218,18 @@ test("keeps chat-ops retention failures generic", async () => {
   const body = await response.json();
   assert.deepEqual(body, { error: "Unable to reclaim storage." });
   assert.equal(JSON.stringify(body).includes("private transcript"), false);
+});
+
+test("keeps rate-limit bucket retention failures generic", async () => {
+  rateLimitCleanupError = new Error("private rate-limit table detail");
+  const { GET } = await routeModule;
+  const response = await GET(request("Bearer test-cron-secret"));
+  assert.equal(response.status, 500);
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  const body = await response.json();
+  assert.deepEqual(body, { error: "Unable to reclaim storage." });
+  assert.equal(JSON.stringify(body).includes("rate-limit table"), false);
+  assert.equal(rateLimitCleanupCalls, 1);
 });
 
 test("returns a generic no-cache error when cleanup fails", async () => {
@@ -204,6 +269,18 @@ test("returns an observable generic failure when verification-document retention
   assert.equal(cleanupCalls, 1);
   assert.equal(proofCleanupCalls, 1);
   assert.equal(verificationCleanupCalls, 1);
+});
+
+test("keeps listing write operation recovery failures generic", async () => {
+  listingRecoveryError = new Error("private listing write op detail");
+  const { GET } = await routeModule;
+  const response = await GET(request("Bearer test-cron-secret"));
+  assert.equal(response.status, 500);
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  const body = await response.json();
+  assert.deepEqual(body, { error: "Unable to reclaim storage." });
+  assert.equal(JSON.stringify(body).includes("listing write op"), false);
+  assert.equal(listingRecoveryCalls, 1);
 });
 
 test("documents the secret and schedules one daily Vercel cleanup", async () => {

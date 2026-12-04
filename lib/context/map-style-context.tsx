@@ -1,6 +1,7 @@
 "use client";
 
 import { createContext, useContext, useState, useEffect, useCallback, useMemo, type ReactNode } from "react";
+import { readLocalStorage, writeLocalStorage } from "@/lib/storage/safe-local-storage";
 
 export type MapStyle = "vector" | "satellite";
 
@@ -16,7 +17,7 @@ export function MapStyleProvider({ children }: { children: ReactNode }) {
 
   // Load from local storage on mount
   useEffect(() => {
-    const stored = localStorage.getItem("vsu-map-style") as MapStyle | null;
+    const stored = readLocalStorage("vsu-map-style") as MapStyle | null;
     if (stored && (stored === "vector" || stored === "satellite")) {
       setMapStyleState(stored);
     }
@@ -24,7 +25,7 @@ export function MapStyleProvider({ children }: { children: ReactNode }) {
 
   const setMapStyle = useCallback((style: MapStyle) => {
     setMapStyleState(style);
-    localStorage.setItem("vsu-map-style", style);
+    writeLocalStorage("vsu-map-style", style);
   }, []);
 
   const value = useMemo<MapStyleContextValue>(() => ({

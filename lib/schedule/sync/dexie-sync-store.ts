@@ -18,29 +18,66 @@ import { decideScheduleAcknowledgement } from "./coordinator";
 const quarantineKey = (scope: ScheduleScope, courseId: string) =>
   `${scope}|quarantine|${courseId}`;
 
+export type ResolveScheduleReviewResult =
+  | { resolved: true }
+  | { resolved: false; reason: "stale-review" };
+
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => canonicalJson(item)).join(",")}]`;
+  }
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record)
+    .filter((key) => record[key] !== undefined)
+    .sort();
+  return `{${keys
+    .map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`)
+    .join(",")}}`;
+}
+
+export function getLocalConflictFingerprint(
+  review: Pick<StoredScheduleConflict, "local" | "localDeleted">,
+): string {
+  return canonicalJson({
+    localDeleted: Boolean(review.localDeleted),
+    local: review.local ?? null,
+  });
+}
+
 export async function resolveDexieScheduleReview(
   database: VSUDatabase,
   scope: ScheduleScope,
   key: string,
   choice: "local" | "remote" | "discard-quarantine",
+  expectedServerRevision: number,
+  expectedLocalFingerprint?: string,
   dependencies: ScheduleMutationDependencies = defaultScheduleMutationDependencies,
-): Promise<void> {
-  await database.transaction(
+): Promise<ResolveScheduleReviewResult> {
+  return database.transaction(
     "rw",
     database.schedule_scoped_courses,
     database.schedule_outbox,
     database.schedule_conflicts,
-    async () => {
+    async (): Promise<ResolveScheduleReviewResult> => {
       const review = await database.schedule_conflicts.get(key);
       if (!review || review.scope !== scope) {
-        throw new Error("Schedule review is no longer available.");
+        return { resolved: false, reason: "stale-review" };
+      }
+      if (
+        !Number.isSafeInteger(expectedServerRevision) ||
+        review.serverRevision !== expectedServerRevision
+      ) {
+        return { resolved: false, reason: "stale-review" };
       }
       if (review.reviewKind === "quarantine") {
         if (choice !== "discard-quarantine") {
           throw new Error("Invalid quarantine resolution.");
         }
         await database.schedule_conflicts.delete(key);
-        return;
+        return { resolved: true };
       }
       if (choice === "discard-quarantine") {
         throw new Error("Invalid conflict resolution.");
@@ -51,13 +88,32 @@ export async function resolveDexieScheduleReview(
         .where("[scope+courseId]")
         .equals([scope, review.courseId])
         .first();
-      const selected = choice === "local"
-        ? currentMutation?.operation === "delete"
-          ? undefined
-          : currentMutation?.course ?? currentRow?.course ?? review.local
-        : review.remote;
+      const isLocalDeletion =
+        currentMutation?.operation === "delete" ||
+        (currentMutation?.operation !== "upsert" &&
+          !currentRow &&
+          (review.localDeleted === true ||
+            (expectedLocalFingerprint !== undefined && review.local !== undefined)));
+      const liveLocal = isLocalDeletion
+        ? undefined
+        : currentMutation?.course ?? currentRow?.course ?? review.local;
+      if (expectedLocalFingerprint !== undefined) {
+        const currentLocalFingerprint = getLocalConflictFingerprint({
+          localDeleted: isLocalDeletion,
+          local: liveLocal,
+        });
+        if (currentLocalFingerprint !== expectedLocalFingerprint) {
+          await database.schedule_conflicts.put({
+            ...review,
+            local: liveLocal,
+            localDeleted: isLocalDeletion ? true : undefined,
+          });
+          return { resolved: false, reason: "stale-review" };
+        }
+      }
+      const selected = choice === "local" ? liveLocal : review.remote;
       if (choice === "local" && !selected) {
-        if (currentMutation?.operation !== "delete") {
+        if (!isLocalDeletion) {
           throw new Error("Local schedule version is unavailable.");
         }
       }
@@ -102,6 +158,7 @@ export async function resolveDexieScheduleReview(
         }));
       }
       await database.schedule_conflicts.delete(key);
+      return { resolved: true };
     },
   );
 }
@@ -119,39 +176,57 @@ export function createDexieScheduleSyncLocalStore(
   const storeConflict = async (
     scope: ScheduleScope,
     mutation: ScheduleOutboxMutation,
-    remote: { payload: unknown | null; revision: number } | undefined,
+    remote: { payload: unknown | null; revision: number },
   ) => {
+    if (!Number.isSafeInteger(remote.revision) || remote.revision <= 0) {
+      return;
+    }
     const key = scopedCourseKey(scope, mutation.courseId);
     const existing = await database.schedule_conflicts.get(key);
     let remoteCourse;
-    if (remote?.payload) {
+    if (remote.payload !== null) {
       try {
         remoteCourse = parseStoredScheduleCourse(remote.payload);
       } catch {
         remoteCourse = undefined;
       }
     }
+    // Only record remoteDeleted when the server explicitly confirmed an
+    // existing tombstone row (payload === null with a valid positive revision).
+    const isRemoteDeleted = remote.payload === null;
+    const isLocalDeleted = mutation.operation === "delete";
     if (existing) {
-      if (!remote) return;
+      const localDeleted = isLocalDeleted
+        ? true
+        : mutation.operation === "upsert"
+          ? false
+          : Boolean(existing.localDeleted);
+      const nextLocal = localDeleted
+        ? undefined
+        : mutation.operation === "upsert"
+          ? mutation.course ?? existing.local
+          : existing.local;
       await database.schedule_conflicts.put({
         ...existing,
+        local: nextLocal,
+        localDeleted: localDeleted ? true : undefined,
         ...(remoteCourse ? { remote: remoteCourse } : { remote: undefined }),
-        remoteDeleted: remote.payload === null,
+        remoteDeleted: isRemoteDeleted ? true : undefined,
         serverRevision: remote.revision,
       });
       return;
     }
     const row = await database.schedule_scoped_courses.get(key);
+    const localCourse = isLocalDeleted ? undefined : row?.course ?? mutation.course;
     await database.schedule_conflicts.put({
       key,
       scope,
       courseId: mutation.courseId,
-      ...(row?.course || mutation.course
-        ? { local: row?.course ?? mutation.course }
-        : {}),
+      ...(localCourse ? { local: localCourse } : {}),
+      ...(isLocalDeleted ? { localDeleted: true } : {}),
       ...(remoteCourse ? { remote: remoteCourse } : {}),
-      ...(remote?.payload === null ? { remoteDeleted: true } : {}),
-      serverRevision: remote?.revision ?? mutation.expectedRevision,
+      ...(isRemoteDeleted ? { remoteDeleted: true } : {}),
+      serverRevision: remote.revision,
       reviewKind: "conflict",
     });
   };
@@ -209,6 +284,10 @@ export function createDexieScheduleSyncLocalStore(
       );
     },
     async recordPushConflict(scope, mutation, result) {
+      const remote = result?.remote;
+      if (!remote || !Number.isSafeInteger(remote.revision) || remote.revision <= 0) {
+        return;
+      }
       await database.transaction(
         "rw",
         database.schedule_outbox,
@@ -217,7 +296,7 @@ export function createDexieScheduleSyncLocalStore(
         async () => {
           const current = await currentMutation(scope, mutation.courseId);
           if (current?.mutationId !== mutation.mutationId) return;
-          await storeConflict(scope, current, result?.remote);
+          await storeConflict(scope, current, remote);
           if (current.sequence !== undefined) {
             await database.schedule_outbox.delete(current.sequence);
           }

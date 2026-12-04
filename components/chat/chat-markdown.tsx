@@ -2,24 +2,22 @@
 
 import Link from "next/link";
 import type { ReactNode } from "react";
+import {
+  findOfficialVsuPortal,
+  type OfficialVsuPortal,
+} from "@/lib/ai/official-portals";
 
-const studentPortals = [
-  { href: "https://my.vsu.edu.ph/", label: "my.VSU Portal" },
-  { href: "https://elearning.vsu.edu.ph/", label: "VSU E-Learning (VSUEE)" },
-] as const;
-
-type StudentPortal = (typeof studentPortals)[number];
-
-type InlineNode =
+export type InlineNode =
   | { type: "text"; text: string }
   | { type: "bold"; children: InlineNode[] }
   | { type: "italic"; children: InlineNode[] }
+  | { type: "code"; text: string }
   | { type: "link"; href: string; children: InlineNode[] }
-  | { type: "portal"; portal: StudentPortal };
+  | { type: "portal"; portal: OfficialVsuPortal };
 
-type InlineToken = { start: number; end: number; node: InlineNode };
+type InlineToken = { start: number; end: number; priority: number; node: InlineNode };
 
-type MarkdownBlock =
+export type MarkdownBlock =
   | { type: "paragraph"; children: InlineNode[] }
   | { type: "list"; ordered: boolean; items: InlineNode[][] };
 
@@ -104,44 +102,206 @@ function parseInline(text: string, allowLinks = true): InlineNode[] {
 
 function findNextToken(text: string, from: number, allowLinks: boolean): InlineToken | null {
   const candidates = [
-    findDelimitedToken(text, from, "**", "bold", allowLinks),
-    findDelimitedToken(text, from, "*", "italic", allowLinks),
+    findCodeToken(text, from),
+    findBoldToken(text, from, allowLinks),
+    findItalicToken(text, from, allowLinks),
     ...(allowLinks ? [findMarkdownLinkToken(text, from), findBarePortalToken(text, from)] : []),
   ].filter((token): token is InlineToken => token !== null);
 
-  candidates.sort((a, b) => a.start - b.start);
+  candidates.sort((a, b) => a.start - b.start || a.priority - b.priority);
   return candidates[0] ?? null;
 }
 
-function findDelimitedToken(
-  text: string,
-  from: number,
-  delimiter: "*" | "**",
-  type: "bold" | "italic",
-  allowLinks: boolean,
-): InlineToken | null {
-  const start = text.indexOf(delimiter, from);
-  if (start === -1) return null;
-  if (delimiter === "*" && text[start + 1] === "*") {
-    return findDelimitedToken(text, start + 2, delimiter, type, allowLinks);
+function countAsteriskRun(text: string, index: number): number {
+  let end = index;
+  while (end < text.length && text[end] === "*") {
+    end += 1;
   }
-
-  const contentStart = start + delimiter.length;
-  const end = text.indexOf(delimiter, contentStart);
-  if (end === -1 || end === contentStart) return null;
-  if (delimiter === "*" && text[end + 1] === "*") {
-    return findDelimitedToken(text, end + 2, delimiter, type, allowLinks);
-  }
-
-  return {
-    start,
-    end: end + delimiter.length,
-    node: { type, children: parseInline(text.slice(contentStart, end), allowLinks) },
-  };
+  return end - index;
 }
 
-function findStudentPortal(href: string) {
-  return studentPortals.find((portal) => href === portal.href || href === portal.href.slice(0, -1));
+function skipInlineCode(text: string, tickIndex: number): number {
+  const closing = text.indexOf("`", tickIndex + 1);
+  return closing !== -1 && closing > tickIndex + 1 ? closing + 1 : tickIndex + 1;
+}
+
+function findCodeToken(text: string, from: number): InlineToken | null {
+  let cursor = from;
+  while (cursor < text.length) {
+    const start = text.indexOf("`", cursor);
+    if (start === -1) return null;
+    const end = text.indexOf("`", start + 1);
+    if (end === -1) return null;
+    if (end === start + 1) {
+      cursor = end + 1;
+      continue;
+    }
+    return {
+      start,
+      end: end + 1,
+      priority: 0,
+      node: { type: "code", text: text.slice(start + 1, end) },
+    };
+  }
+  return null;
+}
+
+function findBoldToken(text: string, from: number, allowLinks: boolean): InlineToken | null {
+  let cursor = from;
+  while (cursor < text.length) {
+    const start = text.indexOf("**", cursor);
+    if (start === -1) return null;
+
+    const openRun = countAsteriskRun(text, start);
+    if (openRun > 3) {
+      cursor = start + openRun;
+      continue;
+    }
+
+    const contentStart = start + 2;
+    if (contentStart >= text.length || /\s/.test(text[contentStart])) {
+      cursor = contentStart;
+      continue;
+    }
+
+    let pos = contentStart;
+    let singleOpen = false;
+    let closeIndex = -1;
+
+    while (pos < text.length) {
+      if (text[pos] === "`") {
+        pos = skipInlineCode(text, pos);
+        continue;
+      }
+      if (text[pos] !== "*") {
+        pos += 1;
+        continue;
+      }
+
+      const runLen = countAsteriskRun(text, pos);
+      if (runLen === 1) {
+        if (!singleOpen) {
+          if (pos + 1 < text.length && !/\s/.test(text[pos + 1])) {
+            singleOpen = true;
+          }
+        } else if (pos > contentStart && !/\s/.test(text[pos - 1])) {
+          singleOpen = false;
+        }
+        pos += 1;
+        continue;
+      }
+
+      if (runLen >= 3 && singleOpen) {
+        if (pos > contentStart && !/\s/.test(text[pos - 1])) {
+          closeIndex = pos + 1;
+          break;
+        }
+      }
+
+      if (pos > contentStart && !/\s/.test(text[pos - 1])) {
+        closeIndex = pos;
+        break;
+      }
+
+      pos += runLen;
+    }
+
+    if (closeIndex !== -1 && closeIndex > contentStart) {
+      return {
+        start,
+        end: closeIndex + 2,
+        priority: 3,
+        node: {
+          type: "bold",
+          children: parseInline(text.slice(contentStart, closeIndex), allowLinks),
+        },
+      };
+    }
+
+    cursor = start + openRun;
+  }
+
+  return null;
+}
+
+function findItalicToken(text: string, from: number, allowLinks: boolean): InlineToken | null {
+  let cursor = from;
+  while (cursor < text.length) {
+    const start = text.indexOf("*", cursor);
+    if (start === -1) return null;
+
+    const openRun = countAsteriskRun(text, start);
+    if (openRun !== 1) {
+      cursor = start + openRun;
+      continue;
+    }
+
+    const contentStart = start + 1;
+    if (contentStart >= text.length || /\s/.test(text[contentStart])) {
+      cursor = contentStart;
+      continue;
+    }
+
+    let pos = contentStart;
+    let boldOpen = false;
+    let closeIndex = -1;
+
+    while (pos < text.length) {
+      if (text[pos] === "`") {
+        pos = skipInlineCode(text, pos);
+        continue;
+      }
+      if (text[pos] !== "*") {
+        pos += 1;
+        continue;
+      }
+
+      const runLen = countAsteriskRun(text, pos);
+      if (runLen === 1) {
+        if (pos > contentStart && !/\s/.test(text[pos - 1])) {
+          closeIndex = pos;
+          break;
+        }
+        pos += 1;
+        continue;
+      }
+
+      if (runLen === 2) {
+        boldOpen = !boldOpen;
+        pos += 2;
+        continue;
+      }
+
+      // runLen >= 3
+      if (boldOpen) {
+        if (pos > contentStart && !/\s/.test(text[pos - 1])) {
+          closeIndex = pos + 2;
+          break;
+        }
+      } else if (pos > contentStart && !/\s/.test(text[pos - 1])) {
+        closeIndex = pos;
+        break;
+      }
+
+      pos += runLen;
+    }
+
+    if (closeIndex !== -1 && closeIndex > contentStart) {
+      return {
+        start,
+        end: closeIndex + 1,
+        priority: 4,
+        node: {
+          type: "italic",
+          children: parseInline(text.slice(contentStart, closeIndex), allowLinks),
+        },
+      };
+    }
+
+    cursor = contentStart;
+  }
+
+  return null;
 }
 
 function findMarkdownLinkToken(text: string, from: number): InlineToken | null {
@@ -151,7 +311,7 @@ function findMarkdownLinkToken(text: string, from: number): InlineToken | null {
   if (!match) return null;
 
   const [syntax, label, href] = match;
-  const portal = findStudentPortal(href);
+  const portal = findOfficialVsuPortal(href);
   let node: InlineNode = { type: "text", text: syntax };
   if (portal) {
     node = { type: "portal", portal };
@@ -159,7 +319,7 @@ function findMarkdownLinkToken(text: string, from: number): InlineToken | null {
     node = { type: "link", href, children: parseInline(label, false) };
   }
   // Consume rejected Markdown as a unit, even if its label contains a portal URL.
-  return { start: match.index, end: match.index + syntax.length, node };
+  return { start: match.index, end: match.index + syntax.length, priority: 1, node };
 }
 
 function isInternalHref(href: string): boolean {
@@ -176,9 +336,14 @@ function findBarePortalToken(text: string, from: number): InlineToken | null {
   pattern.lastIndex = from;
   for (const match of text.matchAll(pattern)) {
     const url = match[0].replace(/[.,!)\]}]+$/, "");
-    const portal = findStudentPortal(url);
+    const portal = findOfficialVsuPortal(url);
     if (portal) {
-      return { start: match.index, end: match.index + url.length, node: { type: "portal", portal } };
+      return {
+        start: match.index,
+        end: match.index + url.length,
+        priority: 2,
+        node: { type: "portal", portal },
+      };
     }
   }
   return null;
@@ -202,6 +367,16 @@ function renderInline(nodes: InlineNode[], keyPrefix: string): ReactNode[] {
     if (node.type === "text") return node.text;
     if (node.type === "bold") return <strong key={key}>{renderInline(node.children, key)}</strong>;
     if (node.type === "italic") return <em key={key}>{renderInline(node.children, key)}</em>;
+    if (node.type === "code") {
+      return (
+        <code
+          key={key}
+          className="rounded border border-border/50 bg-background/70 px-1.5 py-0.5 font-mono text-[0.85em] text-foreground"
+        >
+          {node.text}
+        </code>
+      );
+    }
     if (node.type === "portal") {
       return (
         <a

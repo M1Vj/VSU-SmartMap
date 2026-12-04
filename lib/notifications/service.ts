@@ -1,6 +1,9 @@
-import { sendEmailWithProvider, type EmailMessage } from "@/lib/notifications/email";
 import {
-  NOTIFICATION_EVENTS,
+  resolveEmailProvider,
+  sendEmailWithProvider,
+  type EmailMessage,
+} from "@/lib/notifications/email";
+import {
   normalizeRecipientEvents,
   recipientReceivesEvent,
   sanitizeRecipientEmail,
@@ -300,7 +303,7 @@ function mapRecipientRow(row: AdminRecipientRow): AdminNotificationRecipient {
     id: row.id,
     email: row.email,
     label: row.label ?? "",
-    eventTypes: normalizeRecipientEvents(row.event_types ?? NOTIFICATION_EVENTS.map((event) => event.value)),
+    eventTypes: normalizeRecipientEvents(row.event_types),
     enabled: row.enabled ?? false,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -323,16 +326,7 @@ function escapeHtml(value: string): string {
 }
 
 function notificationProviderName(): string {
-  if (
-    process.env.EMAIL_PROVIDER === "gmail" ||
-    (process.env.GMAIL_CLIENT_ID &&
-      process.env.GMAIL_CLIENT_SECRET &&
-      process.env.GMAIL_REFRESH_TOKEN &&
-      process.env.GMAIL_FROM)
-  ) {
-    return "gmail";
-  }
-  return "resend";
+  return resolveEmailProvider();
 }
 
 function isMissingNotificationTableError(error: { code?: string; message?: string }): boolean {

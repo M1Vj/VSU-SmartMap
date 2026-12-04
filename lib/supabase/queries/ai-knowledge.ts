@@ -1,18 +1,21 @@
 import type { PostgrestError, SupabaseClient } from "@supabase/supabase-js";
 import { getSupabaseBrowserClient } from "../browser-client";
-import type {
-  AiKnowledgeChatContext,
-  AiKnowledgeEntry,
-  AiKnowledgeEntryInsert,
-  AiKnowledgeEntryRow,
-  AiKnowledgeEntryUpdate,
+import {
+  getAiKnowledgeCategoryMeta,
+  normalizeAiKnowledgeCategory,
+  type AiKnowledgeCategory,
+  type AiKnowledgeChatContext,
+  type AiKnowledgeEntry,
+  type AiKnowledgeEntryInsert,
+  type AiKnowledgeEntryRow,
+  type AiKnowledgeEntryUpdate,
 } from "@/lib/types/ai-knowledge";
 
 type BaseResult<T> = { data: T | null; error: PostgrestError | null };
 type MaybeClient = SupabaseClient | Promise<SupabaseClient>;
 
 const selectBase =
-  "id, title, content, keywords, source, is_active, priority, created_at, updated_at";
+  "id, title, category, content, keywords, source, is_active, priority, created_at, updated_at";
 
 const STOP_WORDS = new Set([
   "a",
@@ -62,6 +65,12 @@ const QUERY_ALIASES: Record<string, string[]> = {
 export const normalizeError = (error: PostgrestError | null) =>
   error ? { ...error, message: `Unable to request: ${error.message}` } : null;
 
+export function clampAiKnowledgeLimit(limit?: number): number {
+  const candidate =
+    typeof limit === "number" && Number.isFinite(limit) ? Math.trunc(limit) : 5;
+  return Math.min(Math.max(candidate, 1), 25);
+}
+
 const resolveClient = async (client?: MaybeClient) =>
   Promise.resolve(client ?? getSupabaseBrowserClient());
 
@@ -69,6 +78,7 @@ export function toAiKnowledgeEntry(row: AiKnowledgeEntryRow): AiKnowledgeEntry {
   return {
     id: row.id,
     title: row.title,
+    category: normalizeAiKnowledgeCategory(row.category),
     content: row.content,
     keywords: row.keywords ?? [],
     source: row.source,
@@ -83,6 +93,7 @@ function mapInsertPayload(input: AiKnowledgeEntryInsert) {
   return {
     id: input.id ?? undefined,
     title: input.title,
+    category: normalizeAiKnowledgeCategory(input.category),
     content: input.content,
     keywords: [...(input.keywords ?? [])],
     source: input.source ?? null,
@@ -94,6 +105,9 @@ function mapInsertPayload(input: AiKnowledgeEntryInsert) {
 function mapUpdatePayload(input: AiKnowledgeEntryUpdate) {
   const patch: Record<string, unknown> = {};
   if (input.title !== undefined) patch.title = input.title;
+  if (input.category !== undefined) {
+    patch.category = normalizeAiKnowledgeCategory(input.category);
+  }
   if (input.content !== undefined) patch.content = input.content;
   if (input.keywords !== undefined) patch.keywords = [...input.keywords];
   if (input.source !== undefined) patch.source = input.source ?? null;
@@ -106,6 +120,7 @@ function toChatContext(entry: AiKnowledgeEntry): AiKnowledgeChatContext {
   return {
     id: entry.id,
     title: entry.title,
+    category: entry.category,
     content: entry.content,
     keywords: entry.keywords,
     source: entry.source,
@@ -143,12 +158,45 @@ function getPhrases(input: string): string[] {
   );
 }
 
+const GENERIC_CATEGORY_TERMS = new Set(["campus", "info"]);
+
+function normalizeCategoryWord(word: string): string {
+  if (word.endsWith("ies") && word.length > 4) {
+    return `${word.slice(0, -3)}y`;
+  }
+  if (word.endsWith("s") && word.length > 4 && !word.endsWith("ss")) {
+    return word.slice(0, -1);
+  }
+  return word;
+}
+
+function getCategoryScoreTerms(category: string | null | undefined): string[] {
+  const meta = getAiKnowledgeCategoryMeta(category);
+  const rawTerms = [
+    meta.value,
+    meta.value.replace(/_/g, " "),
+    meta.label,
+  ]
+    .join(" ")
+    .toLowerCase()
+    .split(/[^a-z0-9_]+/)
+    .filter((term) => term.length >= 2 && !GENERIC_CATEGORY_TERMS.has(term));
+
+  const expanded = new Set<string>();
+  for (const term of rawTerms) {
+    expanded.add(term);
+    expanded.add(normalizeCategoryWord(term));
+  }
+  return Array.from(expanded);
+}
+
 function scoreEntry(entry: AiKnowledgeEntryRow, tokens: readonly string[], query: string): number {
   if (tokens.length === 0) return 1;
 
   const title = entry.title.toLowerCase();
   const content = entry.content.toLowerCase();
   const keywords = (entry.keywords ?? []).map((keyword) => keyword.toLowerCase());
+  const categoryTerms = getCategoryScoreTerms(entry.category);
   const phrases = getPhrases(query);
   const phraseScore = phrases.reduce((score, phrase) => {
     if (title.includes(phrase)) return score + 14;
@@ -158,10 +206,18 @@ function scoreEntry(entry: AiKnowledgeEntryRow, tokens: readonly string[], query
   }, 0);
 
   const tokenScore = tokens.reduce((score, token) => {
+    const normalizedToken = normalizeCategoryWord(token);
     const keywordExactMatch = keywords.some((keyword) => keyword === token);
     const keywordPartialMatch = keywords.some((keyword) => keyword.includes(token));
     const titleExactMatch = title === token;
     const titleMatch = title.includes(token);
+    const categoryMatch = categoryTerms.some(
+      (term) =>
+        term === token ||
+        term === normalizedToken ||
+        (token.length >= 5 && term.startsWith(token)) ||
+        (term.length >= 5 && token.startsWith(term))
+    );
     const contentMatch = content.includes(token);
 
     return (
@@ -170,6 +226,7 @@ function scoreEntry(entry: AiKnowledgeEntryRow, tokens: readonly string[], query
       (keywordPartialMatch ? 6 : 0) +
       (titleExactMatch ? 12 : 0) +
       (titleMatch ? 5 : 0) +
+      (categoryMatch ? 4 : 0) +
       (contentMatch ? 1 : 0)
     );
   }, 0);
@@ -182,6 +239,7 @@ export function selectAiKnowledgeForQuery(
   query: string,
   limit = 5
 ): AiKnowledgeChatContext[] {
+  const safeLimit = clampAiKnowledgeLimit(limit);
   const tokens = tokenize(query);
 
   return rows
@@ -198,7 +256,7 @@ export function selectAiKnowledgeForQuery(
       if (b.row.priority !== a.row.priority) return b.row.priority - a.row.priority;
       return a.row.title.localeCompare(b.row.title);
     })
-    .slice(0, limit)
+    .slice(0, safeLimit)
     .map(({ row }) => toChatContext(toAiKnowledgeEntry(row)));
 }
 
@@ -208,7 +266,7 @@ export async function getAiKnowledgeForChat(params: {
   client?: MaybeClient;
 }): Promise<BaseResult<AiKnowledgeChatContext[]>> {
   const supabase = await resolveClient(params.client);
-  const limit = params.limit ?? 5;
+  const limit = clampAiKnowledgeLimit(params.limit);
   const fetchLimit = Math.max(limit * 10, 100);
 
   const rpcResult = await supabase.rpc("search_ai_knowledge_entries", {
@@ -244,11 +302,18 @@ export async function getAiKnowledgeForChat(params: {
 
 export async function getAiKnowledgeEntries(params?: {
   client?: MaybeClient;
+  category?: AiKnowledgeCategory;
 }): Promise<BaseResult<AiKnowledgeEntry[]>> {
   const supabase = await resolveClient(params?.client);
-  const { data, error } = await supabase
+  let query = supabase
     .from("ai_knowledge_entries")
-    .select(selectBase)
+    .select(selectBase);
+
+  if (params?.category) {
+    query = query.eq("category", normalizeAiKnowledgeCategory(params.category));
+  }
+
+  const { data, error } = await query
     .order("priority", { ascending: false })
     .order("updated_at", { ascending: false });
 

@@ -1,9 +1,9 @@
 import type { Metadata } from "next";
 import { AdminBreadcrumbs } from "@/components/admin/admin-breadcrumbs";
 import { SuggestionsTable } from "@/components/admin/suggestions/suggestions-table";
+import { requireAdminSession } from "@/lib/auth/server";
 import { getFacilitiesByIds } from "@/lib/supabase/queries/facilities";
 import { getSuggestions } from "@/lib/supabase/queries/suggestions";
-import { getSupabaseAdminClient } from "@/lib/supabase/server-client";
 
 export const dynamic = 'force-dynamic';
 
@@ -13,14 +13,7 @@ export const metadata: Metadata = {
 };
 
 export default async function SuggestionsPage() {
-  const { client } = await getSupabaseAdminClient({ requireServiceRole: true }).catch(
-    (error) => {
-      throw new Error(
-        "SUPABASE_SERVICE_ROLE_KEY is required for the admin suggestions page. Add it to .env.local and restart dev server.",
-        { cause: error },
-      );
-    },
-  );
+  const { serviceClient: client } = await requireAdminSession();
 
   const { data: suggestions, error } = await getSuggestions({ status: "PENDING", client });
 

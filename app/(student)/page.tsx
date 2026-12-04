@@ -16,8 +16,22 @@ import {
 import { toBoardingHouseMapEntity } from "@/lib/boarding-houses/filters";
 import { useApp } from "@/lib/context/app-context";
 import { Button } from "@/components/ui/button";
-import { Plus, Route, Clock } from "lucide-react";
-import { SuggestAddModal } from "@/components/suggestions/suggest-add-modal";
+import {
+  Plus,
+  Route,
+  Clock,
+  Footprints,
+  Car,
+  AlertTriangle,
+  ChevronDown,
+  ChevronUp,
+  CheckCircle2,
+  CornerUpLeft,
+  CornerUpRight,
+  ArrowUp,
+  Navigation2,
+  GitFork,
+} from "lucide-react";
 import { getCachedFacilities, setCachedFacilities } from "@/lib/cache/facilities-cache";
 import { getCachedBoardingHouses, setCachedBoardingHouses } from "@/lib/cache/boarding-houses-cache";
 import { getCachedNavigationGraph, setCachedNavigationGraph } from "@/lib/cache/navigation-cache";
@@ -27,7 +41,6 @@ import { setCachedRooms } from "@/lib/cache/rooms-cache";
 import { useGeolocation } from "@/hooks/use-geolocation";
 import type { LatLng } from "leaflet";
 import type { TransportMode } from "@/lib/types/graph";
-import { ReportRouteDialog } from "@/components/navigation/report-route-dialog";
 import { filterGraphToRoutingBoundary } from "@/lib/pathfinding/transition-gates";
 import { clampPointToVsuCampus } from "@/lib/map/vsu-campus-boundary";
 import { doesNavigationOwnViewport } from "@/lib/navigation/map-camera-policy";
@@ -43,9 +56,23 @@ import {
   createMapRuntimeController,
   getRouteFacingEndpoint,
 } from "@/lib/map/map-runtime";
-import type { NavigationRequestMetadata } from "@/components/map/navigation-layer";
+import { calculateTime } from "@/lib/pathfinding/astar";
+import {
+  deriveTurnByTurnSteps,
+  formatMeters,
+  getActiveStepIndex,
+  projectPointOntoRoute,
+  shouldTriggerLiveReroute,
+  type TurnManeuver,
+} from "@/lib/navigation/turn-by-turn";
+import type {
+  NavigationRequestMetadata,
+  NavigationRouteInsights,
+} from "@/components/map/navigation-layer";
 const loadNavigationLayer = () => import("@/components/map/navigation-layer");
 const loadManualStartPin = () => import("@/components/map/manual-start-pin");
+
+const SW_CONTROL_TIMEOUT_MS = 1500;
 
 async function waitForServiceWorkerControl() {
   if (typeof navigator === "undefined" || !("serviceWorker" in navigator)) {
@@ -53,21 +80,41 @@ async function waitForServiceWorkerControl() {
   }
 
   const serviceWorker = navigator.serviceWorker;
-  try {
-    await navigator.serviceWorker.ready;
-  } catch {
-    return;
-  }
-  if (serviceWorker.controller) return;
+  let timeoutId: ReturnType<typeof setTimeout> | undefined;
+  const listenerCleanup: { fn: (() => void) | null } = { fn: null };
 
-  await new Promise<void>((resolve) => {
-    const handleControllerChange = () => {
-      serviceWorker.removeEventListener("controllerchange", handleControllerChange);
-      resolve();
-    };
-    serviceWorker.addEventListener("controllerchange", handleControllerChange, { once: true });
-    if (serviceWorker.controller) handleControllerChange();
+  const waitForControl = (async () => {
+    try {
+      await navigator.serviceWorker.ready;
+    } catch {
+      return;
+    }
+    if (serviceWorker.controller) return;
+
+    await new Promise<void>((resolve) => {
+      const handleControllerChange = () => {
+        serviceWorker.removeEventListener("controllerchange", handleControllerChange);
+        listenerCleanup.fn = null;
+        resolve();
+      };
+      listenerCleanup.fn = () => {
+        serviceWorker.removeEventListener("controllerchange", handleControllerChange);
+      };
+      serviceWorker.addEventListener("controllerchange", handleControllerChange, { once: true });
+      if (serviceWorker.controller) handleControllerChange();
+    });
+  })();
+
+  const timeoutPromise = new Promise<void>((resolve) => {
+    timeoutId = setTimeout(resolve, SW_CONTROL_TIMEOUT_MS);
   });
+
+  try {
+    await Promise.race([waitForControl, timeoutPromise]);
+  } finally {
+    if (timeoutId !== undefined) clearTimeout(timeoutId);
+    listenerCleanup.fn?.();
+  }
 }
 
 async function preloadNavigationLayer() {
@@ -92,6 +139,16 @@ const NavigationLayer = dynamic(
 
 const ManualStartPin = dynamic(
   () => loadManualStartPin().then((m) => m.ManualStartPin),
+  { ssr: false },
+);
+
+const SuggestAddModal = dynamic(
+  () => import("@/components/suggestions/suggest-add-modal").then((m) => m.SuggestAddModal),
+  { ssr: false },
+);
+
+const ReportRouteDialog = dynamic(
+  () => import("@/components/navigation/report-route-dialog").then((m) => m.ReportRouteDialog),
   { ssr: false },
 );
 
@@ -122,6 +179,8 @@ function isOfflineCacheSession() {
     typeof window !== "undefined" &&
       ((window as typeof window & { __VSU_SMARTMAP_SERVED_FROM_OFFLINE_CACHE__?: boolean })
         .__VSU_SMARTMAP_SERVED_FROM_OFFLINE_CACHE__ ||
+        (typeof document !== "undefined" &&
+          Boolean(document.querySelector('meta[name="vsu-offline-cache"]'))) ||
         navigator.onLine === false),
   );
 }
@@ -139,12 +198,14 @@ function MapTab() {
     selectedCategories,
   } = useApp();
   const [items, setItems] = useState<readonly Facility[]>([]);
-  const [filtered, setFiltered] = useState<readonly Facility[]>([]);
+  const [filtered, setFiltered] = useState<readonly MapItem[]>([]);
   const [boardingHouses, setBoardingHouses] = useState<readonly BoardingHouseSummary[]>([]);
   const [selectedBoardingHouse, setSelectedBoardingHouse] =
     useState<BoardingHouseMapItem | null>(null);
   const [showBoardingHouses, setShowBoardingHouses] = useState(false);
   const [isBoardingLoading, setIsBoardingLoading] = useState(false);
+  const boardingOverlayHydratedRef = useRef(false);
+  const consumedBoardingHouseParamRef = useRef<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   // Bumping this re-runs the initial load. Without it the only way out of the
@@ -167,53 +228,78 @@ function MapTab() {
   }, []);
 
   useEffect(() => {
-    const stored = localStorage.getItem("boarding-houses-map-overlay");
-    if (hasBoardingUrlFlag || requestedBoardingHouseId) {
-      setShowBoardingHouses(true);
-      localStorage.setItem("boarding-houses-map-overlay", "true");
-      return;
+    try {
+      const stored = localStorage.getItem("boarding-houses-map-overlay");
+      if (hasBoardingUrlFlag || requestedBoardingHouseId) {
+        setShowBoardingHouses(true);
+        localStorage.setItem("boarding-houses-map-overlay", "true");
+      } else {
+        setShowBoardingHouses(stored === "true");
+      }
+    } catch {
+      if (hasBoardingUrlFlag || requestedBoardingHouseId) {
+        setShowBoardingHouses(true);
+      }
+    } finally {
+      boardingOverlayHydratedRef.current = true;
     }
-
-    setShowBoardingHouses(stored === "true");
   }, [hasBoardingUrlFlag, requestedBoardingHouseId]);
 
   useEffect(() => {
-    localStorage.setItem("boarding-houses-map-overlay", String(showBoardingHouses));
+    if (!boardingOverlayHydratedRef.current) return;
+    try {
+      localStorage.setItem("boarding-houses-map-overlay", String(showBoardingHouses));
+    } catch {
+      // Ignore storage write errors (e.g. private browsing / quota exceeded).
+    }
   }, [showBoardingHouses]);
 
   useEffect(() => {
     if (!showBoardingHouses && !requestedBoardingHouseId) {
       setBoardingHouses([]);
       setSelectedBoardingHouse(null);
+      setIsBoardingLoading(false);
       return;
     }
 
     let cancelled = false;
     async function loadBoardingHouses() {
       setIsBoardingLoading(true);
-      const cached = await getCachedBoardingHouses();
-      // Offline/stale safety: a listing suspended/unverified after caching must
-      // not appear on the map, so re-filter the cached list to published+verified.
-      const safeCached = cached ? keepPublicBoardingHouses(cached) : [];
-      if (!cancelled && safeCached.length) {
-        setBoardingHouses(safeCached);
-      }
+      let safeCached: BoardingHouseSummary[] = [];
+      try {
+        const cached = await getCachedBoardingHouses();
+        // Offline/stale safety: a listing suspended/unverified after caching must
+        // not appear on the map, so re-filter the cached list to published+verified.
+        safeCached = cached ? keepPublicBoardingHouses(cached) : [];
+        if (!cancelled && safeCached.length) {
+          setBoardingHouses(safeCached);
+        }
 
-      const data = await getPublicBoardingHouseSummaries();
-      if (cancelled) return;
+        const data = await getPublicBoardingHouseSummaries();
+        if (cancelled) return;
 
-      if (!data) {
-        if (!safeCached.length) {
+        if (!data) {
+          if (!safeCached.length) {
+            toast.error("Unable to load boarding house markers.");
+            setBoardingHouses([]);
+          }
+        } else {
+          // Also guard the freshly-fetched list in case the API ever returns
+          // non-public listings (defense in depth before building markers).
+          setBoardingHouses(keepPublicBoardingHouses(data));
+          void setCachedBoardingHouses(data);
+        }
+      } catch (loadError) {
+        console.warn("Failed to load boarding house markers", loadError);
+        if (!cancelled && !safeCached.length) {
           toast.error("Unable to load boarding house markers.");
           setBoardingHouses([]);
         }
-      } else {
-        // Also guard the freshly-fetched list in case the API ever returns
-        // non-public listings (defense in depth before building markers).
-        setBoardingHouses(keepPublicBoardingHouses(data));
-        void setCachedBoardingHouses(data);
+      } finally {
+        if (!cancelled) {
+          setIsBoardingLoading(false);
+        }
       }
-      setIsBoardingLoading(false);
     }
 
     void loadBoardingHouses();
@@ -223,9 +309,16 @@ function MapTab() {
   }, [requestedBoardingHouseId, showBoardingHouses]);
 
   useEffect(() => {
-    if (!requestedBoardingHouseId || !boardingHouses.length) return;
+    if (!requestedBoardingHouseId) {
+      consumedBoardingHouseParamRef.current = null;
+      return;
+    }
+    if (!boardingHouses.length) return;
+    if (consumedBoardingHouseParamRef.current === requestedBoardingHouseId) return;
+
     const match = boardingHouses.find((listing) => listing.id === requestedBoardingHouseId);
     if (match) {
+      consumedBoardingHouseParamRef.current = requestedBoardingHouseId;
       selectFacility(null);
       setSelectedBoardingHouse(toBoardingHouseMapEntity(match));
     }
@@ -236,7 +329,19 @@ function MapTab() {
   }, [debouncedQuery, selectedCategories]);
 
   useEffect(() => {
+      let cancelled = false;
+      let roomsIdleId: number | null = null;
+      let roomsTimeoutId: ReturnType<typeof setTimeout> | null = null;
+      const idleWindow = window as Window & {
+        requestIdleCallback?: (
+          callback: IdleRequestCallback,
+          options?: IdleRequestOptions,
+        ) => number;
+        cancelIdleCallback?: (handle: number) => void;
+      };
+
       const applyFacilitySnapshot = (facilities: readonly Facility[]) => {
+        if (cancelled) return;
         const { debouncedQuery: currentQuery, selectedCategories: currentCategories } = loadFiltersRef.current;
         const visibleFacilities = getVisibleFacilitiesForMapLoad(
           facilities,
@@ -247,15 +352,27 @@ function MapTab() {
         setItems((current) =>
           areFacilityMarkerListsEquivalent(current, facilities) ? current : facilities
         );
-        setFiltered((current) =>
-          areFacilityMarkerListsEquivalent(current, visibleFacilities) ? current : visibleFacilities
-        );
+        setFiltered((current) => {
+          const currentFacilities = current.filter(
+            (entry): entry is Facility => entry.kind !== "boarding_house",
+          );
+          if (
+            currentFacilities.length === current.length &&
+            areFacilityMarkerListsEquivalent(currentFacilities, visibleFacilities)
+          ) {
+            return current;
+          }
+          return visibleFacilities;
+        });
       };
 
       const load = async () => {
         setNavigationGraphError(null);
-        const cached = await getCachedFacilities();
-        const cachedNav = await getCachedNavigationGraph();
+        const [cached, cachedNav] = await Promise.all([
+          getCachedFacilities(),
+          getCachedNavigationGraph(),
+        ]);
+        if (cancelled) return;
         
         if (cached && cached.length > 0) {
           applyFacilitySnapshot(cached);
@@ -278,13 +395,14 @@ function MapTab() {
              ? filterGraphToRoutingBoundary(cachedNav.nodes, cachedNav.edges)
              : null;
            const cachedGraphAvailable = Boolean(cachedGraph?.nodes.length && cachedGraph.edges.length);
-           if (cachedGraph) setGraphData(cachedGraph);
+           if (cachedGraph && !cancelled) setGraphData(cachedGraph);
            
            try {
              const [nodesRes, edgesRes] = await Promise.all([
                getMapNodes(),
                getMapEdges()
              ]);
+             if (cancelled) return;
              
              // These resolve to { data, error } rather than throwing, so a
              // failed query used to fall straight through this branch: the
@@ -307,54 +425,88 @@ function MapTab() {
              }
            } catch (e) {
              console.warn("Failed to sync navigation graph", e);
-             if (!cachedGraphAvailable) {
+             if (!cancelled && !cachedGraphAvailable) {
                setNavigationGraphError(DIRECTIONS_UNAVAILABLE_MESSAGE);
                toast.error(DIRECTIONS_UNAVAILABLE_MESSAGE);
              }
            }
         };
 
-        // Pre-fetch rooms for search indexing/offline use
-      // This is done in the background to avoid blocking facility loading
-      const loadRooms = async () => {
-        try {
-          const { data: roomData } = await searchRooms({ term: "", includeFacility: true });
-          if (roomData) {
-            setCachedRooms(roomData);
+        // Pre-fetch rooms for search indexing/offline use once the browser is idle
+        // so it never competes with initial map tiles, facilities, or navigation graph.
+        const loadRooms = async () => {
+          try {
+            const { data: roomData } = await searchRooms({ term: "", includeFacility: true });
+            if (roomData) {
+              setCachedRooms(roomData);
+            }
+          } catch (e) {
+            console.warn("Failed to pre-fetch rooms for offline cache", e);
           }
-        } catch (e) {
-          console.warn("Failed to pre-fetch rooms for offline cache", e);
-        }
-      };
+        };
+
+        const scheduleRoomsPrefetch = () => {
+          if (cancelled) return;
+          if (typeof idleWindow.requestIdleCallback === "function") {
+            roomsIdleId = idleWindow.requestIdleCallback(
+              () => {
+                roomsIdleId = null;
+                if (!cancelled) {
+                  void loadRooms();
+                }
+              },
+              { timeout: 1500 },
+            );
+          } else {
+            roomsTimeoutId = setTimeout(() => {
+              roomsTimeoutId = null;
+              if (!cancelled) {
+                void loadRooms();
+              }
+            }, 1500);
+          }
+        };
 
         const fetchFacilities = async (fallbackCache: Facility[] | null) => {
-        const { data, error: fetchError } = await getFacilitiesLite();
+          const { data, error: fetchError } = await getFacilitiesLite();
+          if (cancelled) return;
 
-        if (fetchError || !data) {
-          if (fallbackCache && fallbackCache.length > 0) {
-            setError(null);
-          } else {
-            setError("Unable to load map data. Please try again later.");
-            setItems([]);
-            setFiltered([]);
+          if (fetchError || !data) {
+            if (fallbackCache && fallbackCache.length > 0) {
+              setError(null);
+            } else {
+              setError("Unable to load map data. Please try again later.");
+              setItems([]);
+              setFiltered([]);
+            }
+            setIsLoading(false);
+            return;
           }
-          setIsLoading(false);
-          return;
-        }
 
-        // Cast Lite objects to Facility for now since coordinates/etc match.
-        // The components will need to handle missing descriptions if they try to access them.
-        // We'll fix the cache logic to handle Lite objects in a moment or cast it.
-        setCachedFacilities(data as unknown as Facility[]);
-        applyFacilitySnapshot(data as unknown as Facility[]);
-        setError(null);
-        setIsLoading(false);
+          // Cast Lite objects to Facility for now since coordinates/etc match.
+          // The components will need to handle missing descriptions if they try to access them.
+          // We'll fix the cache logic to handle Lite objects in a moment or cast it.
+          setCachedFacilities(data as unknown as Facility[]);
+          applyFacilitySnapshot(data as unknown as Facility[]);
+          setError(null);
+          setIsLoading(false);
+        };
+
+        void Promise.all([fetchFacilities(cached), loadNavigation()]);
+        scheduleRoomsPrefetch();
       };
 
-      void Promise.all([fetchFacilities(cached), loadRooms(), loadNavigation()]);
-    };
+      void load();
 
-    void load();
+      return () => {
+        cancelled = true;
+        if (roomsIdleId !== null && typeof idleWindow.cancelIdleCallback === "function") {
+          idleWindow.cancelIdleCallback(roomsIdleId);
+        }
+        if (roomsTimeoutId !== null) {
+          clearTimeout(roomsTimeoutId);
+        }
+      };
   }, [reloadKey]);
 
   useEffect(() => {
@@ -369,12 +521,22 @@ function MapTab() {
 
   // The map overlay is a simple on/off toggle (detailed price/amenity filtering
   // lives on the listings page). boardingHouses is already restricted to
-  // published+verified; memoize the entity mapping so MapMarker's icon
-  // memoization is not defeated by fresh object identities each render.
+  // published+verified; memoize the entity mapping and combined searchable list
+  // so boarding houses are filtered through filterMapItems when searching and
+  // MapMarker's memoization is not defeated by fresh array/object identities.
   const boardingHouseEntities = useMemo(
     () => boardingHouses.map((listing) => toBoardingHouseMapEntity(listing)),
     [boardingHouses],
   );
+
+  const searchableItems = useMemo<readonly MapItem[]>(
+    () => (showBoardingHouses ? [...items, ...boardingHouseEntities] : items),
+    [items, showBoardingHouses, boardingHouseEntities],
+  );
+
+  const handleSearchResultsChange = useCallback((results: MapItem[]) => {
+    setFiltered(results);
+  }, []);
 
   return (
     <section
@@ -399,8 +561,8 @@ function MapTab() {
         >
           <div className="flex flex-col items-end gap-2">
             <MapSearchPanel
-              items={items}
-              onResultsChange={(results) => setFiltered(results as Facility[])}
+              items={searchableItems}
+              onResultsChange={handleSearchResultsChange}
               showBoardingHouses={showBoardingHouses}
               onToggleBoardingHouses={(next) => setShowBoardingHouses(next)}
               boardingHousesLoading={isBoardingLoading}
@@ -434,9 +596,7 @@ function MapTab() {
         </div>
 
         <MapView
-          filtered={
-            showBoardingHouses ? [...filtered, ...boardingHouseEntities] : filtered
-          }
+          filtered={filtered}
           isLoading={isLoading}
           error={error}
           onRetry={handleRetryLoad}
@@ -466,11 +626,13 @@ function MapTab() {
         />
       </div>
 
-      <SuggestAddModal
-        open={suggestOpen}
-        onOpenChange={setSuggestOpen}
-        onSuccess={() => setSuggestOpen(false)}
-      />
+      {suggestOpen && (
+        <SuggestAddModal
+          open={suggestOpen}
+          onOpenChange={setSuggestOpen}
+          onSuccess={() => setSuggestOpen(false)}
+        />
+      )}
     </section>
   );
 }
@@ -544,6 +706,7 @@ function MapView({
     destinationId: persistedDestinationId,
     mode: persistedNavigationMode,
     origin: persistedNavigationOrigin,
+    isHydrated: isNavigationPersistenceHydrated,
     setNavigationRoute,
     clearNavigation,
   } = useNavigationPersistence();
@@ -552,9 +715,22 @@ function MapView({
   const [routeReportOpen, setRouteReportOpen] = useState(false);
   const [manualLocationRequestPending, setManualLocationRequestPending] = useState(false);
   const [reuseCommittedRouteAfterRestore, setReuseCommittedRouteAfterRestore] = useState(false);
+  const [routeInsights, setRouteInsights] = useState<NavigationRouteInsights>({
+    alternateRoute: null,
+    detourAroundClosure: false,
+    closureReasons: [],
+  });
+  const [activeRouteOverride, setActiveRouteOverride] = useState<{
+    baseRoute: PathResult;
+    activeRoute: PathResult;
+    alternateRoute: PathResult;
+  } | null>(null);
+  const [stepsExpanded, setStepsExpanded] = useState(false);
   const [hasHydrated, setHasHydrated] = useState(false);
   const hydratedNavigationRequestRef = useRef(false);
   const lastConsumedPendingNavigationId = useRef<string | null>(null);
+  const navStartRef = useRef<LatLng | null>(navStart);
+  const committedRouteRef = useRef<PathResult | null>(null);
   const routeAnnouncementTracker = useMemo(() => createRouteAnnouncementTracker(), []);
   const [navigationSessionId, setNavigationSessionId] = useState(0);
   const navigationSessionIdRef = useRef(0);
@@ -574,7 +750,27 @@ function MapView({
   const navigationOrigin = pendingNavigation?.origin ?? committedNavigation?.origin ?? runtimeState.navigation.origin;
   const isManualStartPending = runtimeState.navigation.phase === "acquiring";
   const committedRoute = committedNavigation?.route;
+  const displayedRoute =
+    activeRouteOverride && activeRouteOverride.baseRoute === committedRoute
+      ? activeRouteOverride.activeRoute
+      : committedRoute ?? null;
+  const displayedAlternateRoute =
+    activeRouteOverride && activeRouteOverride.baseRoute === committedRoute
+      ? activeRouteOverride.alternateRoute
+      : routeInsights.alternateRoute;
   const hasCommittedOverlay = Boolean(committedRoute);
+
+  useEffect(() => {
+    navStartRef.current = navStart;
+  }, [navStart]);
+
+  useEffect(() => {
+    committedRouteRef.current = displayedRoute;
+  }, [displayedRoute]);
+
+  useEffect(() => {
+    setStepsExpanded(false);
+  }, [displayedRoute]);
   const shouldReuseCommittedRoute =
     reuseCommittedRouteAfterRestore &&
     canReuseCommittedRoute({
@@ -607,11 +803,11 @@ function MapView({
       start: committedNavigation?.start ?? null,
       end: committedNavigation?.end ?? null,
       mode: committedNavigation?.mode ?? navMode,
-      routeIndex: 0,
-      routeCount: committedNavigation ? 1 : 0,
-      totalDistanceMeters: committedNavigation?.route.totalDistance ?? null,
+      routeIndex: activeRouteOverride && activeRouteOverride.baseRoute === committedRoute ? 1 : 0,
+      routeCount: displayedRoute ? (displayedAlternateRoute ? 2 : 1) : 0,
+      totalDistanceMeters: displayedRoute?.totalDistance ?? null,
     };
-  }, [committedNavigation, filtered, navMode, selectedBoardingHouse]);
+  }, [activeRouteOverride, committedNavigation, committedRoute, displayedAlternateRoute, displayedRoute, filtered, navMode, selectedBoardingHouse]);
 
   const resolveManualStart = useCallback((point: NavigationPoint, origin: "manual" | "live") => {
     const current = runtime.getState();
@@ -659,7 +855,7 @@ function MapView({
   }, []);
 
   useEffect(() => {
-    if (!hasHydrated || hydratedNavigationRequestRef.current) return;
+    if (!hasHydrated || !isNavigationPersistenceHydrated || hydratedNavigationRequestRef.current) return;
     hydratedNavigationRequestRef.current = true;
 
     if (
@@ -696,6 +892,7 @@ function MapView({
     setReuseCommittedRouteAfterRestore(false);
   }, [
     hasHydrated,
+    isNavigationPersistenceHydrated,
     navEnd,
     navStart,
     allocateNavigationSessionId,
@@ -725,6 +922,9 @@ function MapView({
     clearNavigation();
     setReuseCommittedRouteAfterRestore(false);
     setManualLocationRequestPending(false);
+    setRouteInsights({ alternateRoute: null, detourAroundClosure: false, closureReasons: [] });
+    setActiveRouteOverride(null);
+    setStepsExpanded(false);
     runtime.dispatch({ type: "navigation/cleared" });
     setRouteReportOpen(false);
   }, [clearNavigation, dismissRouteFoundAnnouncement, navigationSessionId, runtime]);
@@ -787,15 +987,27 @@ function MapView({
   ]);
 
   useEffect(() => {
+    const phase = runtime.getState().navigation.phase;
+    if (phase !== "idle" && phase !== "cleared") return;
     setNavMode(defaultTransportMode);
-  }, [defaultTransportMode]);
+  }, [defaultTransportMode, runtime]);
 
   useEffect(() => {
     if (navigationOrigin === "live" && position && navEnd) {
       const liveStart = { lat: position.coords.latitude, lng: position.coords.longitude };
       const routeStart = clampPointToVsuCampus(liveStart);
 
-      setNavStart({ lat: routeStart.lat, lng: routeStart.lng } as LatLng);
+      if (
+        shouldTriggerLiveReroute({
+          previousStart: navStartRef.current
+            ? { lat: navStartRef.current.lat, lng: navStartRef.current.lng }
+            : null,
+          nextStart: routeStart,
+          committedPath: committedRouteRef.current?.path ?? null,
+        })
+      ) {
+        setNavStart({ lat: routeStart.lat, lng: routeStart.lng } as LatLng);
+      }
     }
   }, [position, navigationOrigin, navEnd, setNavStart]);
 
@@ -837,6 +1049,7 @@ function MapView({
   const handleRouteCommitted = useCallback((route: PathResult, requestId: number, metadata: NavigationRequestMetadata) => {
     const before = runtime.getState();
     if (before.navigation.pendingRequestId !== requestId || !metadata.destinationId) return;
+    setActiveRouteOverride(null);
     runtime.dispatch({
       type: "navigation/committed",
       requestId,
@@ -850,6 +1063,100 @@ function MapView({
       },
     });
   }, [runtime]);
+
+  const handleSelectAlternateRoute = useCallback(() => {
+    if (!committedRoute) return;
+    setActiveRouteOverride((current) => {
+      if (current && current.baseRoute === committedRoute) {
+        return {
+          baseRoute: committedRoute,
+          activeRoute: current.alternateRoute,
+          alternateRoute: current.activeRoute,
+        };
+      }
+      if (!routeInsights.alternateRoute) return current;
+      return {
+        baseRoute: committedRoute,
+        activeRoute: routeInsights.alternateRoute,
+        alternateRoute: committedRoute,
+      };
+    });
+  }, [committedRoute, routeInsights.alternateRoute]);
+
+  const handleSwitchTransportMode = useCallback((nextMode: TransportMode) => {
+    if (nextMode === navMode) return;
+    setNavMode(nextMode);
+    setReuseCommittedRouteAfterRestore(false);
+    setActiveRouteOverride(null);
+    setRouteInsights({ alternateRoute: null, detourAroundClosure: false, closureReasons: [] });
+
+    const targetDestinationId = routeRequestDestinationId;
+    const targetOrigin = navigationOrigin;
+    if (navStart && navEnd && targetDestinationId && targetOrigin) {
+      const previousSessionId = navigationSessionIdRef.current;
+      const requestId = allocateNavigationSessionId();
+      runtime.dispatch({
+        type: "navigation/requested",
+        requestId,
+        destinationId: targetDestinationId,
+        origin: targetOrigin,
+        mode: nextMode,
+        start: { lat: navStart.lat, lng: navStart.lng },
+        end: { lat: navEnd.lat, lng: navEnd.lng },
+      });
+      publishNavigationSessionId(requestId);
+      dismissRouteFoundAnnouncement(previousSessionId);
+      setNavigationRoute({
+        navStart,
+        navEnd,
+        destinationId: targetDestinationId,
+        mode: nextMode,
+        origin: targetOrigin,
+      });
+    }
+  }, [
+    allocateNavigationSessionId,
+    dismissRouteFoundAnnouncement,
+    navEnd,
+    navMode,
+    navStart,
+    navigationOrigin,
+    publishNavigationSessionId,
+    routeRequestDestinationId,
+    runtime,
+    setNavigationRoute,
+  ]);
+
+  const turnSteps = useMemo(
+    () => (displayedRoute ? deriveTurnByTurnSteps(displayedRoute.path) : []),
+    [displayedRoute],
+  );
+
+  const liveRouteProjection = useMemo(() => {
+    if (!displayedRoute || navigationOrigin !== "live" || !position) return null;
+    return projectPointOntoRoute(
+      { lat: position.coords.latitude, lng: position.coords.longitude },
+      displayedRoute.path,
+    );
+  }, [displayedRoute, navigationOrigin, position]);
+
+  const activeTurnStepIndex = useMemo(() => {
+    if (turnSteps.length === 0) return -1;
+    if (!liveRouteProjection) return 0;
+    return getActiveStepIndex(
+      turnSteps,
+      liveRouteProjection.closestSegmentIndex,
+      liveRouteProjection.hasArrived,
+    );
+  }, [liveRouteProjection, turnSteps]);
+
+  const remainingDistanceMeters = liveRouteProjection
+    ? liveRouteProjection.remainingDistanceMeters
+    : (displayedRoute?.totalDistance ?? 0);
+  const remainingEtaMinutes = displayedRoute
+    ? (liveRouteProjection ? calculateTime(remainingDistanceMeters, navMode) : (displayedRoute.estimatedTime ?? calculateTime(remainingDistanceMeters, navMode)))
+    : 0;
+  const hasArrivedAtDestination = Boolean(liveRouteProjection?.hasArrived);
 
   const handleRouteFailed = useCallback((message: string, requestId: number) => {
     const before = runtime.getState();
@@ -946,6 +1253,8 @@ function MapView({
     publishNavigationSessionId(requestId);
     dismissRouteFoundAnnouncement(previousSessionId);
     setReuseCommittedRouteAfterRestore(false);
+    setActiveRouteOverride(null);
+    setRouteInsights({ alternateRoute: null, detourAroundClosure: false, closureReasons: [] });
     if (decision.mode === "live") {
       setNavigationRoute({
         navStart: { lat: decision.start.lat, lng: decision.start.lng } as LatLng,
@@ -1103,7 +1412,10 @@ function MapView({
               onRouteCommitted={handleRouteCommitted}
               onRouteFailed={handleRouteFailed}
               onRouteRequestStarted={handleRouteRequestStarted}
-              committedRoute={committedRoute}
+              onRouteInsightsChange={setRouteInsights}
+              committedRoute={displayedRoute}
+              alternateRoute={displayedAlternateRoute}
+              onSelectAlternateRoute={handleSelectAlternateRoute}
               navigationOrigin={navigationOrigin}
               reuseCommittedRoute={shouldReuseCommittedRoute}
             />
@@ -1157,17 +1469,131 @@ function MapView({
               </div>
             )}
 
-            {!isManualStartPending && committedRoute && (
-                <div className="flex animate-in gap-3 rounded-full border bg-background/90 px-3 py-1 text-[10px] font-bold uppercase tracking-widest text-muted-foreground shadow-lg ring-1 ring-black/5 backdrop-blur fade-in slide-in-from-top-1">
-                    <span className="flex items-center gap-1">
-                        <Route className="h-3 w-3" />
-                        {committedRoute.totalDistance.toFixed(0)}m
-                    </span>
-                    <span className="flex items-center gap-1">
-                        <Clock className="h-3 w-3" />
-                        {committedRoute.estimatedTime} min
-                    </span>
+            {!isManualStartPending && displayedRoute && (
+              <div className="pointer-events-auto flex max-w-[min(22rem,calc(100vw-2rem))] flex-col items-center gap-1.5 animate-in fade-in slide-in-from-top-1">
+                <div className="flex flex-wrap items-center justify-center gap-2 rounded-full border bg-background/95 px-3 py-1 text-[11px] font-semibold text-foreground shadow-lg ring-1 ring-black/5 backdrop-blur">
+                  <span className="flex items-center gap-1 uppercase tracking-wider text-muted-foreground">
+                    <Route className="h-3 w-3" aria-hidden />
+                    {formatMeters(remainingDistanceMeters)}
+                  </span>
+                  <span className="flex items-center gap-1 uppercase tracking-wider text-muted-foreground">
+                    <Clock className="h-3 w-3" aria-hidden />
+                    {remainingEtaMinutes} min
+                  </span>
+                  <span className="h-3.5 w-px bg-border" aria-hidden />
+                  <div className="inline-flex items-center rounded-full bg-muted p-0.5" role="group" aria-label="Travel mode">
+                    <button
+                      type="button"
+                      onClick={() => handleSwitchTransportMode("walking")}
+                      aria-label="Walking mode"
+                      aria-pressed={navMode === "walking"}
+                      className={cn(
+                        "inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold transition-colors",
+                        navMode === "walking"
+                          ? "bg-primary text-primary-foreground shadow-xs"
+                          : "text-muted-foreground hover:text-foreground",
+                      )}
+                    >
+                      <Footprints className="h-3 w-3" aria-hidden />
+                      Walk
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleSwitchTransportMode("driving")}
+                      aria-label="Driving mode"
+                      aria-pressed={navMode === "driving"}
+                      className={cn(
+                        "inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold transition-colors",
+                        navMode === "driving"
+                          ? "bg-primary text-primary-foreground shadow-xs"
+                          : "text-muted-foreground hover:text-foreground",
+                      )}
+                    >
+                      <Car className="h-3 w-3" aria-hidden />
+                      Drive
+                    </button>
+                  </div>
                 </div>
+
+                {(routeInsights.detourAroundClosure || displayedAlternateRoute) && (
+                  <div className="flex flex-wrap items-center justify-center gap-1.5">
+                    {routeInsights.detourAroundClosure && (
+                      <span
+                        className="inline-flex items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/15 px-2.5 py-0.5 text-[10px] font-semibold text-amber-800 shadow-xs backdrop-blur dark:text-amber-300"
+                        title={routeInsights.closureReasons.join(", ") || "Active path closure on campus"}
+                        role="status"
+                      >
+                        <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden />
+                        Detour around closed path
+                      </span>
+                    )}
+                    {displayedAlternateRoute && (
+                      <button
+                        type="button"
+                        onClick={handleSelectAlternateRoute}
+                        className="inline-flex items-center gap-1 rounded-full border bg-background/95 px-2.5 py-0.5 text-[10px] font-semibold text-foreground shadow-xs backdrop-blur transition-colors hover:bg-accent"
+                        aria-label="Switch to alternate campus route"
+                      >
+                        <GitFork className="h-3 w-3 shrink-0 text-muted-foreground" aria-hidden />
+                        Alt: {formatMeters(displayedAlternateRoute.totalDistance)} · {displayedAlternateRoute.estimatedTime ?? calculateTime(displayedAlternateRoute.totalDistance, navMode)} min
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {hasArrivedAtDestination ? (
+                  <div
+                    role="status"
+                    className="flex items-center gap-2 rounded-xl border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 text-xs font-semibold text-emerald-800 shadow-lg backdrop-blur dark:text-emerald-300"
+                  >
+                    <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden />
+                    <span>You have arrived at your destination!</span>
+                  </div>
+                ) : turnSteps.length > 0 ? (
+                  <div className="w-full rounded-xl border bg-background/95 text-xs text-foreground shadow-lg ring-1 ring-black/5 backdrop-blur">
+                    <button
+                      type="button"
+                      onClick={() => setStepsExpanded((prev) => !prev)}
+                      aria-expanded={stepsExpanded}
+                      aria-label={stepsExpanded ? "Hide turn-by-turn steps" : "Show turn-by-turn steps"}
+                      className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left font-medium hover:bg-muted/50 rounded-xl"
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        <TurnManeuverIcon maneuver={turnSteps[Math.max(0, activeTurnStepIndex)].maneuver} />
+                        <span className="truncate">
+                          {turnSteps[Math.max(0, activeTurnStepIndex)].instruction}
+                        </span>
+                      </span>
+                      <span className="flex shrink-0 items-center gap-1 text-[10px] text-muted-foreground">
+                        {turnSteps.length} steps
+                        {stepsExpanded ? (
+                          <ChevronUp className="h-3.5 w-3.5" aria-hidden />
+                        ) : (
+                          <ChevronDown className="h-3.5 w-3.5" aria-hidden />
+                        )}
+                      </span>
+                    </button>
+                    {stepsExpanded && (
+                      <ol className="max-h-36 space-y-1 overflow-y-auto border-t px-3 py-2 text-[11px]">
+                        {turnSteps.map((step, index) => (
+                          <li
+                            key={`${step.startIndex}-${step.maneuver}-${index}`}
+                            className={cn(
+                              "flex items-center gap-2 rounded px-1.5 py-1",
+                              index === activeTurnStepIndex
+                                ? "bg-primary/10 font-semibold text-foreground"
+                                : "text-muted-foreground",
+                            )}
+                          >
+                            <TurnManeuverIcon maneuver={step.maneuver} />
+                            <span className="min-w-0 flex-1 truncate">{step.instruction}</span>
+                          </li>
+                        ))}
+                      </ol>
+                    )}
+                  </div>
+                ) : null}
+              </div>
             )}
           </div>
         )}
@@ -1203,11 +1629,13 @@ function MapView({
           </div>
         )}
 
-        <ReportRouteDialog
-          open={routeReportOpen}
-          onOpenChange={setRouteReportOpen}
-          context={reportContext}
-        />
+        {routeReportOpen && (
+          <ReportRouteDialog
+            open={routeReportOpen}
+            onOpenChange={setRouteReportOpen}
+            context={reportContext}
+          />
+        )}
 
         {!hasResults && !error && !isLoading && hasActiveFilters && (
           <div
@@ -1238,4 +1666,23 @@ function MapView({
       )}
     </div>
   );
+}
+
+function TurnManeuverIcon({ maneuver }: { maneuver: TurnManeuver }) {
+  switch (maneuver) {
+    case "left":
+    case "slight-left":
+    case "sharp-left":
+      return <CornerUpLeft className="h-3.5 w-3.5 shrink-0 text-primary" aria-hidden />;
+    case "right":
+    case "slight-right":
+    case "sharp-right":
+      return <CornerUpRight className="h-3.5 w-3.5 shrink-0 text-primary" aria-hidden />;
+    case "arrive":
+      return <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-600" aria-hidden />;
+    case "depart":
+      return <Navigation2 className="h-3.5 w-3.5 shrink-0 text-primary" aria-hidden />;
+    default:
+      return <ArrowUp className="h-3.5 w-3.5 shrink-0 text-primary" aria-hidden />;
+  }
 }
