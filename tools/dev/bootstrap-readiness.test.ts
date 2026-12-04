@@ -357,12 +357,55 @@ test("formatBootstrapError redacts secrets and never dumps unstructured objects"
   ]) {
     assert.equal(formattedSuffixed.includes(leaked), false, `should redact ${leaked}`);
   }
+
+  const wrappedCases = [
+    [
+      "error: password=secret_after_colon",
+      ["secret_after_colon"],
+    ],
+    [
+      "GET http://127.0.0.1:57321/auth/v1/user?apikey=raw_api_secret_123&token=tok_xyz999",
+      ["raw_api_secret_123", "tok_xyz999"],
+    ],
+    [
+      '{"message": "Failed with password=LocalSmartMap123! and SECRET_KEY=raw_sec_9"}',
+      ["LocalSmartMap123!", "raw_sec_9"],
+    ],
+    [
+      'detail="SUPABASE_SERVICE_ROLE_KEY=supersecret999"',
+      ["supersecret999"],
+    ],
+    [
+      '{\\"password\\":\\"EscapedSecret99\\"}',
+      ["EscapedSecret99"],
+    ],
+    [
+      '{"password": "TruncatedSecret12345',
+      ["TruncatedSecret12345"],
+    ],
+    [
+      "secret='truncated_sq_secret_888",
+      ["truncated_sq_secret_888"],
+    ],
+    [
+      "Authorization: Bearer tok!secret#123",
+      ["tok!secret#123"],
+    ],
+  ] as const;
+
+  for (const [raw, forbidden] of wrappedCases) {
+    const out = formatBootstrapError(new Error(raw));
+    for (const secret of forbidden) {
+      assert.equal(out.includes(secret), false, `should redact ${secret} in ${out}`);
+    }
+  }
 });
 
 test("formatBootstrapError runs in linear time on large adversarial payloads", () => {
   const payloads = [
     "a".repeat(50_000),
     '"password": "' + "x".repeat(50_000),
+    '\\"password\\":\\"' + "\\".repeat(20_000),
     "token_".repeat(5_000),
     "a-".repeat(20_000),
     "eyJ" + "a".repeat(20_000) + "." + "b".repeat(20_000),
@@ -403,6 +446,29 @@ test("isRetryableSupabaseError and formatBootstrapError handle non-empty, top-le
     }),
   });
   assert.equal(isRetryableSupabaseError(nestedCause), true);
+
+  const nestedMessageCause = Object.assign(new Error("outer"), {
+    cause: Object.assign(new Error("mid"), {
+      cause: new Error("socket hang up"),
+    }),
+  });
+  assert.equal(isRetryableSupabaseError(nestedMessageCause), true);
+
+  const messageOnlyNonEmptyAgg = new AggregateError(
+    [new Error("first fail"), new Error("socket hang up")],
+    "All attempts failed",
+  );
+  assert.equal(isRetryableSupabaseError(messageOnlyNonEmptyAgg), true);
+
+  const aggWithNonRetryableCauseAndRetryableError = Object.assign(
+    new AggregateError(
+      [Object.assign(new Error("refused"), { code: "ECONNREFUSED" })],
+      "agg",
+    ),
+    { cause: new Error("outer-cause-only") },
+  );
+  assert.equal(isRetryableSupabaseError(aggWithNonRetryableCauseAndRetryableError), true);
+  assert.match(formatBootstrapError(aggWithNonRetryableCauseAndRetryableError), /ECONNREFUSED/);
 
   const messageOnlyCause = Object.assign(new Error("request failed"), {
     cause: new Error("socket hang up"),

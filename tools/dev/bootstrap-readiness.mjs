@@ -19,20 +19,85 @@ const URL_USERINFO_PATTERN =
   /(?<![a-zA-Z\d+.-])([a-zA-Z][a-zA-Z\d+.-]*:\/\/)([^/\s@]+)(@)/g;
 const JWT_PATTERN =
   /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])/g;
-const AUTH_SCHEME_PATTERN = /\b(Bearer|Basic)\s+([A-Za-z0-9._~+/=-]+)/gi;
+const AUTH_SCHEME_PATTERN = /\b(Bearer|Basic)\s+([^\s,;&"'}\]]+)/gi;
 const SENSITIVE_KEY_PATTERN =
   /(?:apikey|api[_-]?key|authorization|password|passwd|token|secret|anon[_-]?key|publishable[_-]?key|service[_-]?role[_-]?key|pepper)/i;
-const KEY_VALUE_PAIR_PATTERN =
-  /(?:(["'])([A-Za-z0-9_-]{2,80})\1|(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{2,80}))(\s*[=:]\s*)(?:"([^"\\]*(?:\\.[^"\\]*)*)"|'([^'\\]*(?:\\.[^'\\]*)*)'|([^\s,;&"'}\]]+))/g;
 const SUPABASE_KEY_PATTERN =
   /(?<![A-Za-z0-9_-])sb_(?:secret|publishable)_[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])/g;
+
+/**
+ * Redacts sensitive key-value pairs in a single O(n) pass. Scanning only `key + sep`
+ * ensures non-sensitive keys (such as `error:`, `http:`, or `"message":`) never skip
+ * over sensitive `key=value` pairs inside their values.
+ * @param {string} text
+ * @returns {string}
+ */
+function redactKeyValuePairs(text) {
+  const keySep =
+    /(?:(\\"|"|')([A-Za-z0-9_-]{2,80})\1|(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{2,80}))(\s*[=:]\s*)/g;
+  const valueSticky =
+    /\\"[^"\\]*(?:\\(?!")[^"\\]*)*(?:\\")?|"[^"\\]*(?:\\.[^"\\]*)*"?|'[^'\\]*(?:\\.[^'\\]*)*'?|[^\s,;&"'}\]]+/y;
+
+  const parts = [];
+  let cursor = 0;
+  let match;
+
+  while ((match = keySep.exec(text)) !== null) {
+    const keyName = match[2] ?? match[3] ?? "";
+    if (!SENSITIVE_KEY_PATTERN.test(keyName)) {
+      continue;
+    }
+
+    const valueStart = keySep.lastIndex;
+    valueSticky.lastIndex = valueStart;
+    const valueMatch = valueSticky.exec(text);
+    if (!valueMatch) {
+      continue;
+    }
+
+    const rawValue = valueMatch[0];
+    const valueEnd = valueSticky.lastIndex;
+    if (
+      rawValue.startsWith("[REDACTED") ||
+      rawValue.startsWith('"[REDACTED') ||
+      rawValue.startsWith("'[REDACTED") ||
+      rawValue.startsWith('\\"[REDACTED')
+    ) {
+      continue;
+    }
+
+    let replacement;
+    if (rawValue.startsWith('\\"')) {
+      const closed = rawValue.length >= 4 && rawValue.endsWith('\\"');
+      replacement = closed ? '\\"[REDACTED]\\"' : '\\"[REDACTED]';
+    } else if (rawValue.startsWith('"')) {
+      const closed = rawValue.length >= 2 && rawValue.endsWith('"');
+      replacement = closed ? '"[REDACTED]"' : '"[REDACTED]';
+    } else if (rawValue.startsWith("'")) {
+      const closed = rawValue.length >= 2 && rawValue.endsWith("'");
+      replacement = closed ? "'[REDACTED]'" : "'[REDACTED]";
+    } else {
+      replacement = "[REDACTED]";
+    }
+
+    parts.push(text.slice(cursor, valueStart), replacement);
+    cursor = valueEnd;
+    keySep.lastIndex = valueEnd;
+  }
+
+  if (cursor === 0) {
+    return text;
+  }
+  parts.push(text.slice(cursor));
+  return parts.join("");
+}
 
 /**
  * @param {string} text
  * @returns {string}
  */
 function redactSecrets(text) {
-  return text
+  const withoutUrlsAndTokens = text
     .replace(URL_USERINFO_PATTERN, (_match, scheme, userinfo, at) => {
       const colonIndex = userinfo.indexOf(":");
       if (colonIndex >= 0) {
@@ -41,29 +106,12 @@ function redactSecrets(text) {
       return `${scheme}[REDACTED]${at}`;
     })
     .replace(JWT_PATTERN, "[REDACTED_JWT]")
-    .replace(AUTH_SCHEME_PATTERN, "$1 [REDACTED]")
-    .replace(
-      KEY_VALUE_PAIR_PATTERN,
-      (match, keyQuote, quotedKey, bareKey, sep, dqVal, sqVal, rawVal) => {
-        const keyName = quotedKey ?? bareKey ?? "";
-        if (!SENSITIVE_KEY_PATTERN.test(keyName)) {
-          return match;
-        }
-        const value = dqVal ?? sqVal ?? rawVal ?? "";
-        if (value.startsWith("[REDACTED")) {
-          return match;
-        }
-        const renderedKey = keyQuote ? `${keyQuote}${keyName}${keyQuote}` : keyName;
-        if (dqVal !== undefined) {
-          return `${renderedKey}${sep}"[REDACTED]"`;
-        }
-        if (sqVal !== undefined) {
-          return `${renderedKey}${sep}'[REDACTED]'`;
-        }
-        return `${renderedKey}${sep}[REDACTED]`;
-      },
-    )
-    .replace(SUPABASE_KEY_PATTERN, "[REDACTED_KEY]");
+    .replace(AUTH_SCHEME_PATTERN, "$1 [REDACTED]");
+
+  return redactKeyValuePairs(withoutUrlsAndTokens).replace(
+    SUPABASE_KEY_PATTERN,
+    "[REDACTED_KEY]",
+  );
 }
 
 /**
@@ -104,8 +152,19 @@ function normalizeDiagnosticMessage(message) {
 }
 
 /**
+ * @param {{ code: string; message: string }} info
+ * @returns {boolean}
+ */
+function isRetryableInfo(info) {
+  return (
+    Boolean(info.code && RETRYABLE_ERROR_CODES.has(info.code)) ||
+    Boolean(info.message && RETRYABLE_MESSAGE_PATTERN.test(info.message))
+  );
+}
+
+/**
  * Extracts code/message from a cause chain or Node 22+ AggregateError.errors,
- * preferring retryable error codes, with cycle protection and bounded depth.
+ * preferring retryable error codes/messages, with cycle protection and bounded depth.
  * @param {unknown} cause
  * @param {Set<object>} [seen]
  * @param {number} [depth]
@@ -134,35 +193,29 @@ function extractCauseInfo(cause, seen = new Set(), depth = 0) {
   const message =
     typeof record.message === "string" ? normalizeDiagnosticMessage(record.message) : "";
 
-  if (code && RETRYABLE_ERROR_CODES.has(code)) {
-    return { code, message };
+  const selfInfo = { code, message };
+  if (isRetryableInfo(selfInfo)) {
+    return selfInfo;
   }
 
-  let fallback = { code, message };
-
+  let fallback = selfInfo;
+  const candidates = [];
   if (Array.isArray(record.errors)) {
-    for (const nested of record.errors) {
-      const info = extractCauseInfo(nested, seen, depth + 1);
-      if (info.code && RETRYABLE_ERROR_CODES.has(info.code)) {
-        return { code: info.code, message: info.message || message };
-      }
-      if (!fallback.code && info.code) {
-        fallback = { code: info.code, message: info.message || message };
-      } else if (!fallback.message && info.message) {
-        fallback = { code: fallback.code, message: info.message };
-      }
-    }
+    candidates.push(...record.errors);
+  }
+  if (record.cause != null) {
+    candidates.push(record.cause);
   }
 
-  if (record.cause != null) {
-    const nestedCause = extractCauseInfo(record.cause, seen, depth + 1);
-    if (nestedCause.code && RETRYABLE_ERROR_CODES.has(nestedCause.code)) {
-      return { code: nestedCause.code, message: nestedCause.message || message };
+  for (const nested of candidates) {
+    const info = extractCauseInfo(nested, seen, depth + 1);
+    if (isRetryableInfo(info)) {
+      return { code: info.code, message: info.message || message };
     }
-    if (!fallback.code && nestedCause.code) {
-      fallback = { code: nestedCause.code, message: nestedCause.message || message };
-    } else if (!fallback.message && nestedCause.message) {
-      fallback = { code: fallback.code, message: nestedCause.message };
+    if (!fallback.code && info.code) {
+      fallback = { code: info.code, message: info.message || message };
+    } else if (!fallback.message && info.message) {
+      fallback = { code: fallback.code, message: info.message };
     }
   }
 
@@ -193,26 +246,24 @@ export function isRetryableSupabaseError(error) {
     return true;
   }
 
-  const causeInfo = extractCauseInfo(record.cause);
-  const aggregateInfo = Array.isArray(record.errors)
-    ? extractCauseInfo(record)
-    : { code: "", message: "" };
-
   if (
     (typeof record.code === "string" && RETRYABLE_ERROR_CODES.has(record.code)) ||
-    (causeInfo.code && RETRYABLE_ERROR_CODES.has(causeInfo.code)) ||
-    (aggregateInfo.code && RETRYABLE_ERROR_CODES.has(aggregateInfo.code))
+    (typeof record.message === "string" &&
+      RETRYABLE_MESSAGE_PATTERN.test(record.message.trim()))
   ) {
     return true;
   }
 
-  if (
-    (typeof record.message === "string" &&
-      RETRYABLE_MESSAGE_PATTERN.test(record.message.trim())) ||
-    (causeInfo.message && RETRYABLE_MESSAGE_PATTERN.test(causeInfo.message)) ||
-    (aggregateInfo.message && RETRYABLE_MESSAGE_PATTERN.test(aggregateInfo.message))
-  ) {
+  const causeInfo = extractCauseInfo(record.cause);
+  if (isRetryableInfo(causeInfo)) {
     return true;
+  }
+
+  if (Array.isArray(record.errors)) {
+    const aggregateInfo = extractCauseInfo({ errors: record.errors }, new Set([record]), 0);
+    if (isRetryableInfo(aggregateInfo)) {
+      return true;
+    }
   }
 
   return false;
@@ -264,12 +315,18 @@ export function formatBootstrapError(error) {
     header = `(${meta.join(", ")})`;
   }
 
+  const directCauseInfo =
+    record.cause != null ? extractCauseInfo(record.cause, new Set([record]), 0) : { code: "", message: "" };
+  const errorsInfo = Array.isArray(record.errors)
+    ? extractCauseInfo({ errors: record.errors }, new Set([record]), 0)
+    : { code: "", message: "" };
+
   const causeInfo =
-    record.cause != null
-      ? extractCauseInfo(record.cause)
-      : Array.isArray(record.errors)
-        ? extractCauseInfo({ errors: record.errors }, new Set([record]), 0)
-        : { code: "", message: "" };
+    isRetryableInfo(errorsInfo) && !isRetryableInfo(directCauseInfo)
+      ? errorsInfo
+      : directCauseInfo.code || directCauseInfo.message
+        ? directCauseInfo
+        : errorsInfo;
 
   let causeText = "";
   if (causeInfo.code && causeInfo.message) {
