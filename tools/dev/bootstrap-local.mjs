@@ -5,7 +5,11 @@ import { fileURLToPath } from "node:url";
 import { dirname, join, resolve } from "node:path";
 import { createClient } from "@supabase/supabase-js";
 
-import { formatBootstrapError, retrySupabaseOperation } from "./bootstrap-readiness.mjs";
+import {
+  formatBootstrapError,
+  retrySupabaseOperation,
+  waitForSupabaseAuthReady,
+} from "./bootstrap-readiness.mjs";
 import { assertLocalSupabaseUrl, parseSupabaseEnv } from "./local-supabase.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -77,9 +81,9 @@ function ensureLocalEnv({ url, anonKey, serviceKey }) {
 
 function runSupabaseStep(label, operation) {
   return retrySupabaseOperation(label, operation, {
-    onRetry(stepLabel, attempt, maxAttempts, error) {
+    onRetry(stepLabel, attempt, maxAttempts, error, nextDelayMs) {
       console.warn(
-        `Local bootstrap retrying ${stepLabel} (attempt ${attempt}/${maxAttempts}) after transient Supabase error: ${formatBootstrapError(error)}`,
+        `Local bootstrap retrying ${stepLabel} (attempt ${attempt}/${maxAttempts}, next retry in ${nextDelayMs}ms) after transient Supabase error: ${formatBootstrapError(error)}`,
       );
     },
   });
@@ -125,6 +129,14 @@ async function main() {
   if (!process.argv.includes("--skip-env-file")) {
     ensureLocalEnv(local);
   }
+  await waitForSupabaseAuthReady(local.url, {
+    apiKey: local.anonKey,
+    onRetry(stepLabel, attempt, maxAttempts, error, nextDelayMs) {
+      console.warn(
+        `Local bootstrap waiting for ${stepLabel} (attempt ${attempt}/${maxAttempts}, next retry in ${nextDelayMs}ms): ${formatBootstrapError(error)}`,
+      );
+    },
+  });
   const client = createClient(local.url, local.serviceKey, { auth: { persistSession: false } });
   const users = new Map();
   for (const [email, fullName] of FIXTURES) {
