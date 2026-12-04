@@ -63,7 +63,6 @@ export async function createSuggestionAction(input: unknown) {
       if (!parsed.data.turnstileToken) return { error: GENERIC_ERROR };
       const verification = await verifyTurnstileToken(
         parsed.data.turnstileToken,
-        parsed.data.turnstileIdempotencyKey,
       );
       if (!verification.success) return { error: GENERIC_ERROR };
     }

@@ -1,3 +1,9 @@
+import {
+  readLocalStorage,
+  removeLocalStorage,
+  writeLocalStorage,
+} from "../storage/safe-local-storage";
+
 export type RecentSearch = {
   id: string;
   name: string;
@@ -9,10 +15,11 @@ export const RECENT_SEARCHES_KEY = "vsu-recent-searches";
 export const MAX_RECENT_SEARCHES = 5;
 
 export function readRecentSearches(storage?: RecentSearchStorage | null): RecentSearch[] {
-  if (!storage) return [];
+  const raw = readLocalStorage(RECENT_SEARCHES_KEY, storage);
+  if (!raw) return [];
 
   try {
-    const parsed = JSON.parse(storage.getItem(RECENT_SEARCHES_KEY) ?? "[]");
+    const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
     return parsed
       .filter((item): item is RecentSearch =>
@@ -28,10 +35,10 @@ export function writeRecentSearches(
   storage: RecentSearchStorage | null | undefined,
   searches: RecentSearch[],
 ) {
-  if (!storage) return;
-  storage.setItem(
+  writeLocalStorage(
     RECENT_SEARCHES_KEY,
     JSON.stringify(searches.slice(0, MAX_RECENT_SEARCHES)),
+    storage,
   );
 }
 
@@ -50,5 +57,5 @@ export function pushRecentSearch(
 }
 
 export function clearRecentSearches(storage?: RecentSearchStorage | null) {
-  storage?.removeItem(RECENT_SEARCHES_KEY);
+  removeLocalStorage(RECENT_SEARCHES_KEY, storage);
 }

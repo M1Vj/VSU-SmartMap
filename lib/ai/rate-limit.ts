@@ -182,3 +182,59 @@ export async function consumeDurableChatFeedbackRateLimit({
     costBytes,
   });
 }
+
+const RATE_LIMITED_AUDIT_MAX_ENTRIES = 512;
+const RATE_LIMITED_AUDIT_MIN_COOLDOWN_MS = 60 * 1000;
+const RATE_LIMITED_AUDIT_MAX_COOLDOWN_MS = DAY_WINDOW_MS;
+
+export class RateLimitedTurnAuditGate {
+  private readonly now: () => number;
+  private readonly maxEntries: number;
+  private readonly nextAllowedAt = new Map<string, number>();
+
+  constructor(options?: { now?: () => number; maxEntries?: number }) {
+    this.now = options?.now ?? Date.now;
+    this.maxEntries = Math.max(
+      1,
+      Math.floor(options?.maxEntries ?? RATE_LIMITED_AUDIT_MAX_ENTRIES),
+    );
+  }
+
+  shouldRecord(subject: string, retryAfterSeconds: number): boolean {
+    const key = subject.trim() || "unknown";
+    const now = this.now();
+    const allowedAt = this.nextAllowedAt.get(key);
+    if (allowedAt !== undefined && now < allowedAt) {
+      return false;
+    }
+    if (allowedAt !== undefined) {
+      // Delete before re-inserting so refreshed subjects move to the newest tail.
+      this.nextAllowedAt.delete(key);
+    }
+
+    if (this.nextAllowedAt.size >= this.maxEntries) {
+      for (const [entryKey, expiresAt] of this.nextAllowedAt) {
+        if (expiresAt <= now) {
+          this.nextAllowedAt.delete(entryKey);
+        }
+      }
+      while (this.nextAllowedAt.size >= this.maxEntries) {
+        const oldestKey = this.nextAllowedAt.keys().next().value;
+        if (oldestKey === undefined) break;
+        this.nextAllowedAt.delete(oldestKey);
+      }
+    }
+
+    const safeRetrySeconds = Number.isFinite(retryAfterSeconds)
+      ? Math.max(0, Math.floor(retryAfterSeconds))
+      : 0;
+    const cooldownMs = Math.min(
+      RATE_LIMITED_AUDIT_MAX_COOLDOWN_MS,
+      Math.max(RATE_LIMITED_AUDIT_MIN_COOLDOWN_MS, safeRetrySeconds * 1000),
+    );
+    this.nextAllowedAt.set(key, now + cooldownMs);
+    return true;
+  }
+}
+
+export const rateLimitedTurnAuditGate = new RateLimitedTurnAuditGate();

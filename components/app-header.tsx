@@ -107,9 +107,7 @@ export function AppHeader({ tabsSlot }: AppHeaderProps) {
   }, [eventsQueryParam]);
 
   useEffect(() => {
-    setRecentSearches(readRecentSearches(
-      typeof window === "undefined" ? null : window.localStorage,
-    ));
+    setRecentSearches(readRecentSearches());
   }, []);
 
   useEffect(() => {
@@ -130,7 +128,7 @@ export function AppHeader({ tabsSlot }: AppHeaderProps) {
   const pushRecentSearch = useCallback((facility: Facility) => {
     setRecentSearches(
       pushStoredRecentSearch(
-        typeof window === "undefined" ? null : window.localStorage,
+        undefined,
         { id: facility.id, name: facility.name },
         recentSearches,
       ),
@@ -138,7 +136,7 @@ export function AppHeader({ tabsSlot }: AppHeaderProps) {
   }, [recentSearches]);
 
   const handleClearRecentSearches = useCallback(() => {
-    clearRecentSearches(typeof window === "undefined" ? null : window.localStorage);
+    clearRecentSearches();
     setRecentSearches([]);
   }, []);
 

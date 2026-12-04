@@ -195,10 +195,7 @@ export async function submitBugReportAction(
   let serviceClient: ReturnType<typeof getSupabaseServiceRoleClient> | null = null;
 
   try {
-    const verification = await verifyTurnstileToken(
-      parsed.data.turnstileToken,
-      parsed.data.turnstileIdempotencyKey,
-    );
+    const verification = await verifyTurnstileToken(parsed.data.turnstileToken);
     if (!verification.success) {
       return { success: false, error: CAPTCHA_ERROR, captchaError: true };
     }

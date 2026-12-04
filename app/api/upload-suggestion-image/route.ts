@@ -73,12 +73,7 @@ export async function POST(request: Request) {
       return jsonError("Invalid upload payload.", 400);
     }
 
-    const verification = await verifyTurnstileToken(
-      turnstileToken,
-      typeof idempotencyKey === "string" && idempotencyKey.length > 0
-        ? idempotencyKey
-        : undefined,
-    );
+    const verification = await verifyTurnstileToken(turnstileToken);
     if (!verification.success) return jsonError("Upload verification failed.", 403);
 
     const ip = getTrustedClientIp(request.headers);

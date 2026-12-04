@@ -11,7 +11,6 @@ interface TurnstileVerifyResponse {
 
 export async function verifyTurnstileToken(
   token: string,
-  idempotencyKey?: string,
 ): Promise<{ success: boolean; error?: string }> {
   const secretKey =
     process.env.NODE_ENV !== "production"
@@ -23,14 +22,13 @@ export async function verifyTurnstileToken(
   }
 
   try {
+    // Never forward client-supplied idempotency_key values to siteverify:
+    // Cloudflare replays cached success for matching (response, idempotency_key)
+    // pairs across the token's validity window.
     const params = new URLSearchParams({
       secret: secretKey,
       response: token,
     });
-
-    if (idempotencyKey) {
-      params.append("idempotency_key", idempotencyKey);
-    }
 
     const response = await fetch(TURNSTILE_VERIFY_URL, {
       method: "POST",

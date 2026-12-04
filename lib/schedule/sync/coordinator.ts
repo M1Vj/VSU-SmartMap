@@ -282,12 +282,21 @@ export class ScheduleSyncCoordinator {
       return remaining > 0
         ? { kind: "pending", scope, runToken, pending: remaining }
         : { kind: "synced", scope, runToken, pending: 0, conflicts: 0 };
-    } catch {
+    } catch (error) {
+      if (cancelled()) return { kind: "scope-changed", scope };
+      const errorCategory = category(error);
+      if (errorCategory === "offline") return { kind: "offline", scope };
+      const pendingCount = await this.options.store
+        .pendingCount(scope)
+        .catch(() => 0);
+      if (errorCategory === "auth") {
+        return { kind: "auth-required", scope, runToken, pending: pendingCount };
+      }
       return {
         kind: "failed",
         scope,
         runToken,
-        pending: await this.options.store.pendingCount(scope).catch(() => 0),
+        pending: pendingCount,
       };
     }
   }

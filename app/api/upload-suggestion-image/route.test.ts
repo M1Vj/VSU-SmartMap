@@ -211,7 +211,7 @@ test("requires and verifies CAPTCHA exactly once before privileged access", asyn
   const response = await POST(await makeRequest());
   assert.equal(response.status, 403);
   assert.deepEqual(await response.json(), { error: "Upload verification failed." });
-  assert.deepEqual(verifyCalls, [["verified-token", "idempotency-1"]]); // gitleaks:allow
+  assert.deepEqual(verifyCalls, [["verified-token", undefined]]); // gitleaks:allow
   assert.equal(pendingInserts.length, 0);
 });
 

@@ -167,7 +167,7 @@ test("rejects failed Turnstile verification without leaking provider error detai
   assert.equal(result.success, false);
   assert.equal(result.captchaError, true);
   assert.doesNotMatch(result.error, /secret-internal-code/);
-  assert.deepEqual(verifyCalls, [["valid-turnstile-token", "idem-123"]]);
+  assert.deepEqual(verifyCalls, [["valid-turnstile-token", undefined]]);
   assert.equal(quotaCalls.length, 0);
   assert.equal(serviceClientCreations, 0);
 });

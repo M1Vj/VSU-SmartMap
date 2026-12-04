@@ -582,6 +582,43 @@ test("unverified auth preflight storage failure resolves deterministically", asy
   assert.equal(result.kind, "failed");
 });
 
+test("gateway.pull classifies auth, offline, and cancelled errors consistently with push", async () => {
+  const authStore = new Store();
+  const authResult = await new ScheduleSyncCoordinator({
+    store: authStore,
+    gateway: {
+      async push() { throw new Error("unused"); },
+      async pull() { throw Object.assign(new Error("JWT expired"), { category: "auth" }); },
+    },
+  }).sync(scope);
+  assert.equal(authResult.kind, "auth-required");
+
+  const offlineStore = new Store();
+  const offlineResult = await new ScheduleSyncCoordinator({
+    store: offlineStore,
+    gateway: {
+      async push() { throw new Error("unused"); },
+      async pull() { throw Object.assign(new Error("Network error"), { category: "offline" }); },
+    },
+  }).sync(scope);
+  assert.equal(offlineResult.kind, "offline");
+
+  const cancelStore = new Store();
+  let coordinator!: ScheduleSyncCoordinator;
+  coordinator = new ScheduleSyncCoordinator({
+    store: cancelStore,
+    gateway: {
+      async push() { throw new Error("unused"); },
+      async pull() {
+        coordinator.cancel();
+        throw new DOMException("Aborted", "AbortError");
+      },
+    },
+  });
+  const cancelledResult = await coordinator.sync(scope);
+  assert.equal(cancelledResult.kind, "scope-changed");
+});
+
 class FakeGatewayClient {
   rpc() { throw new Error("unused"); }
   from() {
