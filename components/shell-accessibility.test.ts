@@ -16,7 +16,7 @@ test("sitemap includes /boarding-houses and /schedule", () => {
   assert.ok(urls.includes("/info"));
 });
 
-test("robots disallows /admin/, /owner/, /api/, and /offline", () => {
+test("robots disallows /admin/, /owner/, /api/, /offline, and /geo-debug", () => {
   const result = robots();
   const rules = Array.isArray(result.rules) ? result.rules[0] : result.rules;
   const disallowed = Array.isArray(rules?.disallow)
@@ -29,6 +29,7 @@ test("robots disallows /admin/, /owner/, /api/, and /offline", () => {
   assert.ok(disallowed.includes("/owner/"));
   assert.ok(disallowed.includes("/api/"));
   assert.ok(disallowed.includes("/offline"));
+  assert.ok(disallowed.includes("/geo-debug"));
 });
 
 test("root layout configures media-query themeColor, interactiveWidget, gated SpeedInsights, and no global canonical", () => {
@@ -80,6 +81,14 @@ test("global shell, skip link, theme icons, info page, and error pages meet acce
     new URL("../app/global-error.tsx", import.meta.url),
     "utf8",
   );
+  const geoDebugLayoutSource = readFileSync(
+    new URL("../app/geo-debug/layout.tsx", import.meta.url),
+    "utf8",
+  );
+  const geoDebugPageSource = readFileSync(
+    new URL("../app/geo-debug/page.tsx", import.meta.url),
+    "utf8",
+  );
 
   // AppHeader
   assert.match(headerSource, /pt-\[env\(safe-area-inset-top,0px\)\]/);
@@ -115,11 +124,22 @@ test("global shell, skip link, theme icons, info page, and error pages meet acce
   assert.match(errorSource, /id="main-content"/);
   assert.match(errorSource, /tabIndex=\{-1\}/);
   assert.match(errorSource, /min-h-dvh/);
+  assert.match(errorSource, /<h1\b/);
+  assert.doesNotMatch(errorSource, /<h2\b/);
 
   assert.match(globalErrorSource, /id="main-content"/);
   assert.match(globalErrorSource, /tabIndex=\{-1\}/);
   assert.match(globalErrorSource, /min-h-dvh/);
   assert.doesNotMatch(globalErrorSource, /\bh-screen\b/);
+  assert.match(globalErrorSource, /<h1\b/);
+  assert.doesNotMatch(globalErrorSource, /<h2\b/);
+
+  // Geo-debug SEO & landmark contract
+  assert.match(geoDebugLayoutSource, /index:\s*false/);
+  assert.match(geoDebugLayoutSource, /follow:\s*false/);
+  assert.match(geoDebugPageSource, /id="main-content"/);
+  assert.match(geoDebugPageSource, /tabIndex=\{-1\}/);
+  assert.match(geoDebugPageSource, /outline-none/);
 });
 
 test("admin sidebar matches nested routes, restores close button, and admin header refreshes on logout", () => {

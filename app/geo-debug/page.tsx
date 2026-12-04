@@ -95,7 +95,11 @@ export default function GeoDebugPage() {
   }, []);
 
   return (
-    <main className="mx-auto max-w-xl space-y-6 p-4 pb-24">
+    <main
+      id="main-content"
+      tabIndex={-1}
+      className="mx-auto max-w-xl space-y-6 p-4 pb-24 outline-none"
+    >
       <div>
         <h1 className="text-xl font-semibold">Location Diagnostics</h1>
         <p className="text-sm text-muted-foreground">

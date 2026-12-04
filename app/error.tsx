@@ -57,7 +57,7 @@ export default function Error({
           <WifiOff className="h-8 w-8 text-amber-500" />
         </div>
         <div className="space-y-2">
-          <h2 className="text-2xl font-bold">You&apos;re Offline</h2>
+          <h1 className="text-2xl font-bold">You&apos;re Offline</h1>
           <p className="text-muted-foreground max-w-md mx-auto">
             Some content couldn&apos;t be loaded. Please check your internet connection and try again.
           </p>
@@ -85,7 +85,7 @@ export default function Error({
         <AlertCircle className="h-8 w-8 text-destructive" />
       </div>
       <div className="space-y-2">
-        <h2 className="text-2xl font-bold">Something went wrong!</h2>
+        <h1 className="text-2xl font-bold">Something went wrong!</h1>
         <p className="text-muted-foreground max-w-md mx-auto">
           {error.message || "An unexpected error occurred."}
         </p>
