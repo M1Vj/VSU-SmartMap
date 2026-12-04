@@ -1,9 +1,11 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
+import { z } from "zod";
 
 import { assertAdminAction } from "@/lib/auth/server";
 import { notifyOwnerApplicationApproved } from "@/lib/notifications/service";
+import { revalidateBoardingHousesCache } from "@/lib/supabase/queries/boarding-houses.server";
 
 export type ModerationResult = {
   error?: string;
@@ -12,7 +14,7 @@ export type ModerationResult = {
 
 const ADMIN_PATH = "/admin/boarding-houses";
 const REPORT_STATUSES = ["open", "reviewing", "resolved", "dismissed"] as const;
-type ReportStatus = (typeof REPORT_STATUSES)[number];
+const reportStatusSchema = z.enum(REPORT_STATUSES);
 
 export async function approveOwnerApplicationResult(formData: FormData): Promise<ModerationResult> {
   const admin = await assertAdminAction();
@@ -37,6 +39,7 @@ export async function approveOwnerApplicationResult(formData: FormData): Promise
 
   revalidatePath(ADMIN_PATH);
   revalidatePath("/admin/notifications");
+  revalidatePath("/owner");
   return { message: "Owner application approved." };
 }
 
@@ -48,7 +51,7 @@ export async function rejectOwnerApplicationResult(formData: FormData): Promise<
   if (!id) return { error: "Missing application id." };
 
   const reviewerNote = String(formData.get("reviewerNote") ?? "").trim() || null;
-  const { error } = await admin.serviceClient
+  const { data, error } = await admin.serviceClient
     .from("owner_applications")
     .update({
       status: "rejected",
@@ -57,11 +60,15 @@ export async function rejectOwnerApplicationResult(formData: FormData): Promise<
       decided_at: new Date().toISOString(),
     })
     .eq("id", id)
-    .eq("status", "pending");
+    .eq("status", "pending")
+    .select("id")
+    .maybeSingle();
 
   if (error) return { error: error.message };
+  if (!data) return { error: "Owner application not found or already processed." };
 
   revalidatePath(ADMIN_PATH);
+  revalidatePath("/owner");
   return { message: "Owner application rejected." };
 }
 
@@ -76,6 +83,15 @@ async function moderateListingResult(
   const id = String(formData.get("id") ?? "").trim();
   if (!id) return { error: "Missing listing id." };
 
+  const { data: listingRow, error: lookupError } = await admin.serviceClient
+    .from("boarding_house_listings")
+    .select("id, slug")
+    .eq("id", id)
+    .maybeSingle();
+
+  if (lookupError) return { error: lookupError.message };
+  if (!listingRow) return { error: "Listing not found." };
+
   const note = String(formData.get("note") ?? "").trim() || null;
   const { error } = await admin.serviceClient.rpc("moderate_boarding_house_listing", {
     p_listing_id: id,
@@ -86,8 +102,13 @@ async function moderateListingResult(
 
   if (error) return { error: error.message };
 
+  await revalidateBoardingHousesCache();
   revalidatePath(ADMIN_PATH);
   revalidatePath("/boarding-houses");
+  if (typeof listingRow.slug === "string" && listingRow.slug) {
+    revalidatePath(`/boarding-houses/${listingRow.slug}`);
+  }
+  revalidatePath("/owner");
   revalidatePath("/");
   return { message: successMessage };
 }
@@ -115,13 +136,17 @@ export async function updateBoardingHouseReportResult(formData: FormData): Promi
   const id = String(formData.get("id") ?? "").trim();
   if (!id) return { error: "Missing report id." };
 
-  const requestedStatus = String(formData.get("status") ?? "resolved");
-  const status: ReportStatus = REPORT_STATUSES.includes(requestedStatus as ReportStatus)
-    ? (requestedStatus as ReportStatus)
-    : "resolved";
+  const rawStatus = formData.get("status");
+  const parsedStatus = reportStatusSchema.safeParse(
+    typeof rawStatus === "string" ? rawStatus.trim() : rawStatus,
+  );
+  if (!parsedStatus.success) {
+    return { error: "Invalid report status." };
+  }
+  const status = parsedStatus.data;
 
   const reviewerNote = String(formData.get("reviewerNote") ?? "").trim() || null;
-  const { error } = await admin.serviceClient
+  const { data, error } = await admin.serviceClient
     .from("boarding_house_reports")
     .update({
       status,
@@ -129,9 +154,12 @@ export async function updateBoardingHouseReportResult(formData: FormData): Promi
       reviewer_note: reviewerNote,
       resolved_at: ["resolved", "dismissed"].includes(status) ? new Date().toISOString() : null,
     })
-    .eq("id", id);
+    .eq("id", id)
+    .select("id")
+    .maybeSingle();
 
   if (error) return { error: error.message };
+  if (!data) return { error: "Report not found." };
 
   revalidatePath(ADMIN_PATH);
   return { message: "Report updated." };

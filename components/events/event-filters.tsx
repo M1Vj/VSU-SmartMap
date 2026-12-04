@@ -9,40 +9,95 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import {
+  EVENT_TIMEFRAME_TABS,
+  isValidEventCategory,
+  isValidEventTimeframeTab,
+  type EventTimeframeTab,
+} from "@/lib/events/filters";
 import { EVENT_CATEGORIES } from "@/lib/types/events";
+
+const TIMEFRAME_LABELS: Record<EventTimeframeTab, string> = {
+  upcoming: "Upcoming",
+  today: "Today",
+  week: "This Week",
+  past: "Past",
+};
 
 export function EventFilters() {
   const router = useRouter();
   const searchParams = useSearchParams();
 
-  const categoryParam = searchParams.get("category") || "all";
+  const rawCategory = searchParams.get("category")?.trim().toLowerCase() ?? "";
+  const categoryParam = isValidEventCategory(rawCategory) ? rawCategory : "all";
+  const rawTimeframe = searchParams.get("timeframe")?.trim().toLowerCase() ?? "";
+  const timeframeParam: EventTimeframeTab = isValidEventTimeframeTab(rawTimeframe)
+    ? rawTimeframe
+    : "upcoming";
+
   const [category, setCategory] = React.useState(categoryParam);
+  const [timeframe, setTimeframe] = React.useState<EventTimeframeTab>(timeframeParam);
 
   React.useEffect(() => {
     setCategory(categoryParam);
   }, [categoryParam]);
 
-  const applyCategory = (newCategory: string) => {
+  React.useEffect(() => {
+    setTimeframe(timeframeParam);
+  }, [timeframeParam]);
+
+  const updateParams = (updates: { category?: string; timeframe?: EventTimeframeTab }) => {
     const params = new URLSearchParams(searchParams.toString());
 
-    if (newCategory && newCategory !== "all") params.set("category", newCategory);
-    else params.delete("category");
+    if (updates.category !== undefined) {
+      if (updates.category && updates.category !== "all" && isValidEventCategory(updates.category)) {
+        params.set("category", updates.category);
+      } else {
+        params.delete("category");
+      }
+    }
+
+    if (updates.timeframe !== undefined) {
+      if (updates.timeframe !== "upcoming") {
+        params.set("timeframe", updates.timeframe);
+      } else {
+        params.delete("timeframe");
+      }
+    }
 
     const qs = params.toString();
     router.push(qs ? `/events?${qs}` : "/events");
   };
 
   return (
-    <div className="flex w-full max-w-4xl items-center">
+    <div className="flex w-full flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+      <Tabs
+        value={timeframe}
+        onValueChange={(val) => {
+          if (!isValidEventTimeframeTab(val)) return;
+          setTimeframe(val);
+          updateParams({ timeframe: val });
+        }}
+        className="w-full sm:w-auto"
+      >
+        <TabsList className="grid h-10 w-full grid-cols-4 sm:w-auto">
+          {EVENT_TIMEFRAME_TABS.map((tab) => (
+            <TabsTrigger key={tab} value={tab} className="px-3 text-xs sm:text-sm">
+              {TIMEFRAME_LABELS[tab]}
+            </TabsTrigger>
+          ))}
+        </TabsList>
+      </Tabs>
+
       <Select
         value={category}
         onValueChange={(val) => {
           setCategory(val);
-          applyCategory(val);
+          updateParams({ category: val });
         }}
-        defaultValue="all"
       >
-        <SelectTrigger className="w-full sm:w-[180px] h-10">
+        <SelectTrigger className="w-full sm:w-[180px] h-10" aria-label="Filter events by category">
           <SelectValue placeholder="Category" />
         </SelectTrigger>
         <SelectContent>

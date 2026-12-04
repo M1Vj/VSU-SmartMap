@@ -32,6 +32,26 @@ test("ChatFeedback renders accessible compact controls without exposing credenti
   ]);
 });
 
+test("ChatFeedback disables controls and notes offline status when disabled", () => {
+  const markup = renderToStaticMarkup(
+    createElement(ChatFeedback, { credentials, disabled: true }),
+  );
+
+  assert.match(markup, /aria-label="Helpful response"[^>]*disabled=""/);
+  assert.match(markup, /aria-label="Not helpful response"[^>]*disabled=""/);
+  assert.match(markup, />Offline</);
+});
+
+test("ChatFeedback uses active styling, mobile-safe textarea sizing, and online/offline listeners", async () => {
+  const source = await readFile(new URL("./chat-feedback.tsx", import.meta.url), "utf8");
+  assert.match(source, /bg-primary\/15 text-primary/);
+  assert.match(source, /bg-destructive\/15 text-destructive/);
+  assert.match(source, /border-primary bg-primary text-primary-foreground/);
+  assert.match(source, /text-base sm:text-xs/);
+  assert.match(source, /window\.addEventListener\("online"/);
+  assert.match(source, /window\.addEventListener\("offline"/);
+});
+
 test("submitChatFeedback posts only bounded feedback fields and credentials", async () => {
   let request: { url: string; init?: RequestInit } | undefined;
   const fetcher: typeof fetch = async (url, init) => {

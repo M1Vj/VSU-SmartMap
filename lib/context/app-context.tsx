@@ -18,6 +18,11 @@ import { FACILITY_CATEGORY_META } from "@/lib/constants/facilities";
 import { useMapStyle } from "@/lib/context/map-style-context";
 import { createFacilityNavigationRequest } from "@/lib/navigation/facility-navigation";
 import {
+  readLocalStorage,
+  removeLocalStorage,
+  writeLocalStorage,
+} from "@/lib/storage/safe-local-storage";
+import {
   DEFAULT_VISIBLE_STUDENT_DESTINATIONS,
   readVisibleStudentDestinationsFromProvider,
   resetVisibleStudentDestinations,
@@ -86,17 +91,17 @@ function isLegacyDefaultSelection(categories: readonly string[]): boolean {
 // deliberately picked exactly those two categories is reset, which is the one
 // case the stored data genuinely cannot tell apart.
 function migrateLegacyCategoryFilters(): void {
-  const legacy = localStorage.getItem(LEGACY_CATEGORY_FILTER_STORAGE_KEY);
+  const legacy = readLocalStorage(LEGACY_CATEGORY_FILTER_STORAGE_KEY);
   if (!legacy) return;
 
-  localStorage.removeItem(LEGACY_CATEGORY_FILTER_STORAGE_KEY);
-  if (localStorage.getItem(CATEGORY_FILTER_STORAGE_KEY)) return;
+  removeLocalStorage(LEGACY_CATEGORY_FILTER_STORAGE_KEY);
+  if (readLocalStorage(CATEGORY_FILTER_STORAGE_KEY)) return;
 
   try {
     const parsed: unknown = JSON.parse(legacy);
     if (!Array.isArray(parsed) || !parsed.every(isValidCategory)) return;
     if (parsed.length === 0 || isLegacyDefaultSelection(parsed)) return;
-    localStorage.setItem(CATEGORY_FILTER_STORAGE_KEY, JSON.stringify(parsed));
+    writeLocalStorage(CATEGORY_FILTER_STORAGE_KEY, JSON.stringify(parsed));
   } catch {
     // Unparseable legacy value; the new default applies.
   }
@@ -106,31 +111,60 @@ function isValidCategory(value: string | null): value is FacilityCategory {
   return value !== null && VALID_CATEGORIES.includes(value as FacilityCategory);
 }
 
+export function isFacilityFilterRoute(pathname: string | null | undefined): boolean {
+  return pathname === "/" || pathname === "/directory";
+}
+
+export function resolveInitialSelectedCategories(
+  pathname: string | null | undefined,
+  urlCategory: string | null,
+): FacilityCategory[] {
+  if (isFacilityFilterRoute(pathname) && urlCategory) {
+    return urlCategory.split(",").filter(isValidCategory);
+  }
+  // Default to every category so a first-time visitor sees the whole campus
+  return [...VALID_CATEGORIES];
+}
+
+export function resolveFacilityQueryHydration(input: {
+  pathname: string | null | undefined;
+  urlQuery: string;
+  lastSyncedSearch: string;
+}): string | null {
+  if (!isFacilityFilterRoute(input.pathname)) return null;
+  const trimmedUrlQuery = input.urlQuery.trim();
+  if (trimmedUrlQuery === input.lastSyncedSearch.trim()) return null;
+  return input.urlQuery;
+}
+
+export function shouldTriggerTabNavigation(
+  currentPathname: string,
+  targetRoute: string,
+): boolean {
+  return targetRoute !== currentPathname;
+}
+
 export function AppProvider({ children }: { children: ReactNode }) {
   const searchParams = useSearchParams();
   const router = useRouter();
   const pathname = usePathname();
   const { mapStyle, setMapStyle } = useMapStyle();
 
-  const lastSyncedFacilityId = useRef<string | null>(null);
-  const lastSyncedCategory = useRef<FacilityCategory[]>([]);
-  const lastSyncedSearch = useRef<string>("");
+  const isFacilityRoute = isFacilityFilterRoute(pathname);
+  const initialSearch = isFacilityRoute ? (searchParams.get("q") ?? "") : "";
+  const initialFacilityId = isFacilityRoute ? (searchParams.get("facility") ?? null) : null;
+
+  // Initialize from URL only on Map/Directory (never let /events?category=... clobber map filters)
+  const [selectedCategories, setSelectedCategories] = useState<FacilityCategory[]>(() =>
+    resolveInitialSelectedCategories(pathname, searchParams.get("category")),
+  );
+
+  const lastSyncedFacilityId = useRef<string | null>(initialFacilityId);
+  const lastSyncedCategory = useRef<FacilityCategory[]>(selectedCategories);
+  const lastSyncedSearch = useRef<string>(initialSearch.trim());
   const isUserClosing = useRef(false);
   const isNavigating = useRef(false);
-  const lastObservedSearchParams = useRef<string | null>(null);
-
-  const initialSearch = searchParams.get("q") ?? "";
-  const initialFacilityId = searchParams.get("facility") ?? null;
-
-  // Initialize from URL only (not localStorage to avoid hydration mismatch)
-  const [selectedCategories, setSelectedCategories] = useState<FacilityCategory[]>(() => {
-    const urlCategory = searchParams.get("category");
-    if (urlCategory) {
-      return urlCategory.split(",").filter(isValidCategory);
-    }
-    // Default to every category so a first-time visitor sees the whole campus
-    return [...VALID_CATEGORIES];
-  });
+  const lastObservedLocation = useRef<string | null>(`${pathname}?${searchParams.toString()}`);
 
   // Track if initial hydration from localStorage is complete
   const [isHydrated, setIsHydrated] = useState(false);
@@ -158,8 +192,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
       setStudentNavigationHydrated(true);
     }
 
-    // Only hydrate from localStorage if there's no URL category param on initial load
-    const urlCategory = new URLSearchParams(window.location.search).get("category");
+    // Only treat ?category= as a facility filter on Map or Directory routes
+    const currentPathname = window.location.pathname;
+    const urlCategory = isFacilityFilterRoute(currentPathname)
+      ? new URLSearchParams(window.location.search).get("category")
+      : null;
     if (!urlCategory) {
       // Versioned deliberately. Everyone who used the old build has the former
       // academic+administrative default persisted, and a stored value wins over
@@ -170,7 +207,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       // default, and selections a user actually made. Only the former is worth
       // discarding, so migrate anything else across rather than deleting it.
       migrateLegacyCategoryFilters();
-      const stored = localStorage.getItem(CATEGORY_FILTER_STORAGE_KEY);
+      const stored = readLocalStorage(CATEGORY_FILTER_STORAGE_KEY);
       if (stored) {
         try {
           const parsed = JSON.parse(stored);
@@ -183,7 +220,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       }
     }
 
-    const savedMode = localStorage.getItem("default-transport-mode");
+    const savedMode = readLocalStorage("default-transport-mode");
     if (savedMode) {
       setDefaultTransportModeState(savedMode as TransportMode);
     }
@@ -193,13 +230,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   const setDefaultTransportMode = useCallback((mode: TransportMode) => {
     setDefaultTransportModeState(mode);
-    localStorage.setItem("default-transport-mode", mode);
+    writeLocalStorage("default-transport-mode", mode);
   }, []);
 
   // Persist to local storage (only after hydration to avoid overwriting)
   useEffect(() => {
     if (isHydrated) {
-      localStorage.setItem(CATEGORY_FILTER_STORAGE_KEY, JSON.stringify(selectedCategories));
+      writeLocalStorage(CATEGORY_FILTER_STORAGE_KEY, JSON.stringify(selectedCategories));
     }
   }, [selectedCategories, isHydrated]);
 
@@ -210,12 +247,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
       visibleStudentDestinations,
     );
   }, [visibleStudentDestinations, isHydrated]);
-
-  useEffect(() => {
-    lastSyncedFacilityId.current = initialFacilityId;
-    lastSyncedCategory.current = selectedCategories; // sync initial state
-    lastSyncedSearch.current = initialSearch;
-  }, [initialFacilityId, initialSearch, selectedCategories]); // Added selectedCategories
 
   useEffect(() => {
     const timer = setTimeout(() => setDebouncedQuery(searchQuery), DEBOUNCE_MS);
@@ -251,12 +282,48 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, [pathname]);
 
   useEffect(() => {
+    if (isNavigating.current) return;
+
+    const nextSearchParams = searchParams.toString();
+    const nextLocation = `${pathname}?${nextSearchParams}`;
+    if (lastObservedLocation.current === nextLocation) return;
+    lastObservedLocation.current = nextLocation;
+
+    if (!isFacilityFilterRoute(pathname)) return;
+
+    const hydratedQuery = resolveFacilityQueryHydration({
+      pathname,
+      urlQuery: searchParams.get("q") ?? "",
+      lastSyncedSearch: lastSyncedSearch.current,
+    });
+    if (hydratedQuery !== null) {
+      setSearchQuery(hydratedQuery);
+      setDebouncedQuery(hydratedQuery);
+      lastSyncedSearch.current = hydratedQuery.trim();
+    }
+
+    const urlFacilityId = searchParams.get("facility");
+
+    if (isUserClosing.current) return;
+
+    const selectedId = selectedFacility?.id ?? null;
+    const currentId = selectedId ?? pendingFacilityId ?? null;
+
+    if (urlFacilityId && urlFacilityId !== currentId) {
+      setPendingFacilityId(urlFacilityId);
+      if (selectedId !== urlFacilityId) {
+        setSelectedFacility(null);
+      }
+      lastSyncedFacilityId.current = urlFacilityId;
+    }
+  }, [pathname, pendingFacilityId, searchParams, selectedFacility]);
+
+  useEffect(() => {
     if (isNavigating.current) {
       return;
     }
 
-    const shouldSync = pathname === "/" || pathname === "/directory";
-    if (!shouldSync) return;
+    if (!isFacilityFilterRoute(pathname)) return;
 
     const handler = setTimeout(() => {
       const params = new URLSearchParams(searchParams.toString());
@@ -280,6 +347,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         params.set("facility", currentFacilityId);
       } else {
         params.delete("facility");
+        params.delete("room");
       }
 
       const nextQueryString = params.toString();
@@ -299,29 +367,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
     return () => clearTimeout(handler);
   }, [debouncedQuery, selectedCategories, currentFacilityId, pathname, router, searchParams]);
-
-  useEffect(() => {
-    if (isNavigating.current) return;
-
-    const nextSearchParams = searchParams.toString();
-    if (lastObservedSearchParams.current === nextSearchParams) return;
-    lastObservedSearchParams.current = nextSearchParams;
-
-    const urlFacilityId = searchParams.get("facility");
-
-    if (isUserClosing.current) return;
-
-    const selectedId = selectedFacility?.id ?? null;
-    const currentId = selectedId ?? pendingFacilityId ?? null;
-
-    if (urlFacilityId && urlFacilityId !== currentId) {
-      setPendingFacilityId(urlFacilityId);
-      if (selectedId !== urlFacilityId) {
-        setSelectedFacility(null);
-      }
-      lastSyncedFacilityId.current = urlFacilityId;
-    }
-  }, [pendingFacilityId, searchParams, selectedFacility]);
 
   useEffect(() => {
     setActiveTabState(studentDestinationForPath(pathname));
@@ -350,7 +395,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       setFacilitySheetOpen(true);
       setSelectedCategories((prev) => (prev.includes(facility.category) ? prev : [...prev, facility.category]));
     }
-  }, [pendingFacilityId, selectedFacility?.id]);
+  }, [pendingFacilityId, selectedFacility?.id, setSelectedCategories]);
 
   const toggleCategory = useCallback((category: FacilityCategory) => {
     setSelectedCategories((prev) => {
@@ -359,12 +404,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
       }
       return [...prev, category];
     });
-  }, []);
+  }, [setSelectedCategories]);
 
   const clearFilters = useCallback(() => {
     setSearchQuery("");
     setSelectedCategories([...VALID_CATEGORIES]);
-  }, []);
+  }, [setSelectedCategories]);
 
   const toggleStudentDestination = useCallback((destination: StudentDestinationId) => {
     setVisibleStudentDestinations((current) =>
@@ -392,27 +437,44 @@ export function AppProvider({ children }: { children: ReactNode }) {
     );
     setActiveTabState("map");
 
+    if (!shouldTriggerTabNavigation(pathname, request.route)) {
+      return;
+    }
+
     isNavigating.current = true;
     navigationTargetRef.current = request.route;
     startNavigationProgress();
     router.push(request.route, { scroll: false });
-  }, [router]);
+  }, [pathname, router, setSelectedCategories]);
 
   const setActiveTab = useCallback((
     tab: AppState["activeTab"],
     options?: { clearSelection?: boolean; selectFacilityAfter?: Facility }
   ) => {
+    const targetRoute = studentDestinationRoute(tab);
+
+    if (!shouldTriggerTabNavigation(pathname, targetRoute)) {
+      if (options?.clearSelection) {
+        setSelectedFacility(null);
+        setPendingFacilityId(null);
+      }
+      if (options?.selectFacilityAfter) {
+        setSelectedFacility(options.selectFacilityAfter);
+        setPendingFacilityId(options.selectFacilityAfter.id);
+      }
+      setActiveTabState(tab);
+      return;
+    }
+
     if (options?.clearSelection) {
       setSelectedFacility(null);
       setPendingFacilityId(null);
     }
 
-    const targetRoute = studentDestinationRoute(tab);
-
     const params = new URLSearchParams();
     // Only map/directory use facility search + category filters.
     // Keeping these params on other tabs causes collisions (e.g. Events has its own `category`).
-    const shouldIncludeFacilityFilters = targetRoute === "/" || targetRoute === "/directory";
+    const shouldIncludeFacilityFilters = isFacilityFilterRoute(targetRoute);
     if (shouldIncludeFacilityFilters) {
       if (debouncedQuery.trim()) {
         params.set("q", debouncedQuery.trim());
@@ -444,7 +506,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     setActiveTabState(tab);
     startNavigationProgress();
     router.push(fullUrl, { scroll: false });
-  }, [router, debouncedQuery, selectedCategories, selectedFacility?.id, pendingFacilityId]);
+  }, [pathname, router, debouncedQuery, selectedCategories, selectedFacility?.id, pendingFacilityId]);
 
   const value = useMemo<AppContextValue>(() => ({
     selectedFacility,

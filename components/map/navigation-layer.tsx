@@ -1,13 +1,14 @@
 "use client";
 
-import { useEffect, useMemo } from "react";
-import { CircleMarker, Polyline } from "@/components/map/leaflet-react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { CircleMarker, Polyline, useMap } from "@/components/map/leaflet-react";
 import { toast } from "sonner";
-import type { LatLng, PathOptions } from "leaflet";
+import L, { type LatLng, type PathOptions } from "leaflet";
 import { getDistance, isNodeClosed, calculateTime } from "@/lib/pathfinding/astar";
 import { getExternalPath } from "@/lib/pathfinding/external";
 import {
   findClosestTransitionGate,
+  findTransitionGates,
   isPointInsideRoutingBoundary,
   mergePathsAtTransitionGate,
 } from "@/lib/pathfinding/transition-gates";
@@ -25,6 +26,8 @@ import {
 } from "@/lib/pathfinding/route-engine";
 import type { NavigationOrigin, NavigationPoint } from "@/lib/map/map-runtime";
 
+const useIsomorphicLayoutEffect = typeof window === "undefined" ? useEffect : useLayoutEffect;
+
 export interface NavigationRequestMetadata {
   destinationId: string | undefined;
   origin: NavigationOrigin;
@@ -32,6 +35,18 @@ export interface NavigationRequestMetadata {
   start: NavigationPoint | null;
   end: NavigationPoint | null;
 }
+
+export interface NavigationRouteInsights {
+  alternateRoute: PathResult | null;
+  detourAroundClosure: boolean;
+  closureReasons: string[];
+}
+
+const EMPTY_INSIGHTS: NavigationRouteInsights = {
+  alternateRoute: null,
+  detourAroundClosure: false,
+  closureReasons: [],
+};
 
 interface NavigationLayerProps {
   startPoint: LatLng | null;
@@ -51,7 +66,10 @@ interface NavigationLayerProps {
   onRouteCommitted?: (route: PathResult, requestId: number, metadata: NavigationRequestMetadata) => void;
   onRouteFailed?: (message: string, requestId: number) => void;
   onRouteRequestStarted?: (requestId: number, metadata: NavigationRequestMetadata) => void;
+  onRouteInsightsChange?: (insights: NavigationRouteInsights) => void;
   committedRoute?: PathResult | null;
+  alternateRoute?: PathResult | null;
+  onSelectAlternateRoute?: () => void;
   navigationOrigin?: NavigationOrigin | null;
   reuseCommittedRoute?: boolean;
 }
@@ -61,6 +79,13 @@ const ROUTE_PATH_OPTIONS: PathOptions = {
   weight: 5,
   opacity: 0.9,
   className: "map-route-line",
+};
+const ALTERNATE_ROUTE_PATH_OPTIONS: PathOptions = {
+  color: "#64748b",
+  weight: 4,
+  opacity: 0.6,
+  dashArray: "8, 8",
+  className: "map-route-alternate",
 };
 const ROUTE_START_PATH_OPTIONS: PathOptions = {
   color: "green",
@@ -93,25 +118,80 @@ export function NavigationLayer({
   onRouteCommitted,
   onRouteFailed,
   onRouteRequestStarted,
+  onRouteInsightsChange,
   committedRoute = null,
+  alternateRoute = null,
+  onSelectAlternateRoute,
   navigationOrigin = null,
   reuseCommittedRoute = false,
 }: NavigationLayerProps) {
+  const map = useMap();
   const routeEngine = useMemo(() => createRouteEngine(), []);
+  const routeInsightsByResultRef = useRef(new WeakMap<PathResult, NavigationRouteInsights>());
+  const lastFittedSessionIdRef = useRef<number | null>(null);
+
+  const startLat = startPoint?.lat ?? null;
+  const startLng = startPoint?.lng ?? null;
+  const endLat = endPoint?.lat ?? null;
+  const endLng = endPoint?.lng ?? null;
+
   const requestMetadata = useMemo<NavigationRequestMetadata>(() => ({
     destinationId,
     origin: navigationOrigin ?? (waitingForUserLocation ? "live" : "manual"),
     mode,
-    start: startPoint ? { lat: startPoint.lat, lng: startPoint.lng } : null,
-    end: endPoint ? { lat: endPoint.lat, lng: endPoint.lng } : null,
-  }), [destinationId, endPoint, mode, navigationOrigin, startPoint, waitingForUserLocation]);
-  const coordinator = useMemo(
+    start: startLat !== null && startLng !== null ? { lat: startLat, lng: startLng } : null,
+    end: endLat !== null && endLng !== null ? { lat: endLat, lng: endLng } : null,
+  }), [destinationId, endLat, endLng, mode, navigationOrigin, startLat, startLng, waitingForUserLocation]);
+
+  const requestMetadataRef = useRef(requestMetadata);
+  const callbacksRef = useRef({
+    onRouteCommitted,
+    onRouteFailed,
+    onRouteRequestStarted,
+    onRouteInsightsChange,
+    onSelectAlternateRoute,
+    hasRouteFoundAnnouncement,
+    claimRouteFoundAnnouncement,
+    registerRouteFoundAnnouncement,
+    releaseRouteFoundAnnouncement,
+  });
+
+  useIsomorphicLayoutEffect(() => {
+    requestMetadataRef.current = requestMetadata;
+    callbacksRef.current = {
+      onRouteCommitted,
+      onRouteFailed,
+      onRouteRequestStarted,
+      onRouteInsightsChange,
+      onSelectAlternateRoute,
+      hasRouteFoundAnnouncement,
+      claimRouteFoundAnnouncement,
+      registerRouteFoundAnnouncement,
+      releaseRouteFoundAnnouncement,
+    };
+  }, [
+    requestMetadata,
+    onRouteCommitted,
+    onRouteFailed,
+    onRouteRequestStarted,
+    onRouteInsightsChange,
+    onSelectAlternateRoute,
+    hasRouteFoundAnnouncement,
+    claimRouteFoundAnnouncement,
+    registerRouteFoundAnnouncement,
+    releaseRouteFoundAnnouncement,
+  ]);
+
+  /* eslint-disable react-hooks/refs -- stable coordinator callbacks intentionally read latest refs outside render. */
+  const [coordinator] = useState(
     () =>
       createRouteRequestCoordinator<PathResult>({
         clear: () => undefined,
         publish: (result, requestId) => {
           if (requestId !== undefined) {
-            onRouteCommitted?.(result, requestId, requestMetadata);
+            const insights = routeInsightsByResultRef.current.get(result) ?? EMPTY_INSIGHTS;
+            callbacksRef.current.onRouteInsightsChange?.(insights);
+            callbacksRef.current.onRouteCommitted?.(result, requestId, requestMetadataRef.current);
           }
         },
         loading: (message, id) => toast.loading(message, { id }),
@@ -124,20 +204,15 @@ export function NavigationLayer({
           const message = error instanceof Error ? error.message : "No route found. External routing may be unavailable.";
           console.error("NavigationLayer: Process error", error);
           if (requestId !== undefined) {
-            onRouteFailed?.(message, requestId);
+            callbacksRef.current.onRouteFailed?.(message, requestId);
           }
         },
         requestStarted: (requestId) => {
-          onRouteRequestStarted?.(requestId, requestMetadata);
+          callbacksRef.current.onRouteRequestStarted?.(requestId, requestMetadataRef.current);
         },
       }),
-    [
-      requestMetadata,
-      onRouteCommitted,
-      onRouteFailed,
-      onRouteRequestStarted,
-    ],
   );
+  /* eslint-enable react-hooks/refs */
 
   useEffect(() => {
     routeEngine.setGraph(nodes, edges);
@@ -149,14 +224,15 @@ export function NavigationLayer({
     }
 
     const isSuccessAnnounced =
-      navigationSessionId === undefined || !hasRouteFoundAnnouncement
+      navigationSessionId === undefined
         ? undefined
-        : () => hasRouteFoundAnnouncement(navigationSessionId);
+        : () => callbacksRef.current.hasRouteFoundAnnouncement?.(navigationSessionId) === true;
 
     if (waitingForUserLocation) {
       return coordinator.start({
         loadingMessage: "Waiting for user location...",
         sessionId: navigationSessionId,
+        requestId: navigationSessionId,
         isSuccessAnnounced,
       });
     }
@@ -169,12 +245,31 @@ export function NavigationLayer({
       });
     }
 
-    if (!startPoint || !endPoint || !nodes || nodes.length === 0 || !edges || edges.length === 0) {
-      return coordinator.start({ sessionId: navigationSessionId, isSuccessAnnounced });
+    if (
+      startLat === null ||
+      startLng === null ||
+      endLat === null ||
+      endLng === null ||
+      !nodes ||
+      nodes.length === 0 ||
+      !edges ||
+      edges.length === 0
+    ) {
+      return coordinator.start({
+        sessionId: navigationSessionId,
+        requestId: navigationSessionId,
+        isSuccessAnnounced,
+      });
     }
 
     const preparedGraph = routeEngine.getGraph();
-    if (!preparedGraph) return coordinator.start({ sessionId: navigationSessionId, isSuccessAnnounced });
+    if (!preparedGraph) {
+      return coordinator.start({
+        sessionId: navigationSessionId,
+        requestId: navigationSessionId,
+        isSuccessAnnounced,
+      });
+    }
 
     const makeNode = (id: string, point: { lat: number; lng: number }): MapNode => ({
       id,
@@ -189,8 +284,8 @@ export function NavigationLayer({
       const isNavigable = (id: string) => isPreparedNodeNavigable(preparedGraph, id, mode, !isDestination);
 
       if (targetId) {
-        const refLat = isDestination ? (startPoint?.lat ?? lat) : (endPoint?.lat ?? lat);
-        const refLng = isDestination ? (startPoint?.lng ?? lng) : (endPoint?.lng ?? lng);
+        const refLat = isDestination ? startLat : endLat;
+        const refLng = isDestination ? startLng : endLng;
 
         const associatedEntries = (preparedGraph.buildingEntriesById.get(targetId) ?? [])
           .filter((node) => isNavigable(node.id))
@@ -264,25 +359,13 @@ export function NavigationLayer({
       return nearestId;
     };
 
-    const buildInternalRoute = async (
+    const wrapInternalPath = (
+      route: PathResult,
       from: { lat: number; lng: number },
       to: { lat: number; lng: number },
+      endNodeId: string,
       targetId?: string,
-      signal?: AbortSignal,
-    ): Promise<PathResult | null> => {
-      if (signal?.aborted) {
-        throw new DOMException("Route request was cancelled", "AbortError");
-      }
-      const startNodeId = snapToGraph(from.lat, from.lng, false);
-      const endNodeId = snapToGraph(to.lat, to.lng, true, targetId);
-      if (signal?.aborted) {
-        throw new DOMException("Route request was cancelled", "AbortError");
-      }
-      if (!startNodeId || !endNodeId) return null;
-
-      const route = await routeEngine.route({ startNodeId, endNodeId, mode, signal });
-      if (!route) return null;
-
+    ): PathResult => {
       const startNode = makeNode("route-start", from);
       const endNode = makeNode("route-end", to);
       const snappedEndNode = preparedGraph.nodeById.get(endNodeId);
@@ -308,10 +391,50 @@ export function NavigationLayer({
       };
     };
 
+    let latestInsights: NavigationRouteInsights = EMPTY_INSIGHTS;
+
+    const buildInternalRoute = async (
+      from: { lat: number; lng: number },
+      to: { lat: number; lng: number },
+      targetId?: string,
+      signal?: AbortSignal,
+    ): Promise<PathResult | null> => {
+      if (signal?.aborted) {
+        throw new DOMException("Route request was cancelled", "AbortError");
+      }
+      const startNodeId = snapToGraph(from.lat, from.lng, false);
+      const endNodeId = snapToGraph(to.lat, to.lng, true, targetId);
+      if (signal?.aborted) {
+        throw new DOMException("Route request was cancelled", "AbortError");
+      }
+      if (!startNodeId || !endNodeId) return null;
+
+      const analysis = await routeEngine.routeWithAlternatives({ startNodeId, endNodeId, mode, signal });
+      if (!analysis) return null;
+
+      const wrappedPrimary = wrapInternalPath(analysis.primary, from, to, endNodeId, targetId);
+      const bothInside =
+        isPointInsideRoutingBoundary({ lat: startLat, lng: startLng }) &&
+        isPointInsideRoutingBoundary({ lat: endLat, lng: endLng });
+      const wrappedAlternate =
+        bothInside && analysis.alternate
+          ? wrapInternalPath(analysis.alternate, from, to, endNodeId, targetId)
+          : null;
+
+      latestInsights = {
+        alternateRoute: wrappedAlternate,
+        detourAroundClosure: analysis.detourAroundClosure,
+        closureReasons: analysis.closureReasons,
+      };
+
+      return wrappedPrimary;
+    };
+
     const resolveRoute = async (signal: AbortSignal): Promise<PathResult> => {
-      const start = { lat: startPoint.lat, lng: startPoint.lng };
-      const end = { lat: endPoint.lat, lng: endPoint.lng };
-      return resolveNavigationRoute({
+      latestInsights = EMPTY_INSIGHTS;
+      const start = { lat: startLat, lng: startLng };
+      const end = { lat: endLat, lng: endLng };
+      const resolved = await resolveNavigationRoute({
         start,
         end,
         destinationId,
@@ -319,35 +442,104 @@ export function NavigationLayer({
         signal,
         dependencies: {
           isInside: isPointInsideRoutingBoundary,
-          findGate: (outside, inside) => findClosestTransitionGate(outside, inside, nodes),
+          findGate: (outside, inside) =>
+            findClosestTransitionGate(outside, inside, nodes, { edges, mode }),
+          findGates: (outside, inside, direction) =>
+            findTransitionGates(outside, inside, nodes, { edges, mode, direction }),
           buildInternalRoute,
           externalPath: getExternalPath,
           mergeAtGate: mergePathsAtTransitionGate,
           calculateTime,
         },
       });
+      routeInsightsByResultRef.current.set(resolved, latestInsights);
+      return resolved;
     };
 
     return coordinator.start({
       loadingMessage: "Loading route...",
       sessionId: navigationSessionId,
+      requestId: navigationSessionId,
       isSuccessAnnounced,
       shouldAnnounceSuccess:
-        navigationSessionId === undefined || !claimRouteFoundAnnouncement
+        navigationSessionId === undefined
           ? undefined
-          : () => claimRouteFoundAnnouncement(navigationSessionId),
+          : () =>
+              callbacksRef.current.claimRouteFoundAnnouncement
+                ? callbacksRef.current.claimRouteFoundAnnouncement(navigationSessionId)
+                : true,
       onSuccess:
-        navigationSessionId === undefined || !registerRouteFoundAnnouncement
+        navigationSessionId === undefined
           ? undefined
-          : (toastId) => registerRouteFoundAnnouncement(navigationSessionId, toastId),
-      onError: releaseRouteFoundAnnouncement,
+          : (toastId) => callbacksRef.current.registerRouteFoundAnnouncement?.(navigationSessionId, toastId),
+      onError: () => callbacksRef.current.releaseRouteFoundAnnouncement?.(),
       resolve: resolveRoute,
     });
-  }, [startPoint, endPoint, nodes, edges, mode, waitingForUserLocation, acquiringStart, enabled, reuseCommittedRoute, destinationId, navigationSessionId, hasRouteFoundAnnouncement, claimRouteFoundAnnouncement, registerRouteFoundAnnouncement, releaseRouteFoundAnnouncement, coordinator, routeEngine]);
+  }, [
+    startLat,
+    startLng,
+    endLat,
+    endLng,
+    nodes,
+    edges,
+    mode,
+    waitingForUserLocation,
+    acquiringStart,
+    enabled,
+    reuseCommittedRoute,
+    destinationId,
+    navigationSessionId,
+    coordinator,
+    routeEngine,
+  ]);
+
+  // Auto-fit route camera once per newly committed navigation session.
+  useEffect(() => {
+    if (!committedRoute) {
+      lastFittedSessionIdRef.current = null;
+      return;
+    }
+    if (navigationSessionId === undefined || lastFittedSessionIdRef.current === navigationSessionId) {
+      return;
+    }
+    if (committedRoute.path.length < 2) return;
+
+    const bounds = L.latLngBounds(
+      committedRoute.path.map((node) => [node.lat, node.lng] as [number, number]),
+    );
+    if (!bounds.isValid()) return;
+
+    lastFittedSessionIdRef.current = navigationSessionId;
+    const prefersReducedMotion =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+    map.fitBounds(bounds, {
+      paddingTopLeft: [36, 136],
+      paddingBottomRight: [36, 148],
+      maxZoom: 18,
+      animate: !prefersReducedMotion,
+    });
+  }, [committedRoute, map, navigationSessionId]);
 
   const routePositions = useMemo(
     () => committedRoute?.path.map((node) => [node.lat, node.lng] as [number, number]) ?? [],
     [committedRoute?.path],
+  );
+
+  const alternatePositions = useMemo(
+    () => alternateRoute?.path.map((node) => [node.lat, node.lng] as [number, number]) ?? [],
+    [alternateRoute?.path],
+  );
+
+  const alternateEventHandlers = useMemo(
+    () => ({
+      click: () => {
+        callbacksRef.current.onSelectAlternateRoute?.();
+      },
+    }),
+    [],
   );
 
   if (!committedRoute) return null;
@@ -356,6 +548,13 @@ export function NavigationLayer({
 
   return (
     <>
+      {alternatePositions.length >= 2 && (
+        <Polyline
+          positions={alternatePositions}
+          pathOptions={ALTERNATE_ROUTE_PATH_OPTIONS}
+          eventHandlers={alternateEventHandlers}
+        />
+      )}
       <Polyline
         positions={routePositions}
         pathOptions={ROUTE_PATH_OPTIONS}

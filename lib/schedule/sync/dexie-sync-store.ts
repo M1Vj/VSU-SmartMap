@@ -51,13 +51,16 @@ export async function resolveDexieScheduleReview(
         .where("[scope+courseId]")
         .equals([scope, review.courseId])
         .first();
+      const isLocalDeletion =
+        currentMutation?.operation === "delete" ||
+        (currentMutation?.operation !== "upsert" && review.localDeleted === true);
       const selected = choice === "local"
-        ? currentMutation?.operation === "delete"
+        ? isLocalDeletion
           ? undefined
           : currentMutation?.course ?? currentRow?.course ?? review.local
         : review.remote;
       if (choice === "local" && !selected) {
-        if (currentMutation?.operation !== "delete") {
+        if (!isLocalDeletion) {
           throw new Error("Local schedule version is unavailable.");
         }
       }
@@ -131,10 +134,33 @@ export function createDexieScheduleSyncLocalStore(
         remoteCourse = undefined;
       }
     }
+    const isRemoteDeleted = !remote || remote.payload === null;
+    const isLocalDeleted = mutation.operation === "delete";
     if (existing) {
-      if (!remote) return;
+      const localDeleted = isLocalDeleted
+        ? true
+        : mutation.operation === "upsert"
+          ? false
+          : Boolean(existing.localDeleted);
+      const nextLocal = localDeleted
+        ? undefined
+        : mutation.operation === "upsert"
+          ? mutation.course ?? existing.local
+          : existing.local;
+      if (!remote) {
+        await database.schedule_conflicts.put({
+          ...existing,
+          local: nextLocal,
+          localDeleted: localDeleted ? true : undefined,
+          remote: undefined,
+          remoteDeleted: true,
+        });
+        return;
+      }
       await database.schedule_conflicts.put({
         ...existing,
+        local: nextLocal,
+        localDeleted: localDeleted ? true : undefined,
         ...(remoteCourse ? { remote: remoteCourse } : { remote: undefined }),
         remoteDeleted: remote.payload === null,
         serverRevision: remote.revision,
@@ -142,15 +168,15 @@ export function createDexieScheduleSyncLocalStore(
       return;
     }
     const row = await database.schedule_scoped_courses.get(key);
+    const localCourse = isLocalDeleted ? undefined : row?.course ?? mutation.course;
     await database.schedule_conflicts.put({
       key,
       scope,
       courseId: mutation.courseId,
-      ...(row?.course || mutation.course
-        ? { local: row?.course ?? mutation.course }
-        : {}),
+      ...(localCourse ? { local: localCourse } : {}),
+      ...(isLocalDeleted ? { localDeleted: true } : {}),
       ...(remoteCourse ? { remote: remoteCourse } : {}),
-      ...(remote?.payload === null ? { remoteDeleted: true } : {}),
+      ...(isRemoteDeleted ? { remoteDeleted: true } : {}),
       serverRevision: remote?.revision ?? mutation.expectedRevision,
       reviewKind: "conflict",
     });

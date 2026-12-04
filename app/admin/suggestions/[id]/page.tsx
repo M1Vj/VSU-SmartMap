@@ -2,17 +2,17 @@ import { notFound } from "next/navigation";
 import { AdminBreadcrumbs } from "@/components/admin/admin-breadcrumbs";
 import { SuggestionDiffView } from "@/components/admin/suggestions/suggestion-diff-view";
 import { SuggestionRoomDiffView } from "@/components/admin/suggestions/suggestion-room-diff-view";
+import { requireAdminSession } from "@/lib/auth/server";
 import { getFacilityById } from "@/lib/supabase/queries/facilities";
 import { getRoomById } from "@/lib/supabase/queries/rooms";
 import { getSuggestionById } from "@/lib/supabase/queries/suggestions";
-import { getSupabaseAdminClient } from "@/lib/supabase/server-client";
 import { baseFacilitySchema } from "@/lib/validation/facility";
 import { roomSchema } from "@/lib/validation/room";
 import { z } from "zod";
 
 export default async function SuggestionDetailPage(props: { params: Promise<{ id: string }> }) {
+  const { serviceClient: client } = await requireAdminSession();
   const params = await props.params;
-  const { client } = await getSupabaseAdminClient({ requireServiceRole: true });
   const { data: suggestion } = await getSuggestionById(params.id, client);
 
   if (!suggestion) {
@@ -22,19 +22,45 @@ export default async function SuggestionDetailPage(props: { params: Promise<{ id
   const isRoomSuggestion = suggestion.type === "ADD_ROOM" || suggestion.type === "EDIT_ROOM";
   const isFacilitySuggestion = suggestion.type === "ADD_FACILITY" || suggestion.type === "EDIT_FACILITY";
 
+  const payloadObj =
+    suggestion.payload && typeof suggestion.payload === "object"
+      ? (suggestion.payload as Record<string, unknown>)
+      : {};
+  const payloadRoomId =
+    typeof payloadObj.roomId === "string" && payloadObj.roomId.trim()
+      ? payloadObj.roomId.trim()
+      : null;
+  const payloadFacilityId =
+    typeof payloadObj.facilityId === "string" && payloadObj.facilityId.trim()
+      ? payloadObj.facilityId.trim()
+      : null;
+
   const currentFacility =
     suggestion.targetId && suggestion.type === "EDIT_FACILITY"
       ? (await getFacilityById({ id: suggestion.targetId, client })).data ?? null
       : null;
 
-  const targetFacility =
-    suggestion.targetId && isRoomSuggestion
-      ? (await getFacilityById({ id: suggestion.targetId, client })).data ?? null
-      : null;
+  let currentRoom = null;
+  if (suggestion.type === "EDIT_ROOM") {
+    const primaryRoomId = payloadRoomId ?? suggestion.targetId;
+    if (primaryRoomId) {
+      currentRoom = (await getRoomById({ id: primaryRoomId, client })).data ?? null;
+    }
+    if (!currentRoom && payloadRoomId && suggestion.targetId && suggestion.targetId !== payloadRoomId) {
+      currentRoom = (await getRoomById({ id: suggestion.targetId, client })).data ?? null;
+    }
+  }
 
-  const currentRoom =
-    suggestion.type === "EDIT_ROOM" && suggestion.payload && typeof suggestion.payload === "object" && "roomId" in suggestion.payload
-      ? (await getRoomById({ id: suggestion.payload.roomId as string, client })).data ?? null
+  const resolvedFacilityId =
+    suggestion.type === "ADD_ROOM"
+      ? (suggestion.targetId ?? payloadFacilityId)
+      : suggestion.type === "EDIT_ROOM"
+        ? (currentRoom?.facility_id ?? payloadFacilityId ?? (payloadRoomId ? suggestion.targetId : null))
+        : null;
+
+  const targetFacility =
+    resolvedFacilityId && isRoomSuggestion
+      ? (await getFacilityById({ id: resolvedFacilityId, client })).data ?? null
       : null;
 
   if (isRoomSuggestion) {

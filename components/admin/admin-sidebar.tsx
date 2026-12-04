@@ -25,6 +25,13 @@ const NAV_ITEMS = [
   { href: '/info', label: 'Project Info', icon: Info },
 ];
 
+export function isAdminNavItemActive(pathname: string, href: string): boolean {
+  if (href === '/admin') {
+    return pathname === '/admin';
+  }
+  return pathname === href || pathname.startsWith(`${href}/`);
+}
+
 interface AdminSidebarProps {
   open: boolean;
   onClose: () => void;
@@ -48,7 +55,7 @@ function SidebarContent({ pathname, onClose }: { pathname: string; onClose: () =
             priority
           />
           <div className="min-w-0 space-y-0.5">
-            <h1 className="text-lg font-bold tracking-tight">SmartMap</h1>
+            <span className="block text-lg font-bold tracking-tight">SmartMap</span>
             <p className="text-xs font-medium text-muted-foreground">Admin Workspace</p>
           </div>
         </div>
@@ -61,11 +68,12 @@ function SidebarContent({ pathname, onClose }: { pathname: string; onClose: () =
         </div>
         <nav className="space-y-2" aria-label="Admin navigation">
           {NAV_ITEMS.map((item) => {
-            const isActive = pathname === item.href;
+            const isActive = isAdminNavItemActive(pathname, item.href);
             return (
               <Link
                 key={item.href}
                 href={item.href}
+                aria-current={isActive ? 'page' : undefined}
                 onClick={onClose}
                 className={cn(
                   'group flex items-center gap-3 rounded-lg px-4 py-3 text-sm font-medium transition-all duration-200',
@@ -110,15 +118,6 @@ function SidebarContent({ pathname, onClose }: { pathname: string; onClose: () =
             </ToggleGroupItem>
           </ToggleGroup>
         </div>
-        <div className="rounded-lg bg-muted/50 p-4">
-          <div className="flex items-center gap-3">
-            <div className="relative flex h-2.5 w-2.5">
-              <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75"></span>
-              <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-emerald-500"></span>
-            </div>
-            <span className="text-xs font-medium text-muted-foreground">System Operational</span>
-          </div>
-        </div>
       </div>
     </div>
   );
@@ -129,7 +128,7 @@ export function AdminSidebar({ open, onClose }: AdminSidebarProps) {
 
   return (
     <Sheet open={open} onOpenChange={(val) => !val && onClose()}>
-      <SheetContent side="left" className="w-72 p-0 border-r-0 [&>button]:hidden">
+      <SheetContent side="left" className="w-72 p-0 border-r-0 motion-reduce:animate-none">
         <SheetTitle className="px-6 pt-4 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
           Admin Navigation
         </SheetTitle>

@@ -66,7 +66,13 @@ for (const [name, namedExports] of Object.entries({
     }),
   },
   "next/navigation": { useRouter: () => ({ push: noop }) },
-  "lucide-react": { CalendarDays: hidden, Database: hidden, Plus: hidden, Trash2: hidden },
+  "lucide-react": {
+    CalendarDays: hidden,
+    Database: hidden,
+    Plus: hidden,
+    Trash2: hidden,
+    TriangleAlert: hidden,
+  },
   sonner: {
     toast: {
       error: () => { feedback.push("error"); },
@@ -110,6 +116,7 @@ for (const [name, namedExports] of Object.entries({
       onEdit(course: ScheduleCourse): void;
     }) => createElement("button", { onClick: () => onEdit(courses[0]) }, "Edit fixture course"),
   },
+  "./next-class-card": { NextClassCard: hidden },
   "./schedule-week-grid": { ScheduleWeekGrid: hidden },
   "./schedule-transfer-dialog": { ScheduleTransferDialog: hidden },
   "./schedule-account-panel": { ScheduleAccountPanel: hidden },

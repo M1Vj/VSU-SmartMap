@@ -10,7 +10,7 @@ import {
   DialogScaffoldContent,
   DialogScaffoldHeader,
 } from '@/components/ui/dialog-scaffold';
-import { RoomForm } from './room-form';
+import { RoomForm, type RoomFormSubmitValues } from './room-form';
 import { RoomList, type RoomRecord } from './room-list';
 import {
   createRoomAction,
@@ -19,7 +19,6 @@ import {
 } from '@/app/admin/facilities/actions';
 import { uploadRoomImageClient } from '@/lib/supabase/storage-client';
 import { useRouter } from 'next/navigation';
-import type { RoomFormValues } from '@/lib/validation/room';
 import { ConfirmDialog } from './confirm-dialog';
 import { toast } from 'sonner';
 
@@ -29,7 +28,9 @@ interface RoomManagerDialogProps {
   onOpenChange: (open: boolean) => void;
 }
 
-
+type ManagedRoomRecord = RoomRecord & {
+  imageCredit?: string;
+};
 
 type RoomRowLike = {
   id: string;
@@ -39,9 +40,10 @@ type RoomRowLike = {
   floor?: number | null;
   updated_at?: string | null;
   image_url?: string | null;
+  image_credit?: string | null;
 };
 
-const toRoomRecord = (row: RoomRowLike): RoomRecord => ({
+const toRoomRecord = (row: RoomRowLike): ManagedRoomRecord => ({
   id: row.id,
   roomCode: row.room_code,
   name: row.name ?? undefined,
@@ -49,17 +51,19 @@ const toRoomRecord = (row: RoomRowLike): RoomRecord => ({
   floor: row.floor ?? undefined,
   updatedAt: row.updated_at ?? undefined,
   imageUrl: row.image_url ?? undefined,
+  imageCredit: row.image_credit ?? undefined,
 });
 
 export function RoomManagerDialog({ open, facility, onOpenChange }: RoomManagerDialogProps) {
-  const [rooms, setRooms] = useState<RoomRecord[]>([]);
+  const [rooms, setRooms] = useState<ManagedRoomRecord[]>([]);
   const [loading, setLoading] = useState(false);
+  const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [formOpen, setFormOpen] = useState(false);
   const [mode, setMode] = useState<'create' | 'edit'>('create');
-  const [selectedRoom, setSelectedRoom] = useState<RoomRecord | null>(null);
+  const [selectedRoom, setSelectedRoom] = useState<ManagedRoomRecord | null>(null);
   const [isPending, startTransition] = useTransition();
-  const [roomToDelete, setRoomToDelete] = useState<RoomRecord | null>(null);
+  const [roomToDelete, setRoomToDelete] = useState<ManagedRoomRecord | null>(null);
   const [deleteLoading, setDeleteLoading] = useState(false);
   const router = useRouter();
 
@@ -95,65 +99,106 @@ export function RoomManagerDialog({ open, facility, onOpenChange }: RoomManagerD
   };
 
   const handleEdit = (room: RoomRecord) => {
+    const fullRoom = rooms.find((item) => item.id === room.id) ?? room;
     setMode('edit');
-    setSelectedRoom(room);
+    setSelectedRoom(fullRoom);
     setFormOpen(true);
   };
 
-  const syncRoomImage = async (room: RoomRecord | RoomRowLike, file?: File | null, clearImage?: boolean) => {
+  const syncRoomImage = async (
+    room: ManagedRoomRecord,
+    file?: File | null,
+    clearImage?: boolean,
+  ): Promise<ManagedRoomRecord> => {
     if (clearImage && !file) {
-      const result = await updateRoomAction(room.id, { imageUrl: null });
+      const result = await updateRoomAction(room.id, { imageUrl: null, imageCredit: null });
       if (result.error) throw new Error(result.error);
-      return result.data ? toRoomRecord(result.data as RoomRowLike) : { ...room, imageUrl: undefined } as RoomRecord;
+      return result.data
+        ? toRoomRecord(result.data as RoomRowLike)
+        : { ...room, imageUrl: undefined, imageCredit: undefined };
     }
 
-    if (!file) return room as RoomRecord;
+    if (!file) return room;
 
     const upload = await uploadRoomImageClient(facility!.id, room.id, file);
     if (upload.error) throw new Error(upload.error.message);
 
     const publicUrl = upload.data?.publicUrl ?? undefined;
-    const updateResult = await updateRoomAction(room.id, { imageUrl: publicUrl });
+    const updateResult = await updateRoomAction(room.id, {
+      imageUrl: publicUrl,
+      ...(room.imageCredit !== undefined ? { imageCredit: room.imageCredit } : {}),
+    });
     if (updateResult.error) throw new Error(updateResult.error);
 
-    return updateResult.data ? toRoomRecord(updateResult.data) : { ...room, imageUrl: publicUrl } as RoomRecord;
+    return updateResult.data
+      ? toRoomRecord(updateResult.data as RoomRowLike)
+      : { ...room, imageUrl: publicUrl };
   };
 
   const handleRoomSubmit = async (
-    values: RoomFormValues,
+    values: RoomFormSubmitValues,
     options?: { file?: File | null; clearImage?: boolean }
   ) => {
-    if (!facility) return;
+    if (!facility || saving) return;
     setError(null);
+    setSaving(true);
     const file = options?.file ?? null;
     const clearImage = options?.clearImage ?? false;
 
-
-
     try {
       if (mode === 'create') {
-        const result = await createRoomAction({ ...values, facilityId: facility.id });
+        const result = await createRoomAction({
+          ...values,
+          facilityId: facility.id,
+          imageUrl: undefined,
+        });
         if (result.error) {
           setError(result.error);
           toast.error('Failed to create room');
           return;
         }
         if (result.data) {
-          const created = await syncRoomImage(result.data as RoomRowLike, file, clearImage);
-          setRooms((prev) => [...prev, created]);
-          toast.success('Room created successfully');
+          const createdRecord = toRoomRecord(result.data as RoomRowLike);
+          setRooms((prev) => [...prev, createdRecord]);
+
+          try {
+            const withImage = await syncRoomImage(createdRecord, file, clearImage);
+            setRooms((prev) =>
+              prev.map((room) => (room.id === withImage.id ? withImage : room)),
+            );
+            toast.success('Room created successfully');
+          } catch (uploadErr) {
+            // Room is already persisted in DB — switch to edit mode so retrying
+            // updates this room instead of creating a duplicate.
+            setMode('edit');
+            setSelectedRoom(createdRecord);
+            const message =
+              uploadErr instanceof Error ? uploadErr.message : 'Image upload failed.';
+            setError(
+              `Room was created, but image upload failed: ${message}. Save again to update this room.`,
+            );
+            toast.error('Room created, but image upload failed', {
+              description: message,
+            });
+            startTransition(() => router.refresh());
+            return;
+          }
         }
       } else if (selectedRoom) {
+        const updatePayload =
+          clearImage && !file
+            ? { ...values, facilityId: facility.id, imageUrl: null, imageCredit: null }
+            : { ...values, facilityId: facility.id };
 
-        const result = await updateRoomAction(selectedRoom.id, { ...values, facilityId: facility.id });
+        const result = await updateRoomAction(selectedRoom.id, updatePayload);
         if (result.error) {
           setError(result.error);
           toast.error('Failed to update room');
           return;
         }
 
-        let updated = result.data ? toRoomRecord(result.data) : selectedRoom;
-        updated = await syncRoomImage(updated, file, clearImage);
+        let updated = result.data ? toRoomRecord(result.data as RoomRowLike) : selectedRoom;
+        updated = await syncRoomImage(updated, file, false);
 
         setRooms((prev) => prev.map((room) => (room.id === updated.id ? updated : room)));
         toast.success('Room updated successfully');
@@ -165,6 +210,8 @@ export function RoomManagerDialog({ open, facility, onOpenChange }: RoomManagerD
       const message = err instanceof Error ? err.message : 'An unexpected error occurred.';
       setError(message);
       toast.error('Failed to save room');
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -225,7 +272,7 @@ export function RoomManagerDialog({ open, facility, onOpenChange }: RoomManagerD
                   <div className="text-sm text-muted-foreground">
                     Rooms linked to {facility.name}
                   </div>
-                   <Button size="sm" onClick={handleCreate} disabled={isPending} loading={isPending}>
+                   <Button size="sm" onClick={handleCreate} disabled={saving || isPending} loading={isPending}>
                      Add room
                    </Button>
                 </div>
@@ -235,7 +282,7 @@ export function RoomManagerDialog({ open, facility, onOpenChange }: RoomManagerD
                     facilityId={facility.id}
                     facilityCode={facility.code}
                     initialValues={selectedRoom ?? undefined}
-                    submitting={isPending}
+                    submitting={saving || isPending}
                     onSubmit={handleRoomSubmit}
                     onCancel={() => setFormOpen(false)}
                   />
@@ -246,7 +293,7 @@ export function RoomManagerDialog({ open, facility, onOpenChange }: RoomManagerD
                 {loading ? (
                   <p className="text-sm text-muted-foreground">Loading rooms...</p>
                 ) : (
-                  <RoomList rooms={rooms} onEdit={handleEdit} onDelete={handleDelete} disabled={isPending} />
+                  <RoomList rooms={rooms} onEdit={handleEdit} onDelete={handleDelete} disabled={saving || isPending} />
                 )}
               </div>
             )}

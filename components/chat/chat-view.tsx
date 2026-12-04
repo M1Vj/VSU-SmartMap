@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useChat } from "@/hooks/use-chat";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { ChatHeader } from "./chat-header";
@@ -21,64 +21,144 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
-import { Bot, WifiOff } from "lucide-react";
+import { ArrowDown, Bot, WifiOff } from "lucide-react";
 
 type OfflineCachedWindow = Window & {
   __VSU_SMARTMAP_SERVED_FROM_OFFLINE_CACHE__?: boolean;
 };
 
+const NEAR_BOTTOM_THRESHOLD_PX = 96;
+
+export function isViewportNearBottom(metrics: {
+  scrollHeight: number;
+  scrollTop: number;
+  clientHeight: number;
+}): boolean {
+  return (
+    metrics.scrollHeight - metrics.scrollTop - metrics.clientHeight <=
+    NEAR_BOTTOM_THRESHOLD_PX
+  );
+}
+
 export function ChatView() {
   const [showDisclaimer, setShowDisclaimer] = useState(false);
   const [isAppOffline, setIsAppOffline] = useState(false);
-  const { messages, isLoading, sendMessage, clearMessages, retryLastMessage } =
-    useChat({ streaming: true });
+  const [isNearBottom, setIsNearBottom] = useState(true);
+  const {
+    messages,
+    isLoading,
+    sendMessage,
+    stopGeneration,
+    clearMessages,
+    retryLastMessage,
+  } = useChat({ streaming: true });
+  const {
+    remaining,
+    limit,
+    isLimitReached,
+    increment,
+    isInitialized: isLimitInitialized,
+  } = useChatLimit();
+
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const isNearBottomRef = useRef(true);
   const endRef = useRef<HTMLDivElement>(null);
 
-  useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-  }, [messages, isLoading]);
+  const hasMessages = messages.length > 0;
 
   useEffect(() => {
-    const hasSeenDisclaimer = localStorage.getItem("ai-disclaimer-seen");
-    if (!hasSeenDisclaimer) {
-      // Small delay to ensure UI is ready
-      const timer = setTimeout(() => setShowDisclaimer(true), 500);
-      return () => clearTimeout(timer);
+    const viewport = scrollContainerRef.current?.querySelector<HTMLElement>(
+      '[data-slot="scroll-area-viewport"]',
+    );
+    if (!viewport) return;
+
+    const handleScroll = () => {
+      const near = isViewportNearBottom(viewport);
+      isNearBottomRef.current = near;
+      setIsNearBottom(near);
+    };
+
+    handleScroll();
+    viewport.addEventListener("scroll", handleScroll, { passive: true });
+    return () => {
+      viewport.removeEventListener("scroll", handleScroll);
+    };
+  }, [hasMessages]);
+
+  useEffect(() => {
+    if (!hasMessages) {
+      isNearBottomRef.current = true;
+      setIsNearBottom(true);
+      return;
+    }
+    if (isNearBottomRef.current) {
+      endRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+    }
+  }, [messages, isLoading, hasMessages]);
+
+  const handleJumpToLatest = useCallback(() => {
+    isNearBottomRef.current = true;
+    setIsNearBottom(true);
+    endRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+  }, []);
+
+  useEffect(() => {
+    try {
+      const hasSeenDisclaimer = localStorage.getItem("ai-disclaimer-seen");
+      if (!hasSeenDisclaimer) {
+        // Small delay to ensure UI is ready
+        const timer = setTimeout(() => setShowDisclaimer(true), 500);
+        return () => clearTimeout(timer);
+      }
+    } catch {
+      // Ignore storage errors in private browsing mode
     }
   }, []);
 
   useEffect(() => {
     const syncOfflineState = () => {
       const servedFromOfflineCache = Boolean(
-        (window as OfflineCachedWindow).__VSU_SMARTMAP_SERVED_FROM_OFFLINE_CACHE__
+        (window as OfflineCachedWindow).__VSU_SMARTMAP_SERVED_FROM_OFFLINE_CACHE__ ||
+          document.querySelector('meta[name="vsu-offline-cache"]'),
       );
       setIsAppOffline(!navigator.onLine || servedFromOfflineCache);
     };
 
+    const handleOnline = () => {
+      (window as OfflineCachedWindow).__VSU_SMARTMAP_SERVED_FROM_OFFLINE_CACHE__ = false;
+      document.querySelector('meta[name="vsu-offline-cache"]')?.remove();
+      syncOfflineState();
+    };
+
     syncOfflineState();
-    window.addEventListener("online", syncOfflineState);
+    window.addEventListener("online", handleOnline);
     window.addEventListener("offline", syncOfflineState);
 
     return () => {
-      window.removeEventListener("online", syncOfflineState);
+      window.removeEventListener("online", handleOnline);
       window.removeEventListener("offline", syncOfflineState);
     };
   }, []);
 
   const handleDisclaimerConfirm = () => {
-    localStorage.setItem("ai-disclaimer-seen", "true");
+    try {
+      localStorage.setItem("ai-disclaimer-seen", "true");
+    } catch {
+      // Ignore storage errors in private browsing mode
+    }
     setShowDisclaimer(false);
   };
 
-  const hasMessages = messages.length > 0;
-
-  const { remaining, limit, isLimitReached, increment } = useChatLimit();
+  const isSubmitBlocked =
+    !isLimitInitialized || isLoading || isLimitReached || isAppOffline;
 
   const handleSendMessage = async (message: string) => {
-    if (isLimitReached || isAppOffline) return;
+    if (isSubmitBlocked) return;
 
     // Charge the allowance only once an answer has arrived. Incrementing first
     // meant six failed requests locked a student out having answered nothing.
+    isNearBottomRef.current = true;
+    setIsNearBottom(true);
     const answered = await sendMessage(message);
     if (answered) {
       increment();
@@ -88,8 +168,10 @@ export function ChatView() {
   // Retries run through the same accounting, otherwise fail-then-retry would be
   // an unmetered path around the daily limit.
   const handleRetry = async () => {
-    if (isLimitReached || isAppOffline) return;
+    if (isSubmitBlocked) return;
 
+    isNearBottomRef.current = true;
+    setIsNearBottom(true);
     const answered = await retryLastMessage();
     if (answered) {
       increment();
@@ -98,7 +180,11 @@ export function ChatView() {
 
   return (
     <div className="flex h-full flex-col">
-      <ChatHeader onClear={clearMessages} hasMessages={hasMessages} />
+      <ChatHeader
+        onClear={clearMessages}
+        hasMessages={hasMessages}
+        messages={messages}
+      />
 
       {isAppOffline && (
         <div
@@ -113,69 +199,90 @@ export function ChatView() {
         </div>
       )}
 
-      <ScrollArea className="min-h-0 flex-1 overflow-hidden">
-        {!hasMessages ? (
-          <ChatWelcome onSuggestionSelect={handleSendMessage} disabled={isLoading || isAppOffline} />
-        ) : (
-          <div
-            className="space-y-4 p-4"
-            role="log"
-            aria-live="polite"
-            aria-busy={isLoading}
-            aria-label="Chat messages"
+      <div ref={scrollContainerRef} className="relative min-h-0 flex-1 overflow-hidden">
+        <ScrollArea className="h-full overflow-hidden">
+          {!hasMessages ? (
+            <ChatWelcome
+              onSuggestionSelect={handleSendMessage}
+              disabled={isSubmitBlocked}
+            />
+          ) : (
+            <div
+              className="space-y-4 p-4"
+              role="log"
+              aria-live="polite"
+              aria-busy={isLoading}
+              aria-label="Chat messages"
+            >
+              {messages.map((message, index) => {
+                const isLastAssistant =
+                  message.role === "assistant" && index === messages.length - 1;
+
+                return (
+                  <div key={`${message.id}-${index}`} className="space-y-2">
+                    <ChatMessage
+                      message={message}
+                      onRetry={
+                        message.isError && isLastAssistant
+                          ? handleRetry
+                          : undefined
+                      }
+                      onFollowUp={handleSendMessage}
+                      followUpDisabled={isSubmitBlocked}
+                      feedbackDisabled={isAppOffline}
+                    />
+                    {message.facilities && (
+                      <div className="ml-11">
+                        <ChatFacilityCards matches={message.facilities} />
+                      </div>
+                    )}
+                    {message.events && (
+                      <div className="ml-11">
+                        <ChatEventCards events={message.events} />
+                      </div>
+                    )}
+                    {message.boardingHouses && (
+                      <div className="ml-11 flex gap-2 overflow-x-auto pb-1 no-scrollbar">
+                        {message.boardingHouses.map((boardingHouse) => (
+                          <ChatBoardingHouseCard
+                            key={boardingHouse.listingId}
+                            boardingHouse={boardingHouse}
+                          />
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+
+              {isLoading && <TypingIndicator />}
+              <div ref={endRef} />
+            </div>
+          )}
+        </ScrollArea>
+
+        {hasMessages && !isNearBottom && (
+          <Button
+            type="button"
+            size="sm"
+            variant="secondary"
+            onClick={handleJumpToLatest}
+            aria-label="Jump to latest messages"
+            className="absolute bottom-3 left-1/2 z-10 -translate-x-1/2 gap-1.5 rounded-full border shadow-md"
           >
-            {messages.map((message, index) => {
-              const isLastAssistant =
-                message.role === "assistant" && index === messages.length - 1;
-
-              return (
-                <div key={`${message.id}-${index}`} className="space-y-2">
-                  <ChatMessage
-                    message={message}
-                    onRetry={
-                      message.isError && isLastAssistant
-                        ? handleRetry
-                        : undefined
-                    }
-                    onFollowUp={
-                      message.followUp ? () => handleSendMessage(message.followUp!) : undefined
-                    }
-                  />
-                  {message.facilities && (
-                    <div className="ml-11">
-                      <ChatFacilityCards matches={message.facilities} />
-                    </div>
-                  )}
-                  {message.events && (
-                    <div className="ml-11">
-                      <ChatEventCards events={message.events} />
-                    </div>
-                  )}
-                  {message.boardingHouses && (
-                    <div className="ml-11 flex gap-2 overflow-x-auto pb-1">
-                      {message.boardingHouses.map((boardingHouse) => (
-                        <ChatBoardingHouseCard
-                          key={boardingHouse.listingId}
-                          boardingHouse={boardingHouse}
-                        />
-                      ))}
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-
-            {isLoading && <TypingIndicator />}
-            <div ref={endRef} />
-          </div>
+            <ArrowDown className="h-3.5 w-3.5" aria-hidden />
+            Jump to latest
+          </Button>
         )}
-      </ScrollArea>
+      </div>
 
       <ChatInput
         onSubmit={handleSendMessage}
-        disabled={isLoading || isAppOffline}
+        onStop={stopGeneration}
+        isLoading={isLoading}
+        disabled={!isLimitInitialized || isLoading || isAppOffline}
         placeholder={isAppOffline ? "Chat is unavailable offline" : undefined}
-        remaining={remaining}
+        remaining={isLimitInitialized ? remaining : undefined}
         limit={limit}
       />
 
@@ -190,8 +297,11 @@ export function ChatView() {
             </div>
             <DialogDescription className="pt-2">
               This AI assistant uses advanced language models to help you navigate VSU.
-              <br /><br />
-              <strong>Please note:</strong> While we strive for accuracy, the AI may occasionally produce incorrect information. Always verify critical details like building locations or office hours with official university sources.
+              <br />
+              <br />
+              <strong>Please note:</strong> While we strive for accuracy, the AI may
+              occasionally produce incorrect information. Always verify critical details
+              like building locations or office hours with official university sources.
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>

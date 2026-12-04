@@ -3,6 +3,34 @@ import { FACILITY_CATEGORIES } from "@/lib/types/facility";
 import { VALIDATION_LIMITS } from "@/lib/constants";
 import { isPointInsideVsuCampus } from "@/lib/map/vsu-campus-boundary";
 
+export function isSafeHttpUrl(value: string): boolean {
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+export const safeHttpUrlSchema = z.preprocess(
+  (value) => {
+    if (value === undefined) return undefined;
+    if (value === null) return null;
+    if (typeof value === "string") {
+      const trimmed = value.trim();
+      return trimmed === "" ? null : trimmed;
+    }
+    return value;
+  },
+  z
+    .string()
+    .refine(isSafeHttpUrl, {
+      message: "Please enter a valid http:// or https:// URL.",
+    })
+    .nullable()
+    .optional(),
+);
+
 const coordsSchema = z.object({
   lat: z.number().min(-90).max(90),
   lng: z.number().min(-180).max(180),
@@ -37,29 +65,10 @@ export const baseFacilitySchema = z.object({
   description: z.string().max(VALIDATION_LIMITS.facility.description.max).optional().or(z.literal("")),
   category: z.enum(FACILITY_CATEGORIES),
   coordinates: coordsSchema,
-  imageUrl: z.preprocess(
-    (value) => (value === "" || value === null ? null : value),
-    z
-      .string()
-      .refine(
-        (val) =>
-          val.startsWith("http://") ||
-          val.startsWith("https://") ||
-          val.startsWith("/"),
-        { message: "Image URL must be absolute (http/https) or a relative path." }
-      )
-      .nullable()
-      .optional(),
-  ),
+  imageUrl: safeHttpUrlSchema,
   imageCredit: z.string().max(80).optional().or(z.literal("")),
-  website: z.preprocess(
-    (value) => (value === "" || value === null ? null : value),
-    z.string().url({ message: "Please enter a valid URL" }).nullable().optional(),
-  ),
-  facebook: z.preprocess(
-    (value) => (value === "" || value === null ? null : value),
-    z.string().url({ message: "Please enter a valid Facebook URL" }).nullable().optional(),
-  ),
+  website: safeHttpUrlSchema,
+  facebook: safeHttpUrlSchema,
   phone: z.string().max(20).optional().or(z.literal("")),
 });
 

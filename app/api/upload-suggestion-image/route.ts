@@ -5,7 +5,11 @@ import { randomUUID } from "node:crypto";
 import { NextResponse } from "next/server";
 
 import { STORAGE_LIMITS } from "@/lib/constants/storage";
-import { consumeRateLimit, hashRateLimitSubject } from "@/lib/security/rate-limit";
+import {
+  consumeRateLimit,
+  getTrustedClientIp,
+  hashRateLimitSubject,
+} from "@/lib/security/rate-limit";
 import { getSupabaseServiceRoleClient } from "@/lib/supabase/server-client";
 import { verifyTurnstileToken } from "@/lib/turnstile";
 import {
@@ -25,14 +29,6 @@ function jsonError(error: string, status: number, headers?: HeadersInit) {
   return NextResponse.json(
     { error },
     { status, headers: { "cache-control": "no-store", ...headers } },
-  );
-}
-
-function clientIp(request: Request) {
-  return (
-    request.headers.get("x-forwarded-for")?.split(",", 1)[0]?.trim() ||
-    request.headers.get("x-real-ip")?.trim() ||
-    "127.0.0.1"
   );
 }
 
@@ -85,7 +81,8 @@ export async function POST(request: Request) {
     );
     if (!verification.success) return jsonError("Upload verification failed.", 403);
 
-    const ip = clientIp(request);
+    const ip = getTrustedClientIp(request.headers);
+    if (!ip) return jsonError("Unable to accept upload.", 400);
     const ownerHash = hashRateLimitSubject(ip);
     if (!ownerHash) return jsonError("Unable to accept upload.", 400);
 

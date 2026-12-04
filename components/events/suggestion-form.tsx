@@ -7,7 +7,6 @@ import * as z from "zod";
 import { toast } from "sonner";
 import { Loader2, Upload } from "lucide-react";
 import { useRouter } from "next/navigation";
-import { v4 as uuidv4 } from "uuid";
 
 import {
   Form,
@@ -38,21 +37,34 @@ import { STORAGE_LIMITS } from "@/lib/constants/storage";
 
 const MAX_FILE_SIZE = STORAGE_LIMITS.imageInputMaxMB * 1024 * 1024;
 
-const formSchema = z.object({
-  title: z.string().min(2, "Title must be at least 2 characters"),
-  description: z.string().optional(),
-  startTime: z.string().min(1, "Start time is required"),
-  endTime: z.string().min(1, "End time is required"),
-  locationText: z.string().min(1, "Location is required"),
-  category: z.enum(EVENT_CATEGORIES),
-  proofFile: z
-    .custom<FileList>()
-    .refine((files) => files?.length === 1, "Proof image is required")
-    .refine(
-      (files) => files?.[0]?.size <= MAX_FILE_SIZE,
-      `Max file size is ${STORAGE_LIMITS.imageInputMaxMB} MB. Images are converted to WebP before upload.`
-    ),
-});
+const formSchema = z
+  .object({
+    title: z.string().min(2, "Title must be at least 2 characters"),
+    description: z.string().optional(),
+    startTime: z.string().min(1, "Start time is required"),
+    endTime: z.string().min(1, "End time is required"),
+    locationText: z.string().min(1, "Location is required"),
+    locationId: z.string().uuid().optional().nullable(),
+    category: z.enum(EVENT_CATEGORIES),
+    proofFile: z
+      .custom<FileList>()
+      .refine((files) => files?.length === 1, "Proof image is required")
+      .refine(
+        (files) => files?.[0]?.size <= MAX_FILE_SIZE,
+        `Max file size is ${STORAGE_LIMITS.imageInputMaxMB} MB. Images are converted to WebP before upload.`
+      ),
+  })
+  .refine(
+    (values) => {
+      const startMs = Date.parse(values.startTime);
+      const endMs = Date.parse(values.endTime);
+      return !Number.isNaN(startMs) && !Number.isNaN(endMs) && endMs > startMs;
+    },
+    {
+      message: "End time must be after start time",
+      path: ["endTime"],
+    }
+  );
 
 interface SuggestionFormProps {
   onSuccess?: () => void;
@@ -75,9 +87,12 @@ export const SuggestionForm = React.memo(function SuggestionForm({ onSuccess, op
       startTime: "",
       endTime: "",
       locationText: "",
+      locationId: null,
       category: "academic",
     },
   });
+
+  const locationId = form.watch("locationId");
 
   const handleTurnstileVerify = React.useCallback((payload: TurnstileToken) => {
     if (turnstileTokenRef.current?.token === payload.token) return;
@@ -125,7 +140,7 @@ export const SuggestionForm = React.memo(function SuggestionForm({ onSuccess, op
 
     try {
       const file = values.proofFile[0];
-      const tempId = uuidv4();
+      const tempId = crypto.randomUUID();
 
       const uploadResult = await uploadEventProofClient(tempId, file, turnstilePayload);
 
@@ -144,6 +159,7 @@ export const SuggestionForm = React.memo(function SuggestionForm({ onSuccess, op
         startTime: new Date(values.startTime).toISOString(),
         endTime: new Date(values.endTime).toISOString(),
         locationText: values.locationText,
+        locationId: values.locationId ?? null,
         category: values.category,
         uploadId,
       });
@@ -243,7 +259,7 @@ export const SuggestionForm = React.memo(function SuggestionForm({ onSuccess, op
             render={({ field }) => (
               <FormItem>
                 <FormLabel>Category</FormLabel>
-                <Select onValueChange={field.onChange} defaultValue={field.value}>
+                <Select value={field.value} onValueChange={field.onChange}>
                   <FormControl>
                     <SelectTrigger className="h-10">
                       <SelectValue placeholder="Select category" />
@@ -270,9 +286,21 @@ export const SuggestionForm = React.memo(function SuggestionForm({ onSuccess, op
                 <FormLabel>Location</FormLabel>
                 <FormControl>
                   <FacilitySelectorUnified 
-                    value={field.value} 
-                    onSelect={(f) => field.onChange(f.name)}
-                    onCustomEntry={(val) => field.onChange(val)}
+                    value={locationId ?? field.value}
+                    onSelect={(f) => {
+                      field.onChange(f.name);
+                      form.setValue("locationId", f.id, {
+                        shouldDirty: true,
+                        shouldValidate: true,
+                      });
+                    }}
+                    onCustomEntry={(val) => {
+                      field.onChange(val);
+                      form.setValue("locationId", null, {
+                        shouldDirty: true,
+                        shouldValidate: true,
+                      });
+                    }}
                     allowCustom
                     className="h-10"
                   />

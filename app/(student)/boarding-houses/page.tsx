@@ -6,10 +6,14 @@ import dynamic from "next/dynamic";
 import {
   AlertCircle,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  Footprints,
   LayoutGrid,
   List,
   LocateFixed,
   LogIn,
+  RotateCcw,
   ShieldCheck,
   SlidersHorizontal,
 } from "lucide-react";
@@ -17,6 +21,7 @@ import { toast } from "sonner";
 
 import { BoardingHouseCard } from "@/components/boarding-houses/boarding-house-card";
 import { BoardingHouseFiltersPanel } from "@/components/boarding-houses/boarding-house-filters";
+import { CompareTray } from "@/components/boarding-houses/compare-tray";
 import {
   BOARDING_HOUSE_DEFAULT_FILTERS,
   sortBoardingHouseResults,
@@ -25,6 +30,7 @@ import {
 } from "@/lib/boarding-houses/filters";
 import {
   getCachedBoardingHouses,
+  isBoardingHousesCacheStale,
   setCachedBoardingHouses,
 } from "@/lib/cache/boarding-houses-cache";
 import type {
@@ -35,6 +41,22 @@ import {
   getPublicBoardingHouseSummaries,
   keepPublicBoardingHouses,
 } from "@/lib/boarding-houses/public-client";
+import {
+  clearShortlistIds,
+  loadShortlistIds,
+  MAX_COMPARE_LISTINGS,
+  removeShortlistId,
+  safeGetStorageItem,
+  safeSetStorageItem,
+  saveShortlistIds,
+  toggleShortlistId,
+} from "@/lib/boarding-houses/shortlist";
+import {
+  DEFAULT_WALK_PRESET_ID,
+  getWalkPresetById,
+  VSU_WALK_PRESETS,
+  type WalkPresetId,
+} from "@/lib/boarding-houses/walk-presets";
 import {
   Select,
   SelectContent,
@@ -66,7 +88,9 @@ const ReferenceDistancePicker = dynamic(
   },
 );
 
-const MAX_LISTINGS = 60;
+const PAGE_SIZE = 24;
+// Signed Supabase storage URLs expire after 60 minutes; avoid rendering stale cached URLs.
+const SIGNED_URL_CACHE_MAX_AGE_MS = 50 * 60 * 1000;
 const VIEW_MODE_STORAGE_KEY = "boarding-houses-view-mode";
 
 export default function BoardingHousesPage() {
@@ -77,11 +101,13 @@ export default function BoardingHousesPage() {
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
+  const [activePresetId, setActivePresetId] = useState<WalkPresetId | "custom">(
+    DEFAULT_WALK_PRESET_ID,
+  );
   const [reference, setReference] = useState<{ lat: number; lng: number }>({
     lat: VSU_MAIN_GATE.lat,
     lng: VSU_MAIN_GATE.lng,
   });
-  const [isCustomReference, setIsCustomReference] = useState(false);
   const [referenceDialogOpen, setReferenceDialogOpen] = useState(false);
   const [locating, setLocating] = useState(false);
   const [sortOption, setSortOption] =
@@ -93,17 +119,30 @@ export default function BoardingHousesPage() {
   const [estimates, setEstimates] = useState<Map<string, WalkEstimate>>(new Map());
   const [routesLoading, setRoutesLoading] = useState(false);
   const [filtersOpen, setFiltersOpen] = useState(false);
+  const [currentPage, setCurrentPage] = useState(1);
+  const [shortlistIds, setShortlistIds] = useState<string[]>([]);
 
-  const referenceLabel = isCustomReference ? "Your spot" : "Campus gate";
+  const isCustomReference = activePresetId === "custom";
+  const activePreset =
+    activePresetId === "custom" ? null : getWalkPresetById(activePresetId);
+  const referenceLabel = activePreset ? activePreset.shortLabel : "Your spot";
 
   const retry = useCallback(() => {
     setReloadKey((key) => key + 1);
   }, []);
 
+  const selectPreset = useCallback((presetId: WalkPresetId) => {
+    const preset = getWalkPresetById(presetId);
+    if (!preset) return;
+    setActivePresetId(preset.id);
+    setReference({ ...preset.coordinates });
+    setEstimates(new Map());
+  }, []);
+
   const handleReferenceChange = useCallback(
     (point: { lat: number; lng: number }) => {
       setReference(point);
-      setIsCustomReference(true);
+      setActivePresetId("custom");
       setEstimates(new Map());
     },
     [],
@@ -144,22 +183,43 @@ export default function BoardingHousesPage() {
   }, []);
 
   const resetReference = useCallback(() => {
-    setReference({ lat: VSU_MAIN_GATE.lat, lng: VSU_MAIN_GATE.lng });
-    setIsCustomReference(false);
-    setEstimates(new Map());
-  }, []);
+    selectPreset(DEFAULT_WALK_PRESET_ID);
+  }, [selectPreset]);
 
   const resetAll = useCallback(() => {
     setFilters({ ...BOARDING_HOUSE_DEFAULT_FILTERS });
     setMaxWalkMinutes(null);
     setSortOption("nearest");
+    setCurrentPage(1);
     resetReference();
   }, [resetReference]);
 
   useEffect(() => {
-    if (localStorage.getItem(VIEW_MODE_STORAGE_KEY) === "compact") {
+    if (safeGetStorageItem(VIEW_MODE_STORAGE_KEY) === "compact") {
       setViewMode("compact");
     }
+    setShortlistIds(loadShortlistIds());
+  }, []);
+
+  const handleToggleShortlist = useCallback((listingId: string) => {
+    setShortlistIds((prev) => {
+      const result = toggleShortlistId(prev, listingId, MAX_COMPARE_LISTINGS);
+      if (result.reachedLimit) {
+        toast.info(
+          `You can compare up to ${MAX_COMPARE_LISTINGS} boarding houses at once. Remove one to add another.`,
+        );
+        return prev;
+      }
+      return saveShortlistIds(result.ids);
+    });
+  }, []);
+
+  const handleRemoveShortlist = useCallback((listingId: string) => {
+    setShortlistIds((prev) => saveShortlistIds(removeShortlistId(prev, listingId)));
+  }, []);
+
+  const handleClearShortlist = useCallback(() => {
+    setShortlistIds(clearShortlistIds());
   }, []);
 
   useEffect(() => {
@@ -169,9 +229,16 @@ export default function BoardingHousesPage() {
       setIsLoading(true);
       setError(null);
 
-      const cached = await getCachedBoardingHouses();
-      if (!ignore && cached?.length) {
-        setListings(keepPublicBoardingHouses(cached).slice(0, MAX_LISTINGS));
+      const [cached, cacheStale] = await Promise.all([
+        getCachedBoardingHouses(),
+        isBoardingHousesCacheStale(SIGNED_URL_CACHE_MAX_AGE_MS),
+      ]);
+
+      // Only hydrate immediately with cached signed URLs when the IDB cache is fresh.
+      const freshCached =
+        !cacheStale && cached?.length ? keepPublicBoardingHouses(cached) : null;
+      if (!ignore && freshCached?.length) {
+        setListings(freshCached);
         setIsLoading(false);
       }
 
@@ -179,15 +246,22 @@ export default function BoardingHousesPage() {
         const data = await getPublicBoardingHouseSummaries();
         if (ignore) return;
 
-        const visible = keepPublicBoardingHouses(data).slice(0, MAX_LISTINGS);
+        // Keep ALL public listings in memory so filtering runs across the entire set
+        // before pagination slices the active page.
+        const visible = keepPublicBoardingHouses(data);
         setListings(visible);
         setError(null);
         void setCachedBoardingHouses(data);
       } catch {
         if (ignore) return;
-        // Keep any cached listings visible on outage; only block the page with
-        // an error when there is nothing usable to show.
-        if (!cached?.length) {
+        // On offline/network failure, fall back to cached data (stripping expired
+        // signed thumbnail URLs if stale so broken images don't flash).
+        if (cached?.length) {
+          const fallback = keepPublicBoardingHouses(cached).map((item) =>
+            cacheStale ? { ...item, thumbnailUrl: null } : item,
+          );
+          setListings(fallback);
+        } else {
           setError(
             "Unable to load boarding houses right now. Please try again.",
           );
@@ -208,6 +282,11 @@ export default function BoardingHousesPage() {
     [filters, listings],
   );
 
+  // Reset pagination whenever active filters, walk ceiling, or sort order change.
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [filters, maxWalkMinutes, sortOption, reference]);
+
   // Resolve real walking routes (reference -> each listing) using the same live
   // router as map navigation, with bounded concurrency and progressive updates.
   // Cached per coordinate pair, so a filter change or returning to a reference
@@ -226,10 +305,6 @@ export default function BoardingHousesPage() {
       coordinates: listing.coordinates,
     }));
 
-    // Debounce so typing in the filters (which re-keys filteredListings) does not
-    // fire a routing sweep per keystroke. Concurrency + request spacing are
-    // handled by the shared scheduler in route-distance; cleanup aborts the
-    // in-flight fetches so superseded runs release the rate budget.
     const debounce = setTimeout(() => {
       setRoutesLoading(true);
       void Promise.all(
@@ -252,7 +327,6 @@ export default function BoardingHousesPage() {
       controller.abort();
       clearTimeout(debounce);
     };
-    // `reference` re-keys on every move; `filteredListings` is the candidate set.
   }, [reference, filteredListings]);
 
   const listingsWithDistance = useMemo(() => {
@@ -276,6 +350,23 @@ export default function BoardingHousesPage() {
     return sortBoardingHouseResults(limited, sortOption);
   }, [filteredListings, estimates, sortOption, maxWalkMinutes]);
 
+  const totalPages = Math.max(1, Math.ceil(listingsWithDistance.length / PAGE_SIZE));
+  const safePage = Math.min(currentPage, totalPages);
+  const paginatedListings = useMemo(() => {
+    const start = (safePage - 1) * PAGE_SIZE;
+    return listingsWithDistance.slice(start, start + PAGE_SIZE);
+  }, [listingsWithDistance, safePage]);
+
+  const shortlistedListings = useMemo(() => {
+    if (shortlistIds.length === 0) return [];
+    const byId = new Map(listings.map((item) => [item.id, item]));
+    return shortlistIds
+      .map((id) => byId.get(id))
+      .filter((item): item is BoardingHouseSummary => Boolean(item));
+  }, [listings, shortlistIds]);
+
+  const shortlistSet = useMemo(() => new Set(shortlistIds), [shortlistIds]);
+
   const mapListings = useMemo(
     () =>
       filteredListings.map((listing) => ({
@@ -288,7 +379,12 @@ export default function BoardingHousesPage() {
 
   return (
     <div className="h-full w-full overflow-y-auto bg-background">
-      <div className="container mx-auto px-4 py-6 pb-28 md:px-6 md:pb-8">
+      <div
+        className={cn(
+          "container mx-auto px-4 py-6 md:px-6",
+          shortlistedListings.length > 0 ? "pb-44 md:pb-28" : "pb-28 md:pb-8",
+        )}
+      >
         <header className="mb-6 overflow-hidden rounded-3xl border bg-card p-5 shadow-sm md:p-7">
           <div className="flex flex-col gap-5 lg:flex-row lg:items-end lg:justify-between">
             <div className="max-w-3xl">
@@ -301,7 +397,7 @@ export default function BoardingHousesPage() {
               </h1>
               <p className="mt-2 max-w-2xl text-sm leading-6 text-muted-foreground md:text-base">
                 Filter by rent, available slots, room type, utilities, Wi-Fi, curfew,
-                and walking time. Own a boarding house? Sign in as an owner to list and manage it.
+                and walking time. Heart up to {MAX_COMPARE_LISTINGS} places to compare move-in costs side-by-side.
               </p>
             </div>
             <Button asChild className="w-full rounded-full sm:w-auto">
@@ -351,11 +447,64 @@ export default function BoardingHousesPage() {
           </div>
 
           <section aria-label="Boarding house results" className="min-w-0">
+            {/* 1-Tap "Walk Time From My College" Presets */}
+            <div className="mb-4 rounded-2xl border bg-card/60 p-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-muted-foreground">
+                  <Footprints className="h-3.5 w-3.5 text-primary" aria-hidden="true" />
+                  Walk time from:
+                </span>
+                <div
+                  className="flex flex-wrap items-center gap-1.5"
+                  role="group"
+                  aria-label="Walk time from VSU college or landmark presets"
+                >
+                  {VSU_WALK_PRESETS.map((preset) => {
+                    const active = activePresetId === preset.id;
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => selectPreset(preset.id)}
+                        title={preset.label}
+                        className={cn(
+                          "rounded-full px-3 py-1 text-xs font-medium transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                          active
+                            ? "bg-primary text-primary-foreground shadow-sm"
+                            : "border bg-background text-muted-foreground hover:border-primary/40 hover:text-foreground",
+                        )}
+                      >
+                        {preset.shortLabel}
+                      </button>
+                    );
+                  })}
+                  <button
+                    type="button"
+                    onClick={() => setReferenceDialogOpen(true)}
+                    className={cn(
+                      "rounded-full px-3 py-1 text-xs font-medium transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                      isCustomReference
+                        ? "bg-primary text-primary-foreground shadow-sm"
+                        : "border border-dashed bg-background text-muted-foreground hover:border-primary/40 hover:text-foreground",
+                    )}
+                  >
+                    {isCustomReference ? "Custom pin" : "Pick on map…"}
+                  </button>
+                </div>
+              </div>
+            </div>
+
             <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
               <p className="text-sm text-muted-foreground">
                 {isLoading
                   ? "Loading listings..."
-                  : `${listingsWithDistance.length} of ${listings.length} listing(s) shown`}
+                  : `${listingsWithDistance.length} of ${listings.length} listing(s) matched`}
+                {!isLoading && totalPages > 1 && (
+                  <span className="ml-1 text-xs">
+                    · page {safePage} of {totalPages}
+                  </span>
+                )}
                 {!isLoading && routesLoading && (
                   <span className="ml-1 text-xs">· calculating walking times…</span>
                 )}
@@ -368,7 +517,7 @@ export default function BoardingHousesPage() {
                     onValueChange={(value) => {
                       if (value !== "comfortable" && value !== "compact") return;
                       setViewMode(value);
-                      localStorage.setItem(VIEW_MODE_STORAGE_KEY, value);
+                      safeSetStorageItem(VIEW_MODE_STORAGE_KEY, value);
                     }}
                     className="rounded-full border bg-background p-0.5"
                     aria-label="Listing view density"
@@ -440,25 +589,64 @@ export default function BoardingHousesPage() {
               </div>
             ) : isLoading ? (
               <BoardingHouseGridSkeleton />
-            ) : listingsWithDistance.length > 0 ? (
-              <div
-                className={
-                  viewMode === "compact"
-                    ? "grid gap-2 xl:grid-cols-2"
-                    : "grid gap-4 sm:grid-cols-2 xl:grid-cols-3"
-                }
-              >
-                {listingsWithDistance.map(({ listing, estimate }) => (
-                  <BoardingHouseCard
-                    key={listing.id}
-                    listing={listing}
-                    walk={estimate}
-                    pending={routesLoading && !estimate}
-                    referenceLabel={referenceLabel.toLowerCase()}
-                    variant={viewMode}
-                  />
-                ))}
-              </div>
+            ) : paginatedListings.length > 0 ? (
+              <>
+                <div
+                  className={
+                    viewMode === "compact"
+                      ? "grid gap-2 xl:grid-cols-2"
+                      : "grid gap-4 sm:grid-cols-2 xl:grid-cols-3"
+                  }
+                >
+                  {paginatedListings.map(({ listing, estimate }) => (
+                    <BoardingHouseCard
+                      key={listing.id}
+                      listing={listing}
+                      walk={estimate}
+                      pending={routesLoading && !estimate}
+                      referenceLabel={referenceLabel}
+                      variant={viewMode}
+                      shortlisted={shortlistSet.has(listing.id)}
+                      onToggleShortlist={handleToggleShortlist}
+                    />
+                  ))}
+                </div>
+
+                {totalPages > 1 && (
+                  <nav
+                    aria-label="Boarding houses pagination"
+                    className="mt-6 flex items-center justify-center gap-3"
+                  >
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="rounded-full"
+                      disabled={safePage <= 1}
+                      onClick={() => setCurrentPage((page) => Math.max(1, page - 1))}
+                    >
+                      <ChevronLeft className="mr-1 h-4 w-4" aria-hidden="true" />
+                      Previous
+                    </Button>
+                    <span className="text-sm tabular-nums text-muted-foreground">
+                      Page {safePage} of {totalPages}
+                    </span>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      className="rounded-full"
+                      disabled={safePage >= totalPages}
+                      onClick={() =>
+                        setCurrentPage((page) => Math.min(totalPages, page + 1))
+                      }
+                    >
+                      Next
+                      <ChevronRight className="ml-1 h-4 w-4" aria-hidden="true" />
+                    </Button>
+                  </nav>
+                )}
+              </>
             ) : (
               <div className="rounded-2xl border bg-card p-8 text-center">
                 <h2 className="text-lg font-semibold">
@@ -467,31 +655,61 @@ export default function BoardingHousesPage() {
                 <p className="mt-2 text-sm text-muted-foreground">
                   Try widening the budget, slots, amenities, or walking-time filters.
                 </p>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="mt-4 rounded-full"
+                  onClick={resetAll}
+                >
+                  <RotateCcw className="mr-2 h-4 w-4" aria-hidden="true" />
+                  Reset filters
+                </Button>
               </div>
             )}
           </section>
         </div>
       </div>
 
+      <CompareTray
+        listings={shortlistedListings}
+        estimates={estimates}
+        referenceLabel={referenceLabel}
+        onRemove={handleRemoveShortlist}
+        onClear={handleClearShortlist}
+      />
+
       <Dialog open={referenceDialogOpen} onOpenChange={setReferenceDialogOpen}>
         <DialogContent className="max-w-xl">
           <DialogHeader>
             <DialogTitle>Reference point</DialogTitle>
             <DialogDescription>
-              Tap the map — or use your location — to set where walking times are
-              measured from. Blue is your point; green dots are boarding houses.
+              Choose a VSU landmark preset, tap the map, or use your location to set
+              where walking times are measured from. Blue is your point; green dots are boarding houses.
             </DialogDescription>
           </DialogHeader>
-          <div className="flex justify-start">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {VSU_WALK_PRESETS.map((preset) => (
+              <Button
+                key={preset.id}
+                type="button"
+                variant={activePresetId === preset.id ? "default" : "outline"}
+                size="sm"
+                className="h-7 rounded-full px-2.5 text-xs"
+                onClick={() => selectPreset(preset.id)}
+              >
+                {preset.shortLabel}
+              </Button>
+            ))}
             <Button
               type="button"
               variant="outline"
               size="sm"
-              className="rounded-full"
+              className="h-7 rounded-full px-2.5 text-xs"
               loading={locating}
               onClick={useMyLocation}
             >
-              <LocateFixed />
+              <LocateFixed className="mr-1 h-3.5 w-3.5" />
               Use my location
             </Button>
           </div>
@@ -508,9 +726,9 @@ export default function BoardingHousesPage() {
               variant="ghost"
               size="sm"
               onClick={resetReference}
-              disabled={!isCustomReference}
+              disabled={activePresetId === DEFAULT_WALK_PRESET_ID}
             >
-              Reset to campus gate
+              Reset to Main Gate
             </Button>
             <Button type="button" size="sm" onClick={() => setReferenceDialogOpen(false)}>
               Done

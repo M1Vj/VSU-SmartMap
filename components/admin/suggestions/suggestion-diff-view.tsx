@@ -182,7 +182,7 @@ export function SuggestionDiffView({ suggestion, payload, currentFacility }: Sug
     values: UnifiedFacilityFormValues,
     options?: { file?: File | null; clearImage?: boolean },
   ) => {
-    let imageUrl = values.imageUrl ?? editedPayload.imageUrl;
+    let imageUrl: string | null | undefined = values.imageUrl ?? editedPayload.imageUrl;
 
     if (options?.file) {
       const tempId = crypto.randomUUID();
@@ -193,7 +193,7 @@ export function SuggestionDiffView({ suggestion, payload, currentFacility }: Sug
       }
       imageUrl = upload.data?.publicUrl ?? imageUrl;
     } else if (options?.clearImage) {
-      imageUrl = undefined;
+      imageUrl = null;
     }
 
     setEditedPayload({ ...values, imageUrl });
@@ -208,7 +208,10 @@ export function SuggestionDiffView({ suggestion, payload, currentFacility }: Sug
     description: editedPayload.description ?? currentFacility?.description,
     category: editedPayload.category ?? currentFacility?.category ?? "landmark",
     coordinates: editedPayload.coordinates ?? currentFacility?.coordinates ?? { lat: 0, lng: 0 },
-    imageUrl: editedPayload.imageUrl ?? currentFacility?.imageUrl,
+    imageUrl:
+      editedPayload.imageUrl === null
+        ? undefined
+        : (editedPayload.imageUrl ?? currentFacility?.imageUrl),
     imageCredit: editedPayload.imageCredit ?? currentFacility?.imageCredit,
     website: editedPayload.website ?? currentFacility?.website,
     facebook: editedPayload.facebook ?? currentFacility?.facebook,

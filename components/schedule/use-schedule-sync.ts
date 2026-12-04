@@ -48,6 +48,21 @@ export function useScheduleSync(input: {
   }, [input.scope, quarantined, state]);
 
   useEffect(() => {
+    if (typeof navigator !== "undefined") {
+      dispatch({ type: navigator.onLine ? "ONLINE" : "OFFLINE" });
+    }
+    if (typeof window === "undefined") return;
+    const handleOnline = () => dispatch({ type: "ONLINE" });
+    const handleOffline = () => dispatch({ type: "OFFLINE" });
+    window.addEventListener("online", handleOnline);
+    window.addEventListener("offline", handleOffline);
+    return () => {
+      window.removeEventListener("online", handleOnline);
+      window.removeEventListener("offline", handleOffline);
+    };
+  }, []);
+
+  useEffect(() => {
     runtime.current?.dispose();
     runtime.current = undefined;
     setReview(undefined);
@@ -138,12 +153,25 @@ export function useScheduleSync(input: {
             accountId,
             generation,
             runToken: result.runToken,
+            pending: result.pending,
             conflicts: result.conflicts + result.quarantined,
           });
         } else if (result.kind === "auth-required") {
-          dispatch({ type: "AUTH_EXPIRED", accountId, generation, runToken: result.runToken });
+          dispatch({
+            type: "AUTH_EXPIRED",
+            accountId,
+            generation,
+            runToken: result.runToken,
+            pending: result.pending,
+          });
         } else if (result.kind === "failed") {
-          dispatch({ type: "FAILED", accountId, generation, runToken: result.runToken });
+          dispatch({
+            type: "FAILED",
+            accountId,
+            generation,
+            runToken: result.runToken,
+            pending: result.pending,
+          });
           void db.schedule_sync_state.update(input.scope, { lastError: "sync-failed" });
         }
       };
@@ -215,6 +243,29 @@ export function useScheduleSync(input: {
 
   const requestSync = useCallback((scope: ScheduleScope) => {
     if (scope === input.scope && scope !== GUEST_SCHEDULE_SCOPE) {
+      const generation = generationRef.current;
+      const accountId = scope.slice(5);
+      void db.schedule_outbox
+        .where("scope")
+        .equals(scope)
+        .count()
+        .then((pending) => {
+          if (
+            generationRef.current !== generation ||
+            scopeRef.current !== scope
+          ) {
+            return;
+          }
+          dispatch({
+            type: "PENDING_COUNT_UPDATED",
+            accountId,
+            generation,
+            pending,
+          });
+        })
+        .catch(() => {
+          // Keep the last visible pending count when local outbox read fails.
+        });
       runtime.current?.requestSync();
     }
   }, [input.scope]);
@@ -274,7 +325,39 @@ export function useScheduleSync(input: {
         generationRef.current !== generation ||
         scopeRef.current !== scope
       ) return;
-      setReview(undefined);
+      try {
+        const [remainingRows, pending] = await Promise.all([
+          db.schedule_conflicts.where("scope").equals(scope).sortBy("key"),
+          db.schedule_outbox.where("scope").equals(scope).count(),
+        ]);
+        if (
+          generationRef.current !== generation ||
+          scopeRef.current !== scope
+        ) return;
+        const remainingQuarantined = remainingRows.filter(
+          (row) => row.reviewKind === "quarantine",
+        ).length;
+        setQuarantined(remainingQuarantined);
+        const accountId =
+          scope === GUEST_SCHEDULE_SCOPE ? undefined : scope.slice(5);
+        if (accountId) {
+          dispatch({
+            type: "REVIEW_COUNTS_UPDATED",
+            accountId,
+            generation,
+            pending,
+            conflicts: remainingRows.length,
+          });
+        }
+        setReview(remainingRows[0]);
+      } catch {
+        if (
+          generationRef.current === generation &&
+          scopeRef.current === scope
+        ) {
+          setReview(undefined);
+        }
+      }
       runtime.current?.requestSync();
     } catch {
       if (

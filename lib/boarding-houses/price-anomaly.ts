@@ -14,7 +14,7 @@ export function isSuspiciouslyCheap(
   if (priceMin === null || priceMin <= 0) return false;
 
   const peers = peerPriceMins.filter(
-    (value): value is number => value !== null && value > 0 && value !== priceMin,
+    (value): value is number => value !== null && value > 0,
   );
   if (peers.length < MIN_PEERS) return false;
 

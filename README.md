@@ -20,16 +20,17 @@ Project policies: [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) ·
 
 ## Overview
 - Interactive map (OpenFreeMap vector + Esri satellite with place/road labels) with category pins rendered individually at every zoom, an accessible anchored selection popup, and a single map runtime that owns navigation state
-- Turn-by-turn walking navigation on a campus path graph, with nearest-gate handoff to real road routing for off-campus starts
-- Boarding houses: owner-submitted, admin-verified off-campus listings with multi-room offerings, photos, amenities/safety checklists, reviews, price-anomaly flagging, routed walk times, and student filters
-- Directory with search/filter and map handoff; campus events calendar
-- Private, offline-first weekly schedule with optional account-owned cross-device sync, conflict warnings, next-class guidance, campus-facility handoff, JSON backup/restore, and ICS export
-- AI chat assistant (Gemini via Google Gen AI SDK) with API-key rotation, model fallback ladder, answer caching, per-IP rate limits, and boarding-house awareness
+- Turn-by-turn walking and driving navigation on an admin-editable campus path graph, with auto-fit route camera, in-HUD walking/driving mode switcher, auto-arrival banner, alternate campus routes, closure detour notices, nearest open-gate handoff (excluding closed gates) to real road routing for off-campus starts, and throttled compass & GPS reroute gating
+- Directory & rooms: ranked search/filter, VSU room-code decoding with `?room=` highlighting, offline `db.rooms` fallback, upcoming events inside facility sheets, and direct map handoff
+- Campus events calendar with `Asia/Manila` formatting, live `"Happening Now"` and countdown badges, timeframe tabs, multi-day end dates, one-click `.ics` export, and direct map navigation
+- Boarding houses & Owner Console: owner-submitted, admin-verified off-campus listings with multi-room offerings, photos, amenities/safety checklists, reviews, price-anomaly flagging, routed walk times, student filters, persistent shortlist, side-by-side comparison tray with move-in cash calculator, 1-tap VSU college walk-time presets, a dedicated Owner Console shell (`app/owner/layout.tsx`) with sign-out & 0–100 listing completeness score, and admin offering/room review
+- Private, offline-first weekly schedule with optional account-owned cross-device sync, isolated `NextClassCard` countdown & 1-tap `"Walk there"`, color-coded interactive week grid, live conflict preview, JSON backup/restore, `.ics` export (120-day default), and `.ics` import
+- AI chat assistant (Gemini via `@google/genai` Google Gen AI SDK) with real key-failure rotation (RPM/RPD cooldowns), model fallback ladder, token usage tracking, answer caching, per-IP rate limits, boarding-house awareness, actionable cards (`Navigate`, `View on Map`, `View Event`, `View Details`), follow-up chips, and Stop/Copy/Export UX
+- Community add/edit suggestions and server-backed bug/route reports (`app/actions/bug-reports.ts`) with Turnstile verification, rate limiting, and admin moderation
 - Interactive per-page guides (spotlight tours) for students, owners, and admins
-- User suggestions (add/edit) with admin review and approval
-- Offline-ready PWA with cached tiles/data and an offline landing page
-- Admin dashboard for facilities/rooms CRUD, boarding-house moderation, navigation graph editing, and AI knowledge management
-- Accessibility-focused (keyboardable tabs, focus rings, ARIA labelling)
+- Offline-ready PWA (`v18` service worker) with split HTML/RSC caches, cached map assets/tiles, update-ready toast, PWA shortcuts, and an offline landing page
+- Admin dashboard for facilities/rooms CRUD, boarding-house moderation, navigation graph editing, bug triage, AI knowledge management, and Chat Ops
+- Accessibility-focused (WCAG AA contrast, keyboardable tabs, focus rings, ARIA labelling)
 
 ## Tech Stack
 - Next.js 16 (App Router, Turbopack), React 19, TypeScript
@@ -151,14 +152,15 @@ through whichever gate minimizes total detour.
 - `npm run build` — production build
 - `npm run start` — serve production build
 - `npm run lint` — ESLint
-- `npm test` — unit tests (node:test via tsx)
+- `npm test` — unit tests across `app/`, `components/`, `hooks/`, `lib/`, and `tools/` (`node:test` via `tsx`)
 - `npm run test:map-e2e` — Playwright map smoke suite against a deployed app (`MAP_E2E_BASE_URL`, fails closed when unset)
-- `npm run qa:rls` — adversarial RLS smoke test against loopback Supabase
-- `npm run eval:chat` — score the saved chat fixtures without calling Gemini
+- `npm run qa:rls` — adversarial boarding-house RLS smoke test against loopback Supabase
+- `npm run qa:rls:schedules` — adversarial student-schedule RLS smoke test against loopback Supabase
+- `npm run eval:chat` — 2-stage offline chat evaluation (12 golden fixtures + 8 production pipeline checks) without calling Gemini
 
 For local chat development, run `npm run dev` and open `/chat` to test the app flow.
-The provider contract tests in `npm test` use synthetic responses and need no Gemini credentials.
-Live answers in the local app still require server-only `GEMINI_API_KEYS`. The standalone Genkit developer UI is no longer used.
+The provider contract tests in `npm test` and the 2-stage `npm run eval:chat` suite use synthetic fixtures and need no Gemini credentials.
+Live answers in the local app still require server-only `GEMINI_API_KEYS`.
 
 ## Project Structure
 - `app/(student)` — student-facing map, schedule, boarding houses, directory, events, chat, info, offline
@@ -170,21 +172,22 @@ Live answers in the local app still require server-only `GEMINI_API_KEYS`. The s
 - `public/sw.js` — custom service worker for offline caching
 
 ## Offline & PWA
-- The service worker caches static assets and OpenFreeMap, CARTO, and Esri map tiles in versioned, size-bounded caches. OpenStreetMap Standard tiles use the browser’s HTTP cache instead of the offline tile cache. API, same-origin auth, exact `*.supabase.co/auth/v1/` project requests, Supabase REST/RPC, and non-GET requests are always network-only.
+- Service Worker `v18` (`public/sw.js`) separates static assets (`vsu-smartmap-v18`), HTML navigations (`vsu-smartmap-html-v18`), and Next.js RSC payloads (`vsu-smartmap-rsc-v18`), and marks cached HTML documents with a CSP-safe `<meta name="vsu-offline-cache" content="1">` tag.
+- OpenFreeMap styles and TileJSON (`/styles/*`, `/planet`) use stale-while-revalidate caching inside a bounded `map-assets-v1` cache, while OpenFreeMap, CARTO, and Esri tiles are stored in a bounded `map-tiles-v2` cache. OpenStreetMap Standard tiles use the browser's HTTP cache instead of the offline tile cache. API, same-origin auth, exact `*.supabase.co/auth/v1/` project requests, Supabase REST/RPC, admin/owner routes, and non-GET requests are never cached offline.
+- Updates are non-disruptive: `next.config.ts` serves `/sw.js` with `Cache-Control: no-cache, no-store, must-revalidate` and `Service-Worker-Allowed: /`, and `components/service-worker-registration.tsx` displays an `"App update ready"` toast that posts `SKIP_WAITING` on user reload.
+- `public/manifest.json` includes installable icons and PWA `shortcuts` for Schedule, Directory, Boarding Houses, and AI Chat; theme color matches brand green.
 - The `/schedule` shell works offline. Personal course payloads remain in account-scoped IndexedDB and are never copied into service-worker Cache Storage.
-- Schedule facility fields use the same ranked name, code, alias, and room search as the campus map and remain cache-first when connectivity is limited.
+- Schedule facility fields and directory room searches use the same ranked name, code, alias, and room search as the campus map, with Dexie `db.facilities` and `db.rooms` offline fallbacks when connectivity is limited.
 - Guest schedules make no schedule network requests. Optional account sync stores courses in private, account-owned Supabase rows for cross-device use; it does not share them with Google or Google Calendar.
 - JSON backup and ICS exports contain private schedule details, including subjects, times, and locations. Store and share them carefully. JSON backup import is read locally on the device and replaces the current schedule only after confirmation; export a backup before clearing browser data or deleting account data.
-- Offline page at `/offline` with retry/back-to-map actions
-- Facilities and chat history cached locally (with TTL/quotas)
-- Manifest/icons included for installability; theme color matches brand green
-- The Android app is a TWA wrapper around the deployed site, so web deploys update mobile automatically
+- Offline page at `/offline` with retry/back-to-map actions.
+- The Android app is a TWA wrapper around the deployed site, so web deploys update mobile automatically.
 
 ## Roles & Access
-- Students browse anonymously; writing reviews requires Google sign-in
-- Boarding-house owners sign in with Google and manage listings at `/owner`; substantive edits to a live listing send it back to admin review
-- Admin console at `/admin` (Supabase Auth email/password + break-glass allowlist)
-- Server actions require `SUPABASE_SERVICE_ROLE_KEY`; RLS is the hard backstop for public reads
+- Students browse anonymously; writing reviews requires Google sign-in.
+- Boarding-house owners sign in with Google and manage listings in the dedicated Owner Console shell (`app/owner/layout.tsx`) with sign-out and a 0–100 listing completeness score; substantive edits to a live listing (including gallery or room-offering photo/label changes) send it back to admin review.
+- Admin console at `/admin` uses Supabase Auth email/password (rate-limited with uniform login errors) plus break-glass allowlist, with defense-in-depth `requireAdminSession()` checks across all protected admin pages.
+- Public mutations such as suggestions and server-backed bug/route reports (`app/actions/bug-reports.ts`) enforce Zod validation, Turnstile, and unified trusted-IP rate limiting (`getTrustedClientIp`) before using server-only `SUPABASE_SERVICE_ROLE_KEY`; Supabase RLS remains the hard backstop.
 
 ## Contributing
 - Base branch: `main`; open a pull request from a focused branch
@@ -196,18 +199,20 @@ Live answers in the local app still require server-only `GEMINI_API_KEYS`. The s
 - Lint: `npm run lint`
 - Unit tests: `npm test`
 - Types: `npm run typecheck`
+- Chat evals: `npm run eval:chat`
 - Build: `npm run build`
-- RLS: `npm run qa:rls`
+- Dependency audit: `npm audit --omit=dev --audit-level=high`
+- RLS: `npm run qa:rls` and `npm run qa:rls:schedules`
 - Manual flows to verify before release:
-  - Map load, pin selection and anchored popup at multiple zooms, wheel-zoom continuity, category filter, search, navigation (on- and off-campus start)
-  - Boarding houses: filters, detail page (photos zoom, room options, reviews), owner create/edit → admin review → publish
-  - Directory search/filter and "View on Map" handoff; events list
-  - Schedule: tab visibility/reset, add/edit/delete, conflicts and TBA locations, facility map handoff, JSON restore, ICS download, reload, and offline reload
-  - Chat: send/stream responses, boarding-house questions, follow-ups, rate-limit messaging
-  - Suggest add/edit flows and admin approval/rejection
-  - Admin CRUD (facilities, rooms, images, history) and boarding-house moderation
-  - Offline: visit `/offline`, toggle network to confirm cached tiles/data
-  - PWA install prompt on mobile/desktop
+  - Map load, pin selection and anchored popup at multiple zooms, wheel-zoom continuity, category filter, search, turn-by-turn walking/driving navigation (on- and off-campus start), mode switcher, alternate routes, closure detours, and auto-arrival banner
+  - Directory search/filter, VSU room-code `?room=` highlight, offline room lookup, facility sheet upcoming events, and "View on Map" handoff
+  - Events list in `Asia/Manila` timezone, `"Happening Now"`/countdown badges, timeframe tabs, `.ics` export, and direct map navigation
+  - Boarding houses: filters, persistent shortlist, comparison tray & move-in cash calculator, 1-tap college walk-time presets, detail page (photos zoom, room options, reviews), owner console create/edit & completeness score → admin offering/room review → publish
+  - Schedule: `NextClassCard` countdown & `"Walk there"`, color-coded week grid, add/edit/delete with live conflict preview, TBA locations, JSON backup/restore, `.ics` export (120-day default) & `.ics` import, reload, and offline reload
+  - Chat: streaming responses, actionable cards, follow-up chips, Stop/Copy/Export UX, boarding-house questions, and rate-limit messaging
+  - Suggest add/edit and server-backed bug/route report flows with admin review/triage
+  - Admin CRUD (facilities, rooms, images, history), boarding-house moderation, AI knowledge cache refresh, and Chat Ops review/export
+  - Offline & PWA: visit `/offline`, toggle network to confirm cached tiles/data, verify `"App update ready"` toast and PWA install/shortcuts
 
 ## Deployment Notes
 - Ensure env vars are set in the hosting platform (Supabase + Gemini; routing key optional)

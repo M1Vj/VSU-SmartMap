@@ -33,6 +33,7 @@ export function ScheduleConflictDialog({
   activeScope,
   courseId,
   versions,
+  busy = false,
   onResolve,
   onCancel,
 }: {
@@ -41,6 +42,7 @@ export function ScheduleConflictDialog({
   activeScope: ScheduleScope;
   courseId: string;
   versions: readonly ReconciliationCandidate[];
+  busy?: boolean;
   onResolve: (resolution: PerCourseResolution) => void;
   onCancel: () => void;
 }) {
@@ -55,13 +57,15 @@ export function ScheduleConflictDialog({
   const selected = versions.find(
     (version) => version.source === selectedSource,
   );
-  const localSafe = versions.some(
-    (version) =>
-      version.kind === "active" && version.source === "account-local",
+  const localVersion = versions.find(
+    (version) => version.source === "account-local",
   );
-  const cloudSafe = versions.some((version) => version.source === "cloud");
+  const localSafe = Boolean(localVersion);
+  const cloudVersion = versions.find((version) => version.source === "cloud");
+  const cloudSafe = Boolean(cloudVersion);
 
   const resolve = (source: ReconciliationSource) => {
+    if (busy) return;
     if (!versions.some((version) => version.source === source)) return;
     onResolve({ kind: "choose-source", courseId, source });
   };
@@ -70,7 +74,7 @@ export function ScheduleConflictDialog({
     <Dialog
       open={open && scope === activeScope}
       onOpenChange={(next) => {
-        if (!next) onCancel();
+        if (!next && !busy) onCancel();
       }}
     >
       <DialogScaffoldContent
@@ -89,7 +93,7 @@ export function ScheduleConflictDialog({
             {versions.map((version) => {
               const key =
                 version.kind === "tombstone"
-                  ? `cloud-deleted-${version.revision}`
+                  ? `${version.source}-deleted-${version.revision}`
                   : `${version.source}-${version.revision ?? "local"}`;
               return (
                 <label
@@ -101,13 +105,16 @@ export function ScheduleConflictDialog({
                     name={`schedule-conflict-${courseId}`}
                     value={version.source}
                     checked={selectedSource === version.source}
+                    disabled={busy}
                     onChange={() => setSelectedSource(version.source)}
                     className="mt-1 h-5 w-5"
                   />
                   <span className="min-w-0 space-y-2">
                     <span className="block font-medium">
                       {version.kind === "tombstone"
-                        ? "Deleted in cloud"
+                        ? version.source === "cloud"
+                          ? "Deleted in cloud"
+                          : "Deleted on this device"
                         : SOURCE_LABEL[version.source]}
                     </span>
                     {version.kind === "active" ? (
@@ -136,8 +143,9 @@ export function ScheduleConflictDialog({
                       </>
                     ) : (
                       <span className="block text-sm text-muted-foreground">
-                        The cloud record is an explicit deletion, not missing
-                        data.
+                        {version.source === "cloud"
+                          ? "The cloud record is an explicit deletion, not missing data."
+                          : "This course was deleted on this device."}
                       </span>
                     )}
                     {version.revision !== undefined ? (
@@ -152,35 +160,39 @@ export function ScheduleConflictDialog({
           </fieldset>
         </DialogScaffoldBody>
         <DialogScaffoldFooter className="[&_button]:min-h-11 [&_button]:min-w-11">
-          <Button type="button" variant="ghost" onClick={onCancel}>
+          <Button type="button" variant="ghost" disabled={busy} onClick={onCancel}>
             Not now
           </Button>
           {localSafe ? (
             <Button
               type="button"
               variant="outline"
+              disabled={busy}
               onClick={() => resolve("account-local")}
             >
-              Keep this device
+              {localVersion?.kind === "tombstone"
+                ? "Keep local deletion"
+                : "Keep this device"}
             </Button>
           ) : null}
           {cloudSafe ? (
             <Button
               type="button"
               variant="outline"
+              disabled={busy}
               onClick={() => resolve("cloud")}
             >
-              {versions.some((version) => version.kind === "tombstone")
+              {cloudVersion?.kind === "tombstone"
                 ? "Keep cloud deletion"
                 : "Keep cloud version"}
             </Button>
           ) : null}
           <Button
             type="button"
-            disabled={!selected}
+            disabled={busy || !selected}
             onClick={() => selectedSource && resolve(selectedSource)}
           >
-            Use selected version
+            {busy ? "Saving…" : "Use selected version"}
           </Button>
         </DialogScaffoldFooter>
       </DialogScaffoldContent>

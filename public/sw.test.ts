@@ -50,7 +50,7 @@ test("OpenFreeMap style dependencies use the approved map asset cache", () => {
 
   assert.match(source, /const MAP_ASSET_CACHE_NAME = ['"]map-assets-v1['"]/);
   assert.match(source, /const MAP_ASSET_CACHE_MAX_ENTRIES = 128/);
-  assert.match(source, /const keepCaches = \[CACHE_NAME, TILE_CACHE_NAME, MAP_ASSET_CACHE_NAME\]/);
+  assert.match(source, /const keepCaches = \[[\s\S]*CACHE_NAME[\s\S]*HTML_CACHE_NAME[\s\S]*RSC_CACHE_NAME[\s\S]*TILE_CACHE_NAME[\s\S]*MAP_ASSET_CACHE_NAME[\s\S]*\]/);
   const mapTileBranchStart = source.indexOf("if (isMapTileRequest(url))");
   const mapAssetBranchStart = source.indexOf("if (isMapAssetRequest(url))");
   const mapBranchEnd = source.indexOf("if (isNextRscRequest(url, request))");
@@ -66,7 +66,7 @@ test("OpenFreeMap style dependencies use the approved map asset cache", () => {
 });
 
 test("static asset cache writes settle before response and tolerate write failures", () => {
-  const staticStart = source.indexOf("if (url.pathname.startsWith('/_next/static/'))");
+  const staticStart = source.indexOf("url.pathname.startsWith('/_next/static/')");
   const staticEnd = source.indexOf("if (isMapTileRequest(url))", staticStart);
   assert.ok(staticStart >= 0 && staticEnd > staticStart);
   const staticBranch = source.slice(staticStart, staticEnd);
@@ -78,4 +78,26 @@ test("static asset cache writes settle before response and tolerate write failur
   const staticHelper = source.slice(staticHelperStart, staticHelperEnd);
   assert.match(staticHelper, /await cache\.put\(request, response\.clone\(\)\)/);
   assert.match(staticHelper, /try[\s\S]*await cache\.put[\s\S]*catch/);
+});
+
+test("cached modified HTML responses strip body-dependent headers", () => {
+  const start = source.indexOf("async function cachePageResponse");
+  const end = source.indexOf("async function matchCachedHtml", start);
+  assert.ok(start >= 0 && end > start);
+  const helper = source.slice(start, end);
+  assert.match(helper, /headers\.delete\(['"]Content-Length['"]\)/);
+  assert.match(helper, /headers\.delete\(['"]Content-Encoding['"]\)/);
+  assert.match(helper, /headers\.delete\(['"]ETag['"]\)/);
+});
+
+test("RSC cache canonicalizes _rsc keys, caps entries, and matches with ignoreVary", () => {
+  assert.match(source, /const RSC_CACHE_MAX_ENTRIES = 40/);
+  assert.match(source, /canonicalUrl\.searchParams\.delete\(['"]_rsc['"]\)/);
+  const rscStart = source.indexOf("if (isNextRscRequest(url, request))");
+  const rscEnd = source.indexOf("if (request.mode === 'navigate')", rscStart);
+  assert.ok(rscStart >= 0 && rscEnd > rscStart);
+  const rscBranch = source.slice(rscStart, rscEnd);
+  assert.match(rscBranch, /getCanonicalRscCacheKey\(url\)/);
+  assert.match(rscBranch, /ignoreSearch:\s*true,\s*ignoreVary:\s*true/);
+  assert.match(rscBranch, /trimCache\(cache,\s*RSC_CACHE_MAX_ENTRIES\)/);
 });

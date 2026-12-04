@@ -14,6 +14,7 @@ let storageUploads: Array<{ bucket: string; path: string; bytes: Buffer; options
 let storageRemovals: Array<{ bucket: string; paths: string[] }> = [];
 let pendingInsertError: { message: string } | null = null;
 let storageUploadError: { message: string } | null = null;
+let trustedIpOverride: string | null | undefined = undefined;
 
 mock.module("@/lib/turnstile", {
   namedExports: {
@@ -26,6 +27,15 @@ mock.module("@/lib/turnstile", {
 
 mock.module("@/lib/security/rate-limit", {
   namedExports: {
+    getTrustedClientIp(requestHeaders: Pick<Headers, "get">) {
+      if (trustedIpOverride !== undefined) return trustedIpOverride;
+      return (
+        requestHeaders.get("x-vercel-forwarded-for")?.split(",", 1)[0]?.trim() ||
+        requestHeaders.get("x-forwarded-for")?.split(",", 1)[0]?.trim() ||
+        requestHeaders.get("x-real-ip")?.trim() ||
+        "127.0.0.1"
+      );
+    },
     hashRateLimitSubject(subject: string) {
       return subject === "203.0.113.8" ? "a".repeat(64) : null;
     },
@@ -166,6 +176,7 @@ function reset() {
   storageRemovals = [];
   pendingInsertError = null;
   storageUploadError = null;
+  trustedIpOverride = undefined;
 }
 
 test.beforeEach(reset);
@@ -414,4 +425,14 @@ test("suggestion client accepts image sources through 30 MB but rejects larger f
 
   assert.match(result.error?.message ?? "", /up to 30 MB/i);
   assert.equal(fetchCalls, 0);
+});
+
+test("returns 400 when trusted client IP cannot be determined", async () => {
+  trustedIpOverride = null;
+  const { POST } = await routeModule;
+  const response = await POST(await makeRequest());
+  assert.equal(response.status, 400);
+  assert.deepEqual(await response.json(), { error: "Unable to accept upload." });
+  assert.equal(quotaCalls.length, 0);
+  assert.equal(pendingInserts.length, 0);
 });

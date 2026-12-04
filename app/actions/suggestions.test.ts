@@ -10,6 +10,7 @@ let rpcCalls: Array<{ name: string; params: Record<string, unknown> }> = [];
 let rpcError: { message: string } | null = null;
 let serviceClientCreations = 0;
 let notificationShouldFail = false;
+let trustedIpOverride: string | null | undefined = undefined;
 
 mock.module("next/cache", {
   namedExports: { revalidatePath() {} },
@@ -34,6 +35,15 @@ mock.module("@/lib/turnstile", {
 
 mock.module("@/lib/security/rate-limit", {
   namedExports: {
+    getTrustedClientIp(requestHeaders: Pick<Headers, "get">) {
+      if (trustedIpOverride !== undefined) return trustedIpOverride;
+      return (
+        requestHeaders.get("x-vercel-forwarded-for")?.split(",", 1)[0]?.trim() ||
+        requestHeaders.get("x-forwarded-for")?.split(",", 1)[0]?.trim() ||
+        requestHeaders.get("x-real-ip")?.trim() ||
+        "127.0.0.1"
+      );
+    },
     hashRateLimitSubject(subject: string) {
       assert.equal(subject, "203.0.113.9");
       return "b".repeat(64);
@@ -109,6 +119,7 @@ function reset() {
   rpcError = null;
   serviceClientCreations = 0;
   notificationShouldFail = false;
+  trustedIpOverride = undefined;
 }
 
 test.beforeEach(reset);
@@ -202,6 +213,62 @@ test("a committed suggestion remains successful when best-effort notification fa
   const result = await createSuggestionAction(validInput({ uploadId: UPLOAD_ID }));
   assert.equal(result.error, undefined);
   assert.equal(rpcCalls.length, 1);
+});
+
+test("strips injected source and arbitrary extra keys from public suggestion payloads", async () => {
+  const { createSuggestionAction } = await suggestionsModule;
+
+  const facilityResult = await createSuggestionAction(validInput({
+    payload: {
+      ...(validInput().payload as Record<string, unknown>),
+      source: "ADMIN",
+      injectedExtra: "forged",
+    },
+    turnstileToken: "captcha-token",
+  }));
+
+  assert.equal(facilityResult.error, undefined);
+  assert.equal(rpcCalls.length, 1);
+  const forwardedFacilityPayload = rpcCalls[0]?.params.p_payload as Record<string, unknown>;
+  assert.equal("source" in forwardedFacilityPayload, false);
+  assert.equal("injectedExtra" in forwardedFacilityPayload, false);
+  assert.equal(forwardedFacilityPayload.name, "Open Source Hall");
+
+  reset();
+  const roomFacilityId = "6ba7b810-9dad-11d1-80b4-00c04fd430c8";
+  const roomTargetId = "7ba7b810-9dad-11d1-80b4-00c04fd430c8";
+  const roomResult = await createSuggestionAction({
+    type: "EDIT_ROOM",
+    targetId: roomTargetId,
+    payload: {
+      facilityId: roomFacilityId,
+      roomCode: "ICT 101",
+      name: "Updated Lab",
+      floor: 2,
+      source: "ADMIN",
+      arbitraryKey: 123,
+    },
+    turnstileToken: "captcha-token",
+  });
+
+  assert.equal(roomResult.error, undefined);
+  assert.equal(rpcCalls.length, 1);
+  const forwardedRoomPayload = rpcCalls[0]?.params.p_payload as Record<string, unknown>;
+  assert.equal("source" in forwardedRoomPayload, false);
+  assert.equal("arbitraryKey" in forwardedRoomPayload, false);
+  assert.equal(forwardedRoomPayload.facilityId, roomFacilityId);
+  assert.equal(forwardedRoomPayload.roomCode, "ICT 101");
+  assert.equal(forwardedRoomPayload.name, "Updated Lab");
+  assert.equal(forwardedRoomPayload.floor, 2);
+});
+
+test("returns generic error before service-role access when trusted client IP is missing", async () => {
+  trustedIpOverride = null;
+  const { createSuggestionAction } = await suggestionsModule;
+  const result = await createSuggestionAction(validInput({ turnstileToken: "captcha-token" }));
+  assert.deepEqual(result, { error: "Unable to submit suggestion. Please try again." });
+  assert.equal(quotaCalls.length, 0);
+  assert.equal(serviceClientCreations, 0);
 });
 
 test("migration keeps pending uploads private and claims them atomically in service-only RPCs", async () => {

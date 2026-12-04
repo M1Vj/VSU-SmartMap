@@ -5,7 +5,7 @@ import { OwnerAuthForm } from "@/components/owner/owner-auth-form";
 
 export default function OwnerLoginPage() {
   return (
-    <main className="min-h-[100dvh] bg-muted/30 px-4 py-8">
+    <div className="min-h-[100dvh] px-4 py-8">
       <div className="mx-auto flex min-h-[calc(100dvh-4rem)] max-w-5xl flex-col items-center justify-center gap-6">
         <div className="max-w-md text-center">
           <Link href="/" className="text-sm font-semibold text-primary">
@@ -20,6 +20,6 @@ export default function OwnerLoginPage() {
           <OwnerAuthForm />
         </Suspense>
       </div>
-    </main>
+    </div>
   );
 }

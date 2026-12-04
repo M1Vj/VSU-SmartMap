@@ -19,7 +19,7 @@ import {
   type IsoWeekday,
   type ScheduleCourse,
 } from "@/lib/schedule/types";
-import { DAY_LABELS, formatMinuteOfDay, getManilaWeekPosition, getNextClassOccurrence } from "@/lib/schedule/time";
+import { getManilaWeekPosition } from "@/lib/schedule/time";
 import type { ScheduleBackupDocument } from "@/lib/schedule/backup";
 import {
   buildScheduleFacilitySearchOptions,
@@ -27,9 +27,13 @@ import {
   transitionRestoreDialogs,
 } from "@/lib/schedule/ui";
 import { CourseDialog } from "./course-dialog";
+import { NextClassCard } from "./next-class-card";
 import { ScheduleAgenda } from "./schedule-agenda";
 import { ScheduleWeekGrid } from "./schedule-week-grid";
-import { ScheduleTransferDialog } from "./schedule-transfer-dialog";
+import {
+  ScheduleTransferDialog,
+  type ScheduleTransferImportSource,
+} from "./schedule-transfer-dialog";
 import { ScheduleAccountPanel } from "./schedule-account-panel";
 import { ScheduleReconciliationDialog } from "./schedule-reconciliation-dialog";
 import { useScheduleAccount } from "./use-schedule-account";
@@ -40,7 +44,12 @@ import { ScheduleOngoingReviewDialog } from "./schedule-ongoing-review-dialog";
 type Confirmation =
   | { kind: "delete"; course: ScheduleCourse; scope: ScheduleScope }
   | { kind: "clear"; scope: ScheduleScope }
-  | { kind: "restore"; backup: ScheduleBackupDocument; scope: ScheduleScope }
+  | {
+      kind: "restore";
+      backup: ScheduleBackupDocument;
+      source: ScheduleTransferImportSource;
+      scope: ScheduleScope;
+    }
   | { kind: "remove-local-account"; scope: ScheduleScope };
 
 export function SchedulePageClient() {
@@ -88,7 +97,11 @@ export function SchedulePageClient() {
     query: deferredFacilityQuery,
   });
   const [selectedDay, setSelectedDay] = useState<IsoWeekday>(() => getManilaWeekPosition(new Date()).weekday);
-  const [now, setNow] = useState(() => new Date());
+  const [mobileView, setMobileView] = useState<"agenda" | "week">("agenda");
+  const [cachedFacilityIds, setCachedFacilityIds] = useState<string[]>([]);
+  const [liveFacilityIds, setLiveFacilityIds] = useState<string[] | undefined>(
+    undefined,
+  );
   const [editing, setEditing] = useState<
     { scope: ScheduleScope; course: ScheduleCourse | null } | undefined
   >();
@@ -165,22 +178,47 @@ export function SchedulePageClient() {
   }, [reloadKey, scheduleAccount.scope, scheduleRepository]);
 
   useEffect(() => {
-    let interval: ReturnType<typeof setInterval> | undefined;
-    const timeout = setTimeout(() => {
-      setNow(new Date());
-      interval = setInterval(() => setNow(new Date()), 60_000);
-    }, 60_000 - (Date.now() % 60_000));
-    return () => { clearTimeout(timeout); if (interval) clearInterval(interval); };
-  }, []);
-
-  const next = useMemo(() => getNextClassOccurrence(courses, now), [courses, now]);
-  const knownFacilityIds = useMemo(() => {
-    const facilityIds = facilities.map((facility) => facility.id);
-    return reconcileKnownFacilityIds(
-      facilityIds,
-      facilitySource === "remote" ? facilityIds : undefined,
-    );
+    const ids = facilities.map((facility) => facility.id);
+    if (facilitySource === "remote") {
+      setLiveFacilityIds(ids);
+    } else if (ids.length > 0) {
+      setCachedFacilityIds(ids);
+    }
   }, [facilities, facilitySource]);
+
+  const facilitiesById = useMemo(
+    () => new Map(facilities.map((facility) => [facility.id, facility])),
+    [facilities],
+  );
+  const knownFacilityIds = useMemo(() => {
+    const currentIds = facilities.map((facility) => facility.id);
+    const effectiveCached = currentIds.length > 0 ? currentIds : cachedFacilityIds;
+    const effectiveLive =
+      facilitySource === "remote" ? currentIds : liveFacilityIds;
+    return reconcileKnownFacilityIds(effectiveCached, effectiveLive);
+  }, [cachedFacilityIds, facilities, facilitySource, liveFacilityIds]);
+  const isLiveFacility = useCallback(
+    (facilityId: string) => knownFacilityIds.has(facilityId),
+    [knownFacilityIds],
+  );
+  const openFacilityOnMap = useCallback(
+    (facilityId: string) => router.push(`/?facility=${encodeURIComponent(facilityId)}`),
+    [router],
+  );
+  const handleEditCourse = useCallback(
+    (course: ScheduleCourse) =>
+      setEditing({ scope: scheduleAccount.scope, course }),
+    [scheduleAccount.scope],
+  );
+  const handleDeleteCourse = useCallback(
+    (course: ScheduleCourse) =>
+      setConfirmation({ kind: "delete", course, scope: scheduleAccount.scope }),
+    [scheduleAccount.scope],
+  );
+  const handleSyncNow = useCallback(() => {
+    scheduleReconciliation.resume?.();
+    scheduleSync.syncNow();
+  }, [scheduleReconciliation, scheduleSync]);
   const facilitySearchOptions = useMemo(
     () =>
       buildScheduleFacilitySearchOptions({
@@ -264,7 +302,9 @@ export function SchedulePageClient() {
             ? "Course deleted"
             : confirmation.kind === "clear"
               ? "Schedule cleared"
-              : `Restored ${confirmation.backup.courses.length} courses`,
+              : confirmation.source === "ics"
+                ? `Imported ${confirmation.backup.courses.length} ${confirmation.backup.courses.length === 1 ? "course" : "courses"} from calendar`
+                : `Restored ${confirmation.backup.courses.length} ${confirmation.backup.courses.length === 1 ? "course" : "courses"}`,
       );
       setConfirmation(undefined);
       setTransferScope(
@@ -305,15 +345,62 @@ export function SchedulePageClient() {
 
         {storageError ? <Card className="border-destructive"><CardHeader><CardTitle>Schedule storage unavailable</CardTitle></CardHeader><CardContent className="space-y-3"><p role="alert">{storageError}</p><Button variant="outline" onClick={() => setReloadKey((key) => key + 1)}>Try again</Button></CardContent></Card> : loading || scheduleAccount.account.kind === "loading" || loadedCourses?.scope !== scheduleAccount.scope ? <Card><CardContent className="flex min-h-40 items-center justify-center p-6"><p aria-live="polite">Loading your schedule…</p></CardContent></Card> : (
           <>
-            <Card>
-              <CardContent className="flex flex-col gap-4 p-5 sm:flex-row sm:items-center sm:justify-between">
-                <div>{next ? <><p className="text-sm font-medium text-muted-foreground">{next.isActive ? "Current class" : "Next class"}</p><h2 className="text-xl font-semibold">{next.course.code} · {next.course.title}</h2><p className="text-sm">{next.dayOffset === 0 ? "Today" : next.dayOffset === 1 ? "Tomorrow" : DAY_LABELS[next.weekday]}, {formatMinuteOfDay(next.startMinute)}–{formatMinuteOfDay(next.endMinute)} · {next.meeting.locationLabel || "TBA"}</p></> : <><p className="text-sm font-medium text-muted-foreground">Next class</p><h2 className="text-xl font-semibold">Nothing scheduled yet</h2><p className="text-sm text-muted-foreground">Add a meeting with a known time to see it here.</p></>}</div>
-                {next?.meeting.facilityId && knownFacilityIds.has(next.meeting.facilityId) ? <Button variant="outline" onClick={() => router.push(`/?facility=${encodeURIComponent(next.meeting.facilityId!)}`)}>Open facility on map</Button> : null}
-              </CardContent>
-            </Card>
+            <NextClassCard
+              courses={courses}
+              facilitiesById={facilitiesById}
+              knownFacilityIds={knownFacilityIds}
+              onOpenOnMap={openFacilityOnMap}
+            />
             {courses.length === 0 ? <Card className="border-dashed"><CardContent className="flex min-h-52 flex-col items-center justify-center p-6 text-center"><CalendarDays className="mb-3 h-9 w-9 text-muted-foreground" /><h2 className="text-lg font-semibold">Build your weekly plan</h2><p className="mt-1 max-w-md text-sm text-muted-foreground">Add courses, recurring times, campus facilities, free-text rooms, or TBA meetings.</p><Button className="mt-4" onClick={() => setEditing({ scope: scheduleAccount.scope, course: null })}>Add your first course</Button></CardContent></Card> : null}
-            <ScheduleAgenda courses={courses} selectedDay={selectedDay} onDayChange={setSelectedDay} onEdit={(course) => setEditing({ scope: scheduleAccount.scope, course })} onDelete={(course) => setConfirmation({ kind: "delete", course, scope: scheduleAccount.scope })} onMap={(facilityId) => router.push(`/?facility=${encodeURIComponent(facilityId)}`)} isLiveFacility={(facilityId) => knownFacilityIds.has(facilityId)} />
-            {courses.length > 0 ? <ScheduleWeekGrid courses={courses} /> : null}
+            {courses.length > 0 ? (
+              <div
+                role="group"
+                aria-label="Schedule view"
+                className="inline-flex rounded-lg border bg-muted/40 p-1 lg:hidden"
+              >
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={mobileView === "agenda" ? "default" : "ghost"}
+                  aria-pressed={mobileView === "agenda"}
+                  onClick={() => setMobileView("agenda")}
+                >
+                  Agenda
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={mobileView === "week" ? "default" : "ghost"}
+                  aria-pressed={mobileView === "week"}
+                  onClick={() => setMobileView("week")}
+                >
+                  Week
+                </Button>
+              </div>
+            ) : null}
+            <ScheduleAgenda
+              courses={courses}
+              selectedDay={selectedDay}
+              onDayChange={setSelectedDay}
+              onEdit={handleEditCourse}
+              onDelete={handleDeleteCourse}
+              onMap={openFacilityOnMap}
+              isLiveFacility={isLiveFacility}
+              className={
+                courses.length > 0 && mobileView === "week"
+                  ? "hidden lg:block"
+                  : undefined
+              }
+            />
+            {courses.length > 0 ? (
+              <ScheduleWeekGrid
+                courses={courses}
+                onEditCourse={handleEditCourse}
+                className={
+                  mobileView === "week" ? "block" : "hidden lg:block"
+                }
+              />
+            ) : null}
           </>
         )}
         <ScheduleAccountPanel
@@ -324,7 +411,7 @@ export function SchedulePageClient() {
           syncStatus={scheduleSync.status}
           onContinue={() => { void scheduleAccount.startGoogleSignIn(); }}
           onEnable={() => { void scheduleAccount.enableConsent(); }}
-          onSyncNow={scheduleSync.syncNow}
+          onSyncNow={handleSyncNow}
           onReview={scheduleSync.openReview}
           onSignOut={() => { void scheduleAccount.signOut(); }}
           onRemoveLocalData={() => setConfirmation({ kind: "remove-local-account", scope: scheduleAccount.scope })}
@@ -344,6 +431,7 @@ export function SchedulePageClient() {
       <CourseDialog
         open={editing?.scope === scheduleAccount.scope}
         course={editing?.course ?? undefined}
+        existingCourses={courses}
         facilities={facilities}
         facilityOptions={facilitySearchOptions}
         facilityOptionsQuery={facilityOptionsQuery}
@@ -358,8 +446,8 @@ export function SchedulePageClient() {
         }}
         onSave={save}
       />
-      <ScheduleTransferDialog open={transferScope === scheduleAccount.scope && loadedCourses?.scope === scheduleAccount.scope} courses={courses} busy={busy} onClose={() => setTransferScope(undefined)} onRestoreReady={(backup) => { const origin = transferScope; if (!origin || !canRunScheduleScopeAction(origin, currentScopeRef.current, loadedScopeRef.current)) { toast.error("The account changed. Reopen the schedule action and try again."); return; } setTransferScope(transitionRestoreDialogs("transfer", "restore-ready") === "transfer" ? origin : undefined); setConfirmation({ kind: "restore", backup, scope: origin }); }} />
-      <ConfirmDialog contentClassName="[&_button]:min-h-11 [&_button]:min-w-11" open={confirmation?.scope === scheduleAccount.scope} title={confirmation?.kind === "delete" ? `Delete ${confirmation.course.code}?` : confirmation?.kind === "restore" ? "Replace current schedule?" : confirmation?.kind === "remove-local-account" ? "Remove this account schedule from this device?" : "Clear the entire schedule?"} description={confirmation?.kind === "restore" ? `This validated backup contains ${confirmation.backup.courses.length} courses. Replacing is atomic, but it will overwrite the current local schedule.` : confirmation?.kind === "remove-local-account" ? "This removes only this signed-in account’s local courses, pending changes, sync consent, and review items. It does not remove guest, other-account, or cloud data." : "This action changes only the schedule stored on this device."} confirmLabel={confirmation?.kind === "restore" ? "Replace schedule" : confirmation?.kind === "delete" ? "Delete course" : confirmation?.kind === "remove-local-account" ? "Remove local account data" : "Clear schedule"} loading={busy} onCancel={() => { const reopen = confirmation?.kind === "restore" && transitionRestoreDialogs("confirm", "cancel") === "transfer"; const origin = confirmation?.scope; setConfirmation(undefined); setTransferScope(reopen ? origin : undefined); }} onConfirm={() => { void confirmAction(); }} />
+      <ScheduleTransferDialog open={transferScope === scheduleAccount.scope && loadedCourses?.scope === scheduleAccount.scope} courses={courses} busy={busy} onClose={() => setTransferScope(undefined)} onRestoreReady={(backup, source = "json") => { const origin = transferScope; if (!origin || !canRunScheduleScopeAction(origin, currentScopeRef.current, loadedScopeRef.current)) { toast.error("The account changed. Reopen the schedule action and try again."); return; } setTransferScope(transitionRestoreDialogs("transfer", "restore-ready") === "transfer" ? origin : undefined); setConfirmation({ kind: "restore", backup, source, scope: origin }); }} />
+      <ConfirmDialog contentClassName="[&_button]:min-h-11 [&_button]:min-w-11" open={confirmation?.scope === scheduleAccount.scope} title={confirmation?.kind === "delete" ? `Delete ${confirmation.course.code}?` : confirmation?.kind === "restore" ? confirmation.source === "ics" ? "Import calendar and replace schedule?" : "Replace current schedule?" : confirmation?.kind === "remove-local-account" ? "Remove this account schedule from this device?" : "Clear the entire schedule?"} description={confirmation?.kind === "restore" ? confirmation.source === "ics" ? `This calendar (.ics) file contains ${confirmation.backup.courses.length} ${confirmation.backup.courses.length === 1 ? "course" : "courses"}. Importing is atomic, and it will replace the current local schedule.` : `This validated backup contains ${confirmation.backup.courses.length} ${confirmation.backup.courses.length === 1 ? "course" : "courses"}. Replacing is atomic, but it will overwrite the current local schedule.` : confirmation?.kind === "remove-local-account" ? "This removes only this signed-in account’s local courses, pending changes, sync consent, and review items. It does not remove guest, other-account, or cloud data." : "This action changes only the schedule stored on this device."} confirmLabel={confirmation?.kind === "restore" ? confirmation.source === "ics" ? "Import calendar" : "Replace schedule" : confirmation?.kind === "delete" ? "Delete course" : confirmation?.kind === "remove-local-account" ? "Remove local account data" : "Clear schedule"} loading={busy} onCancel={() => { const reopen = confirmation?.kind === "restore" && transitionRestoreDialogs("confirm", "cancel") === "transfer"; const origin = confirmation?.scope; setConfirmation(undefined); setTransferScope(reopen ? origin : undefined); }} onConfirm={() => { void confirmAction(); }} />
       {scheduleReconciliation.snapshot ? (
         <ScheduleReconciliationDialog
           open

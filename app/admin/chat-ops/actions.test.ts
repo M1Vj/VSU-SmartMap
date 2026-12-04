@@ -42,3 +42,49 @@ test("reviewChatOpsRecordAction rejects unauthorized and invalid writes", async 
   assert.deepEqual(await reviewChatOpsRecordAction({ target: "feedback", id: "feedback-1", status: "resolved", note: "ok" }), { error: "Unauthorized" });
   assert.equal(updates.length, 0);
 });
+
+test("reviewChatOpsRecordAction preserves existing review_note when omitted or unchanged", async () => {
+  const { reviewChatOpsRecordAction, reviewChatOpsRecordFormAction } = await actions;
+
+  assert.deepEqual(
+    await reviewChatOpsRecordAction({ target: "turn", id: "turn-2", status: "reviewing" }),
+    {},
+  );
+  assert.equal("review_note" in (updates[0]?.values ?? {}), false);
+
+  assert.deepEqual(
+    await reviewChatOpsRecordAction({ target: "turn", id: "turn-2", status: "resolved", note: "   " }),
+    {},
+  );
+  assert.equal("review_note" in (updates[1]?.values ?? {}), false);
+
+  // Unchanged prefilled form note must not overwrite review_note
+  const unchangedForm = new FormData();
+  unchangedForm.set("target", "turn");
+  unchangedForm.set("id", "turn-3");
+  unchangedForm.set("status", "resolved");
+  unchangedForm.set("previousNote", "Existing admin note");
+  unchangedForm.set("note", "Existing admin note");
+  await reviewChatOpsRecordFormAction(unchangedForm);
+  assert.equal("review_note" in (updates[2]?.values ?? {}), false);
+
+  // Explicitly edited form note updates review_note
+  const editedForm = new FormData();
+  editedForm.set("target", "turn");
+  editedForm.set("id", "turn-3");
+  editedForm.set("status", "resolved");
+  editedForm.set("previousNote", "Existing admin note");
+  editedForm.set("note", "Updated admin note");
+  await reviewChatOpsRecordFormAction(editedForm);
+  assert.equal(updates[3]?.values.review_note, "Updated admin note");
+
+  // Explicitly clearing a previously populated form note sets review_note to null
+  const clearedForm = new FormData();
+  clearedForm.set("target", "turn");
+  clearedForm.set("id", "turn-3");
+  clearedForm.set("status", "dismissed");
+  clearedForm.set("previousNote", "Updated admin note");
+  clearedForm.set("note", "");
+  await reviewChatOpsRecordFormAction(clearedForm);
+  assert.equal(updates[4]?.values.review_note, null);
+});

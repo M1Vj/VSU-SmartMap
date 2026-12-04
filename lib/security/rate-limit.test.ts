@@ -22,12 +22,15 @@ let rpcResult: RpcResult = {
 let clientCreations = 0;
 let rpcCalls: Array<{ name: string; params: Record<string, unknown> }> = [];
 
+let expectedSupabaseUrl = "https://project.supabase.co";
+let expectedServiceRoleKey = "service-role-test-key";
+
 mock.module("@supabase/supabase-js", {
   namedExports: {
     createClient(url: string, key: string) {
       clientCreations += 1;
-      assert.equal(url, "https://project.supabase.co");
-      assert.equal(key, "service-role-test-key");
+      assert.equal(url, expectedSupabaseUrl);
+      assert.equal(key, expectedServiceRoleKey);
 
       return {
         from() {
@@ -47,8 +50,10 @@ const rateLimitModule = import("./rate-limit.ts");
 function configureEnvironment() {
   (process.env as Record<string, string | undefined>).NODE_ENV = "production";
   process.env.ABUSE_RATE_LIMIT_PEPPER = "test-only-pepper";
-  process.env.NEXT_PUBLIC_SUPABASE_URL = "https://project.supabase.co";
-  process.env.SUPABASE_SERVICE_ROLE_KEY = "service-role-test-key";
+  expectedSupabaseUrl = "https://project.supabase.co";
+  expectedServiceRoleKey = "service-role-test-key";
+  process.env.NEXT_PUBLIC_SUPABASE_URL = expectedSupabaseUrl;
+  process.env.SUPABASE_SERVICE_ROLE_KEY = expectedServiceRoleKey;
 }
 
 function resetState() {
@@ -276,4 +281,79 @@ test("the migration keeps rate-limit storage private and exposes service-role-on
   );
   assert.match(migration, /CREATE OR REPLACE FUNCTION public\.cleanup_security_rate_limit_buckets/i);
   assert.doesNotMatch(migration, /GRANT EXECUTE[\s\S]+ TO (?:PUBLIC|anon|authenticated)/i);
+});
+
+test("consumeRateLimit reuses the cached Supabase service-role client across calls with the same credentials", async () => {
+  resetState();
+  expectedSupabaseUrl = "https://reuse-project.supabase.co";
+  expectedServiceRoleKey = "reuse-service-role-key";
+  process.env.NEXT_PUBLIC_SUPABASE_URL = expectedSupabaseUrl;
+  process.env.SUPABASE_SERVICE_ROLE_KEY = expectedServiceRoleKey;
+  const { consumeRateLimit } = await rateLimitModule;
+
+  await consumeRateLimit({
+    scope: "public:suggestions",
+    subject: "203.0.113.1",
+    requestLimit: 10,
+    windowSeconds: 60,
+  });
+  await consumeRateLimit({
+    scope: "public:suggestions",
+    subject: "203.0.113.2",
+    requestLimit: 10,
+    windowSeconds: 60,
+  });
+
+  assert.equal(clientCreations, 1);
+  assert.equal(rpcCalls.length, 2);
+});
+
+test("getTrustedClientIp honors header priority, comma lists, normalization, and prod fail-closed", async () => {
+  resetState();
+  const { getTrustedClientIp } = await rateLimitModule;
+  const mutableEnv = process.env as Record<string, string | undefined>;
+
+  assert.equal(
+    getTrustedClientIp(
+      new Headers({
+        "x-vercel-forwarded-for": "198.51.100.7, 10.0.0.1",
+        "x-forwarded-for": "203.0.113.1",
+        "x-real-ip": "203.0.113.2",
+      }),
+    ),
+    "198.51.100.7",
+  );
+
+  assert.equal(
+    getTrustedClientIp(
+      new Headers({
+        "x-vercel-forwarded-for": "not-an-ip, spoofed",
+        "x-forwarded-for": "bad-entry,  ::ffff:192.0.2.9 , 10.0.0.1",
+      }),
+    ),
+    "192.0.2.9",
+  );
+
+  assert.equal(
+    getTrustedClientIp(
+      new Headers({
+        "x-real-ip": " 2001:0DB8:0:0:0:0:0:1 ",
+      }),
+    ),
+    "2001:db8::1",
+  );
+
+  mutableEnv.NODE_ENV = "production";
+  assert.equal(getTrustedClientIp(new Headers()), null);
+  assert.equal(
+    getTrustedClientIp(new Headers({ "x-forwarded-for": "garbage, not-an-ip" })),
+    null,
+  );
+
+  mutableEnv.NODE_ENV = "development";
+  assert.equal(getTrustedClientIp(new Headers()), "127.0.0.1");
+  assert.equal(
+    getTrustedClientIp(new Headers({ "x-forwarded-for": "garbage" })),
+    "127.0.0.1",
+  );
 });

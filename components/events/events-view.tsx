@@ -8,18 +8,30 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { EventCard } from "@/components/events/event-card";
 import { EventCalendar } from "@/components/events/event-calendar";
 import { EventFilters } from "@/components/events/event-filters";
+import type { EventTimeframeTab } from "@/lib/events/filters";
 import { getUpcomingEvents } from "@/lib/events/upcoming";
 import type { Event } from "@/lib/types/events";
 
 interface EventsViewProps {
   events: Event[];
+  timeframe?: EventTimeframeTab;
 }
 
-export function EventsView({ events }: EventsViewProps) {
+const EMPTY_CALENDAR_MESSAGES: Record<EventTimeframeTab, string> = {
+  upcoming: "No upcoming events yet — check back soon or suggest one.",
+  today: "No events scheduled for today.",
+  week: "No events scheduled for this week.",
+  past: "No past events found for the selected filter.",
+};
+
+export function EventsView({ events, timeframe = "upcoming" }: EventsViewProps) {
   const [activeTab, setActiveTab] = React.useState<"calendar" | "list">("calendar");
 
-  const upcomingEvents = React.useMemo(() => getUpcomingEvents(events), [events]);
-  const visibleCount = upcomingEvents.length;
+  const visibleEvents = React.useMemo(
+    () => (timeframe === "upcoming" ? getUpcomingEvents(events) : events),
+    [events, timeframe],
+  );
+  const visibleCount = visibleEvents.length;
 
   return (
     <div className="space-y-6 pb-12">
@@ -50,10 +62,10 @@ export function EventsView({ events }: EventsViewProps) {
 
         <TabsContent value="list" className="space-y-4">
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-            {upcomingEvents.map((event) => (
+            {visibleEvents.map((event) => (
               <EventCard key={event.id} event={event} />
             ))}
-            {upcomingEvents.length === 0 && (
+            {visibleEvents.length === 0 && (
               <div className="col-span-full text-center py-12 text-muted-foreground bg-muted/30 rounded-lg">
                 No events match your criteria.
               </div>
@@ -62,12 +74,12 @@ export function EventsView({ events }: EventsViewProps) {
         </TabsContent>
 
         <TabsContent value="calendar" className="space-y-4">
-          {upcomingEvents.length === 0 && (
+          {visibleEvents.length === 0 && (
             <div className="rounded-lg bg-muted/30 py-6 text-center text-muted-foreground">
-              No upcoming events yet — check back soon or suggest one.
+              {EMPTY_CALENDAR_MESSAGES[timeframe]}
             </div>
           )}
-          <EventCalendar events={upcomingEvents} />
+          <EventCalendar events={visibleEvents} />
         </TabsContent>
       </Tabs>
     </div>

@@ -6,7 +6,7 @@ import { Home, Info, Route, ShieldCheck, Star } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { formatBoardingHousePriceRange } from "@/lib/boarding-houses/filters";
-import { formatSlotCount } from "@/lib/boarding-houses/labels";
+import { formatAvailabilityLabel } from "@/lib/boarding-houses/labels";
 import type { BoardingHouseSummary } from "@/lib/boarding-houses/types";
 import { useWalkEstimate } from "@/components/boarding-houses/use-walk-estimate";
 
@@ -77,7 +77,7 @@ export function BoardingHouseMapPopupCard({
           {formatBoardingHousePriceRange(listing)}
         </p>
         <p className="mt-1 text-muted-foreground">
-          {formatSlotCount(listing.availableSlots ?? 0)}
+          {formatAvailabilityLabel(listing.availableSlots)}
           {walkLabel ? ` · ${walkLabel}` : ""}
         </p>
       </div>

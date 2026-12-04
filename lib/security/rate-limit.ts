@@ -1,7 +1,13 @@
 import { createHmac } from "node:crypto";
 import { isIP } from "node:net";
 
-import { createClient } from "@supabase/supabase-js";
+import { getSupabaseServiceRoleClient } from "@/lib/supabase/server-client";
+
+const CLIENT_IP_HEADERS = [
+  "x-vercel-forwarded-for",
+  "x-forwarded-for",
+  "x-real-ip",
+] as const;
 
 const MAX_SUBJECT_LENGTH = 512;
 const MAX_REQUEST_LIMIT = 10_000;
@@ -73,6 +79,22 @@ function normalizeSubject(subject: string) {
   }
 }
 
+export function getTrustedClientIp(
+  requestHeaders: Pick<Headers, "get">,
+): string | null {
+  for (const headerName of CLIENT_IP_HEADERS) {
+    const rawValue = requestHeaders.get(headerName);
+    if (!rawValue) continue;
+
+    for (const candidate of rawValue.split(",")) {
+      const normalized = normalizeSubject(candidate);
+      if (normalized) return normalized;
+    }
+  }
+
+  return process.env.NODE_ENV === "production" ? null : "127.0.0.1";
+}
+
 export function hashRateLimitSubject(subject: string): string | null {
   const normalizedSubject = normalizeSubject(subject);
   const pepper = process.env.ABUSE_RATE_LIMIT_PEPPER;
@@ -112,13 +134,7 @@ export async function consumeRateLimit(
   if (!subjectHash || !supabaseUrl || !serviceRoleKey) return failure;
 
   try {
-    const supabase = createClient(supabaseUrl, serviceRoleKey, {
-      auth: {
-        autoRefreshToken: false,
-        persistSession: false,
-        detectSessionInUrl: false,
-      },
-    });
+    const supabase = getSupabaseServiceRoleClient();
     const { data, error } = await supabase.rpc("consume_security_rate_limit", {
       p_scope: input.scope,
       p_subject_hash: subjectHash,

@@ -1,7 +1,6 @@
-"use server";
-
 const TURNSTILE_VERIFY_URL = "https://challenges.cloudflare.com/turnstile/v0/siteverify";
 const TEST_TURNSTILE_SECRET_KEY = "1x0000000000000000000000000000000AA";
+const TURNSTILE_TIMEOUT_MS = 8000;
 
 interface TurnstileVerifyResponse {
   success: boolean;
@@ -37,6 +36,7 @@ export async function verifyTurnstileToken(
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body: params,
+      signal: AbortSignal.timeout(TURNSTILE_TIMEOUT_MS),
     });
 
     const data: TurnstileVerifyResponse = await response.json();

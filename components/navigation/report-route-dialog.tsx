@@ -7,13 +7,11 @@ import * as z from "zod";
 import { Loader2, Route as RouteIcon, Upload, X } from "lucide-react";
 import { toast } from "sonner";
 
-import { createClient } from "@/lib/supabase/client";
-import { uploadBugScreenshotClient } from "@/lib/supabase/storage-client";
+import { submitBugReportAction } from "@/app/actions/bug-reports";
 import { STORAGE_LIMITS } from "@/lib/constants/storage";
 import { prepareImagePreviewFile, validateImageSource } from "@/lib/utils/image-compression";
 import { TurnstileWidget } from "@/components/ui/turnstile-widget";
 import type { TurnstileToken } from "@/lib/types/turnstile";
-import { verifyTurnstileToken } from "@/lib/turnstile";
 import type { TransportMode } from "@/lib/types/graph";
 
 import { Button } from "@/components/ui/button";
@@ -71,8 +69,16 @@ export function ReportRouteDialog({ open, onOpenChange, context }: ReportRouteDi
   const [captchaError, setCaptchaError] = useState<string | null>(null);
   const [turnstileResetKey, setTurnstileResetKey] = useState(0);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const imagePreviewRef = useRef<string | null>(null);
   const turnstileTokenRef = useRef<TurnstileToken | null>(null);
-  const supabase = createClient();
+
+  const clearImagePreview = useCallback(() => {
+    if (imagePreviewRef.current) {
+      URL.revokeObjectURL(imagePreviewRef.current);
+      imagePreviewRef.current = null;
+    }
+    setImagePreview(null);
+  }, []);
 
   const resetTurnstile = useCallback(() => {
     turnstileTokenRef.current = null;
@@ -120,6 +126,16 @@ export function ReportRouteDialog({ open, onOpenChange, context }: ReportRouteDi
   const modeValue = watch("mode");
   const issueTypeValue = watch("issueType");
 
+  // Revoke object URL on unmount without resetting form state or Turnstile
+  useEffect(() => {
+    return () => {
+      if (imagePreviewRef.current) {
+        URL.revokeObjectURL(imagePreviewRef.current);
+        imagePreviewRef.current = null;
+      }
+    };
+  }, []);
+
   useEffect(() => {
     if (open) {
       reset({
@@ -132,9 +148,9 @@ export function ReportRouteDialog({ open, onOpenChange, context }: ReportRouteDi
       setSelectedImage(null);
       setCaptchaError(null);
       resetTurnstile();
-      if (imagePreview) {
-        URL.revokeObjectURL(imagePreview);
-        setImagePreview(null);
+      clearImagePreview();
+      if (fileInputRef.current) {
+        fileInputRef.current.value = "";
       }
       return;
     }
@@ -143,9 +159,9 @@ export function ReportRouteDialog({ open, onOpenChange, context }: ReportRouteDi
     setSelectedImage(null);
     setCaptchaError(null);
     resetTurnstile();
-    if (imagePreview) {
-      URL.revokeObjectURL(imagePreview);
-      setImagePreview(null);
+    clearImagePreview();
+    if (fileInputRef.current) {
+      fileInputRef.current.value = "";
     }
   }, [
     open,
@@ -154,7 +170,7 @@ export function ReportRouteDialog({ open, onOpenChange, context }: ReportRouteDi
     context?.mode,
     reset,
     resetTurnstile,
-    imagePreview,
+    clearImagePreview,
   ]);
 
   const handleImageSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -170,12 +186,13 @@ export function ReportRouteDialog({ open, onOpenChange, context }: ReportRouteDi
 
     try {
       const previewFile = await prepareImagePreviewFile(file);
-      if (imagePreview) {
-        URL.revokeObjectURL(imagePreview);
+      if (imagePreviewRef.current) {
+        URL.revokeObjectURL(imagePreviewRef.current);
       }
 
-      setSelectedImage(file);
       const url = URL.createObjectURL(previewFile);
+      imagePreviewRef.current = url;
+      setSelectedImage(previewFile);
       setImagePreview(url);
     } catch (previewError) {
       toast.error(previewError instanceof Error ? previewError.message : "Could not preview this image.");
@@ -185,10 +202,7 @@ export function ReportRouteDialog({ open, onOpenChange, context }: ReportRouteDi
 
   const removeImage = () => {
     setSelectedImage(null);
-    if (imagePreview) {
-      URL.revokeObjectURL(imagePreview);
-      setImagePreview(null);
-    }
+    clearImagePreview();
     if (fileInputRef.current) {
       fileInputRef.current.value = "";
     }
@@ -211,77 +225,63 @@ export function ReportRouteDialog({ open, onOpenChange, context }: ReportRouteDi
 
     startTransition(async () => {
       try {
-        const verifyResult = await verifyTurnstileToken(
-          turnstilePayload.token,
-          turnstilePayload.idempotencyKey
-        );
-
-        if (!verifyResult.success) {
-          setCaptchaError(verifyResult.error || "Captcha verification failed.");
-          resetTurnstile();
-          return;
-        }
-
-        const reportId = crypto.randomUUID();
-        let screenshotUrl: string | null = null;
-
-        if (selectedImage) {
-          const { data: uploadData, error: uploadError } = await uploadBugScreenshotClient(
-            reportId,
-            selectedImage
-          );
-
-          if (uploadError) {
-            console.error("Failed to upload screenshot", uploadError);
-            toast.warning("Report submitting, but screenshot upload failed.");
-          } else if (uploadData?.publicUrl) {
-            screenshotUrl = uploadData.publicUrl;
-          }
-        }
-
-        const fromText = values.fromText?.trim() || context?.fromText?.trim() || "";
-        const toText = values.toText?.trim() || context?.toText?.trim() || "";
+        const fromText = (values.fromText?.trim() || context?.fromText?.trim() || "").slice(0, 200);
+        const toText = (values.toText?.trim() || context?.toText?.trim() || "").slice(0, 200);
         const issueLabel = ISSUE_LABELS[values.issueType];
 
         let title = `Navigation: ${issueLabel}`;
         if (fromText || toText) {
           title += ` (${fromText || "?"} -> ${toText || "?"})`;
         }
+        title = title.slice(0, 240);
 
-        const { error: reportError } = await supabase
-          .from("bug_reports")
-          .insert({
-            id: reportId,
-            title,
-            description: values.description,
-            severity: "MEDIUM",
-            screenshot_url: screenshotUrl,
-            user_details: {
-              report_type: "navigation",
-              issue_type: values.issueType,
-              from_text: fromText || null,
-              to_text: toText || null,
-              mode: values.mode,
-              destination_id: context?.destinationId ?? null,
-              start: context?.start ?? null,
-              end: context?.end ?? null,
-              route_index: context?.routeIndex ?? null,
-              route_count: context?.routeCount ?? null,
-              total_distance_meters: context?.totalDistanceMeters ?? null,
-            },
-            device_info: {
-              userAgent: navigator.userAgent,
-              pathname: window.location.pathname,
-              viewport: `${window.innerWidth}x${window.innerHeight}`,
-              screen: `${window.screen.width}x${window.screen.height}`,
-              language: navigator.language,
-              timestamp: new Date().toISOString(),
-            },
-            status: "OPEN",
-          });
+        const formData = new FormData();
+        formData.set("title", title);
+        formData.set("description", values.description.trim());
+        formData.set("severity", "MEDIUM");
+        formData.set("turnstileToken", turnstilePayload.token);
+        if (turnstilePayload.idempotencyKey) {
+          formData.set("turnstileIdempotencyKey", turnstilePayload.idempotencyKey);
+        }
+        formData.set(
+          "userDetails",
+          JSON.stringify({
+            report_type: "navigation",
+            issue_type: values.issueType,
+            from_text: fromText || null,
+            to_text: toText || null,
+            mode: values.mode,
+            destination_id: context?.destinationId ?? null,
+            start: context?.start ?? null,
+            end: context?.end ?? null,
+            route_index: context?.routeIndex ?? null,
+            route_count: context?.routeCount ?? null,
+            total_distance_meters: context?.totalDistanceMeters ?? null,
+          }),
+        );
+        formData.set(
+          "deviceInfo",
+          JSON.stringify({
+            userAgent: navigator.userAgent,
+            pathname: window.location.pathname,
+            viewport: `${window.innerWidth}x${window.innerHeight}`,
+            screen: `${window.screen.width}x${window.screen.height}`,
+            language: navigator.language,
+            timestamp: new Date().toISOString(),
+          }),
+        );
+        if (selectedImage) {
+          formData.set("screenshot", selectedImage);
+        }
 
-        if (reportError) {
-          throw reportError;
+        const result = await submitBugReportAction(formData);
+        if (!result.success) {
+          if (result.captchaError) {
+            setCaptchaError(result.error);
+          }
+          toast.error(result.error || "Failed to submit route report. Please try again.");
+          resetTurnstile();
+          return;
         }
 
         toast.success("Route report submitted! Thank you for improving SmartMap.");

@@ -1,6 +1,7 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
+import { z } from "zod";
 import { unifiedFacilitySchema, partialFacilitySchema } from "@/lib/validation/facility";
 import { roomSchema } from "@/lib/validation/room";
 import { calculateChanges } from "@/lib/logic/change-tracking";
@@ -17,12 +18,57 @@ import {
   deleteRoom as deleteRoomQuery,
   updateRoom,
   getRoomById,
+  getRoomsByFacility,
+  type RoomRow,
 } from "@/lib/supabase/queries/rooms";
 import { deleteImage } from "@/lib/supabase/storage";
 import { assertAdminAction } from "@/lib/auth/server";
-// import type { Facility } from "@/lib/types/facility";
 
 const MAX_HISTORY_ITEMS = 5;
+const ROOM_SELECT =
+  "id, facility_id, room_code, name, description, floor, image_url, image_credit, created_at, updated_at";
+
+const adminRoomCreateSchema = roomSchema.extend({
+  floor: z.preprocess(
+    (val) => (val === "" || val === null ? undefined : val),
+    z.number().int().min(-10).max(100).optional(),
+  ),
+});
+
+const adminRoomUpdateSchema = roomSchema
+  .extend({
+    floor: z.preprocess(
+      (val) => (val === "" ? null : val),
+      z.number().int().min(-10).max(100).nullable().optional(),
+    ),
+  })
+  .partial();
+
+type AdminRoomUpdateInput = z.infer<typeof adminRoomUpdateSchema>;
+
+function buildRoomUpdatePatch(parsed: AdminRoomUpdateInput) {
+  const patch: Record<string, unknown> = {};
+  if (parsed.facilityId !== undefined) patch.facility_id = parsed.facilityId;
+  if (parsed.roomCode !== undefined) patch.room_code = parsed.roomCode;
+  if (parsed.name !== undefined) patch.name = parsed.name || null;
+  if (parsed.description !== undefined) patch.description = parsed.description || null;
+  if (parsed.floor !== undefined) patch.floor = parsed.floor;
+  if (parsed.imageUrl !== undefined) patch.image_url = parsed.imageUrl || null;
+  if (parsed.imageCredit !== undefined) patch.image_credit = parsed.imageCredit || null;
+  return patch;
+}
+
+function normalizeRoomRowForDiff(row: RoomRow): Record<string, unknown> {
+  return {
+    facilityId: row.facility_id,
+    roomCode: row.room_code,
+    name: row.name,
+    description: row.description,
+    floor: row.floor,
+    imageUrl: row.image_url,
+    imageCredit: row.image_credit,
+  };
+}
 
 
 
@@ -94,20 +140,29 @@ export async function updateFacilityAction(id: string, input: unknown) {
 
   const { data: currentFacility } = await getFacilityById({ id, client });
 
-  // Delete old image if being replaced with a new one OR if being cleared
+  // Determine whether the existing hero image should be removed after DB update succeeds
   const inputData = parsed.data as Record<string, unknown>;
-  const isClearing = inputData.imageUrl === null || inputData.imageUrl === '';
-  const isReplacing = inputData.imageUrl && inputData.imageUrl !== currentFacility?.imageUrl;
-  if (currentFacility?.imageUrl && (isClearing || isReplacing)) {
-    await deleteImage(currentFacility.imageUrl, true);
-  }
+  const isClearing = inputData.imageUrl === null || inputData.imageUrl === "";
+  const isReplacing = Boolean(
+    inputData.imageUrl && inputData.imageUrl !== currentFacility?.imageUrl,
+  );
+  const oldImageUrlToDelete =
+    currentFacility?.imageUrl && (isClearing || isReplacing)
+      ? currentFacility.imageUrl
+      : null;
 
   const { data, error } = await updateFacility(id, parsed.data, client);
   if (error) {
     return { error: error.message ?? GENERIC_ERROR };
   }
 
-  const changes = currentFacility ? calculateChanges(currentFacility as unknown as Record<string, unknown>, parsed.data) : {};
+  if (oldImageUrlToDelete) {
+    await deleteImage(oldImageUrlToDelete, true);
+  }
+
+  const changes = currentFacility
+    ? calculateChanges(currentFacility as unknown as Record<string, unknown>, parsed.data)
+    : {};
 
   if (!currentFacility && !Object.keys(changes).length) {
     Object.assign(changes, parsed.data);
@@ -119,7 +174,11 @@ export async function updateFacilityAction(id: string, input: unknown) {
         type: "EDIT_FACILITY",
         targetId: id,
         status: "APPROVED",
-        payload: { ...changes, name: currentFacility?.name, source: "ADMIN" },
+        payload: {
+          ...(currentFacility?.name ? { name: currentFacility.name } : {}),
+          ...changes,
+          source: "ADMIN",
+        },
       },
       admin.serviceClient
     );
@@ -141,18 +200,34 @@ export async function deleteFacilityAction(id: string) {
   const admin = await assertAdminAction();
   if ("error" in admin) return { error: admin.error };
   const client = admin.serviceClient;
-  
-  const { data: facility } = await getFacilityById({ id, client });
+
+  const [{ data: facility }, { data: rooms }] = await Promise.all([
+    getFacilityById({ id, client }),
+    getRoomsByFacility({ facilityId: id, client }),
+  ]);
 
   const { error } = await deleteFacilityQuery(id, client);
   if (error) {
     return { error: error.message ?? GENERIC_ERROR };
   }
 
+  const imagesToDelete = Array.from(
+    new Set(
+      [
+        facility?.imageUrl,
+        ...(rooms ?? []).map((room) => room.image_url),
+      ].filter((url): url is string => typeof url === "string" && url.length > 0),
+    ),
+  );
+
+  if (imagesToDelete.length > 0) {
+    await Promise.allSettled(imagesToDelete.map((url) => deleteImage(url, true)));
+  }
+
   if (facility) {
     await createSuggestion(
       {
-        type: "EDIT_FACILITY", 
+        type: "EDIT_FACILITY",
         targetId: id,
         status: "APPROVED",
         payload: { name: facility.name, deleted: true, source: "ADMIN" },
@@ -170,7 +245,7 @@ export async function createRoomAction(input: unknown) {
   const admin = await assertAdminAction();
   if ("error" in admin) return { error: admin.error };
 
-  const parsed = roomSchema.safeParse(input);
+  const parsed = adminRoomCreateSchema.safeParse(input);
   if (!parsed.success) {
     return { error: ROOM_VALIDATION_ERROR };
   }
@@ -193,6 +268,7 @@ export async function createRoomAction(input: unknown) {
     );
   }
 
+  await revalidateFacilitiesCache();
   revalidatePath("/admin/facilities");
   return { data };
 }
@@ -201,7 +277,7 @@ export async function updateRoomAction(id: string, input: unknown) {
   const admin = await assertAdminAction();
   if ("error" in admin) return { error: admin.error };
 
-  const parsed = roomSchema.partial().safeParse(input);
+  const parsed = adminRoomUpdateSchema.safeParse(input);
   if (!parsed.success) {
     return { error: ROOM_VALIDATION_ERROR };
   }
@@ -210,22 +286,47 @@ export async function updateRoomAction(id: string, input: unknown) {
 
   const { data: currentRoom } = await getRoomById({ id, client });
 
-  // Delete old room image if being replaced with a new one OR if being cleared
+  // Determine whether the existing room image should be removed after DB update succeeds
+  let oldRoomImageUrlToDelete: string | null = null;
   if (currentRoom && !("facility" in currentRoom) && currentRoom.image_url) {
-    const isClearing = parsed.data.imageUrl === null || parsed.data.imageUrl === '';
-    const isReplacing = parsed.data.imageUrl && parsed.data.imageUrl !== currentRoom.image_url;
+    const isClearing = parsed.data.imageUrl === null || parsed.data.imageUrl === "";
+    const isReplacing = Boolean(
+      parsed.data.imageUrl && parsed.data.imageUrl !== currentRoom.image_url,
+    );
     if (isClearing || isReplacing) {
-      await deleteImage(currentRoom.image_url, true);
+      oldRoomImageUrlToDelete = currentRoom.image_url;
     }
   }
 
-  const { data, error } = await updateRoom({ id, ...parsed.data }, client);
+  let data: RoomRow | null = null;
+  let error: { message?: string } | null = null;
+
+  if (parsed.data.floor === null && !roomSchema.partial().safeParse({ floor: null }).success) {
+    const patch = buildRoomUpdatePatch(parsed.data);
+    const directResult = await client
+      .from("rooms")
+      .update(patch)
+      .eq("id", id)
+      .select(ROOM_SELECT)
+      .single();
+    data = (directResult.data as RoomRow | null) ?? null;
+    error = directResult.error;
+  } else {
+    const updateResult = await updateRoom({ id, ...parsed.data }, client);
+    data = updateResult.data;
+    error = updateResult.error;
+  }
+
   if (error) {
     return { error: error.message ?? GENERIC_ERROR };
   }
 
+  if (oldRoomImageUrlToDelete) {
+    await deleteImage(oldRoomImageUrlToDelete, true);
+  }
+
   if (data && currentRoom && !("facility" in currentRoom)) {
-    const changes = calculateChanges(currentRoom as unknown as Record<string, unknown>, parsed.data);
+    const changes = calculateChanges(normalizeRoomRowForDiff(currentRoom), parsed.data);
 
     if (Object.keys(changes).length > 0) {
       await createSuggestion(
@@ -233,7 +334,13 @@ export async function updateRoomAction(id: string, input: unknown) {
           type: "EDIT_ROOM",
           targetId: data.facility_id,
           status: "APPROVED",
-          payload: { ...changes, roomCode: data.room_code, name: currentRoom?.name, source: "ADMIN" },
+          payload: {
+            roomId: data.id,
+            roomCode: data.room_code,
+            ...(currentRoom.name ? { name: currentRoom.name } : {}),
+            ...changes,
+            source: "ADMIN",
+          },
         },
         admin.serviceClient
       );
@@ -264,6 +371,7 @@ export async function updateRoomAction(id: string, input: unknown) {
     });
   }
 
+  await revalidateFacilitiesCache();
   revalidatePath("/admin/facilities");
   return { data };
 }
@@ -279,6 +387,10 @@ export async function deleteRoomAction(id: string) {
     return { error: error.message ?? GENERIC_ERROR };
   }
 
+  if (room && !("facility" in room) && room.image_url) {
+    await deleteImage(room.image_url, true);
+  }
+
   if (room && !("facility" in room)) {
     await createSuggestion(
       {
@@ -291,6 +403,7 @@ export async function deleteRoomAction(id: string) {
     );
   }
 
+  await revalidateFacilitiesCache();
   revalidatePath("/admin/facilities");
   return { data: true };
 }

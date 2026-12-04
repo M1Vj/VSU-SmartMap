@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import test, { mock } from "node:test";
 
 import { verifyTurnstileToken } from "./turnstile.ts";
@@ -77,8 +78,10 @@ test("development verification uses Cloudflare's official test secret", async ()
   mutableEnvironment.NODE_ENV = "development";
   delete process.env.TURNSTILE_SECRET_KEY;
   let submittedBody = "";
+  let submittedSignal: AbortSignal | null | undefined;
   globalThis.fetch = async (_input, init) => {
     submittedBody = String(init?.body);
+    submittedSignal = init?.signal;
     return new Response(JSON.stringify({ success: true }), {
       status: 200,
       headers: { "content-type": "application/json" },
@@ -88,8 +91,14 @@ test("development verification uses Cloudflare's official test secret", async ()
   const result = await verifyTurnstileToken("development-token", "request-id");
 
   assert.deepEqual(result, { success: true });
+  assert.ok(submittedSignal instanceof AbortSignal);
   const params = new URLSearchParams(submittedBody);
   assert.equal(params.get("secret"), "1x0000000000000000000000000000000AA");
   assert.equal(params.get("response"), "development-token");
   assert.equal(params.get("idempotency_key"), "request-id");
+});
+
+test("turnstile helper is a plain server utility without a use server directive", async () => {
+  const source = await readFile(new URL("./turnstile.ts", import.meta.url), "utf8");
+  assert.doesNotMatch(source, /["']use server["']/);
 });

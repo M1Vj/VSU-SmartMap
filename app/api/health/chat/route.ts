@@ -73,7 +73,7 @@ async function recordSyntheticFailure(
 ) {
   await Promise.all([
     finalizeSafely(session, {
-      outcome: "error",
+      outcome: "synthetic",
       selectedModel: options.selectedModel,
       attemptCount: options.attemptCount,
       validationStatus: "fail",
@@ -81,10 +81,14 @@ async function recordSyntheticFailure(
       retrievedRecordIds: options.retrievedRecordIds,
       cacheState: "synthetic_direct",
       errorClass: options.errorClass,
-      metadata: { synthetic: true, groundingOutcome: options.groundingOutcome },
+      metadata: {
+        synthetic: true,
+        probeFailed: true,
+        groundingOutcome: options.groundingOutcome,
+      },
     }),
     alertSafely({
-      outcome: "error",
+      outcome: "synthetic",
       errorClass: options.errorClass,
       releaseId: AI_RELEASE_ID,
       requestId: session.identity.requestId,

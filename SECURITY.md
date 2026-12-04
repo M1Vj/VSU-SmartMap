@@ -2,12 +2,18 @@
 
 ## Supported version
 
-Security fixes target the latest release and the `main` branch.
+Security fixes target the latest release (`v2.0.0`) and the `main` branch.
 
 | Version | Supported |
 | --- | --- |
-| Latest `main` deployment | Yes |
+| `v2.0.0` / Latest `main` deployment | Yes |
 | Older commits and deployments | No |
+
+Implemented production security controls — including defense-in-depth admin
+session enforcement, `proxy.ts` CSP/HSTS headers and privileged route matchers,
+unified trusted-IP rate limiting, server-backed bug/route reports, upload
+verification, and automated CI security gates — are documented in
+[docs/SECURITY_BASELINE.md](docs/SECURITY_BASELINE.md).
 
 ## Reporting a vulnerability
 

@@ -62,6 +62,12 @@ const QUERY_ALIASES: Record<string, string[]> = {
 export const normalizeError = (error: PostgrestError | null) =>
   error ? { ...error, message: `Unable to request: ${error.message}` } : null;
 
+export function clampAiKnowledgeLimit(limit?: number): number {
+  const candidate =
+    typeof limit === "number" && Number.isFinite(limit) ? Math.trunc(limit) : 5;
+  return Math.min(Math.max(candidate, 1), 25);
+}
+
 const resolveClient = async (client?: MaybeClient) =>
   Promise.resolve(client ?? getSupabaseBrowserClient());
 
@@ -182,6 +188,7 @@ export function selectAiKnowledgeForQuery(
   query: string,
   limit = 5
 ): AiKnowledgeChatContext[] {
+  const safeLimit = clampAiKnowledgeLimit(limit);
   const tokens = tokenize(query);
 
   return rows
@@ -198,7 +205,7 @@ export function selectAiKnowledgeForQuery(
       if (b.row.priority !== a.row.priority) return b.row.priority - a.row.priority;
       return a.row.title.localeCompare(b.row.title);
     })
-    .slice(0, limit)
+    .slice(0, safeLimit)
     .map(({ row }) => toChatContext(toAiKnowledgeEntry(row)));
 }
 
@@ -208,7 +215,7 @@ export async function getAiKnowledgeForChat(params: {
   client?: MaybeClient;
 }): Promise<BaseResult<AiKnowledgeChatContext[]>> {
   const supabase = await resolveClient(params.client);
-  const limit = params.limit ?? 5;
+  const limit = clampAiKnowledgeLimit(params.limit);
   const fetchLimit = Math.max(limit * 10, 100);
 
   const rpcResult = await supabase.rpc("search_ai_knowledge_entries", {

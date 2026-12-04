@@ -380,7 +380,8 @@ for (const { label, status, error } of [
     await assert.rejects(executeFindLocation({ query: "Synthetic terminal failure" }, { retrievalMode: "none" }), { status });
     assert.equal(transport.mock.callCount(), 1);
     assert.equal(credential.mock.callCount(), 1);
-    assert.equal(cooldown.mock.callCount(), 0);
+    assert.equal(cooldown.mock.callCount(), 1);
+    assert.equal(cooldown.mock.calls[0]?.arguments[0], fixtureCredentials[0]);
   });
 }
 
@@ -482,4 +483,77 @@ test("trusted request time sets the campus date independently of untrusted text 
     ["2026-11-27T15:59:59.999Z", "2026-12-04T15:59:59.999Z"],
     ["2026-11-27T16:00:00.000Z", "2026-12-04T16:00:00.000Z"],
   ]);
+});
+
+test("executeFindLocation sends CAMPUS_ASSISTANT_PROMPT via config.systemInstruction and captures usageMetadata and followUps", async (t) => {
+  const { getGenerationErrorMetadata } = await import("../chat-fallback.ts");
+  const expectedOutput = {
+    response: "Main Library is verified.",
+    facilities: [],
+    followUps: ["Are there CRs near Main Library?"],
+  };
+  let seenBody: Record<string, unknown> | undefined;
+  mockGemini(t, ({ init }) => {
+    seenBody = JSON.parse(String(init.body));
+    return Response.json({
+      candidates: [{ content: { role: "model", parts: [{ text: JSON.stringify(expectedOutput) }] }, finishReason: "STOP" }],
+      usageMetadata: {
+        promptTokenCount: 412,
+        candidatesTokenCount: 38,
+        totalTokenCount: 450,
+      },
+    });
+  });
+
+  const { executeFindLocation } = await flowModule;
+  const result = await executeFindLocation(
+    { query: "Where is Main Library?" },
+    { retrievalMode: "none" },
+  );
+
+  const systemText = (
+    seenBody?.systemInstruction as { parts?: Array<{ text?: string }> } | undefined
+  )?.parts?.[0]?.text ?? "";
+  const userText = (
+    seenBody?.contents as Array<{ parts?: Array<{ text?: string }> }> | undefined
+  )?.[0]?.parts?.[0]?.text ?? "";
+
+  assert.match(systemText, /Campus SmartMap assistant/);
+  assert.doesNotMatch(userText, /You are the Campus SmartMap assistant/);
+  assert.deepEqual(result.output, expectedOutput);
+  assert.deepEqual(result.operations.generation, {
+    selectedModel: CHAT_MODEL_IDS[0],
+    attemptCount: 1,
+    usageMetadata: {
+      promptTokenCount: 412,
+      candidatesTokenCount: 38,
+      totalTokenCount: 450,
+    },
+  });
+
+  // Also capture usageMetadata + attemptCount on incomplete generation failure.
+  mockGemini(t, () => Response.json({
+    candidates: [{ content: { role: "model", parts: [{ text: '{"response":"cut' }] }, finishReason: "MAX_TOKENS" }],
+    usageMetadata: {
+      promptTokenCount: 500,
+      candidatesTokenCount: 1024,
+      totalTokenCount: 1524,
+    },
+  }));
+  let caught: unknown;
+  try {
+    await executeFindLocation({ query: "Cut off" }, { retrievalMode: "none" });
+  } catch (err) {
+    caught = err;
+  }
+  assert.ok(caught instanceof Error);
+  assert.deepEqual(getGenerationErrorMetadata(caught), {
+    selectedModel: CHAT_MODEL_IDS[0],
+    attemptCount: 1,
+    usageMetadata: {
+      promptTokenCount: 500,
+      candidatesTokenCount: 1024,
+      totalTokenCount: 1524,
+    },
+  });
 });

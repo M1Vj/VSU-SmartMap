@@ -12,20 +12,61 @@ import type {
 } from "@/lib/types";
 
 const CHAT_STORAGE_KEY = "vsu-smartmap-chat";
-const CHAT_CONVERSATION_ID_KEY = "vsu-smartmap-chat-conversation-id";
+export const CHAT_CONVERSATION_ID_KEY = "vsu-smartmap-chat-conversation-id";
 
-type StorageLike = Pick<Storage, "getItem" | "setItem">;
+type StorageLike = Pick<Storage, "getItem" | "setItem"> & {
+  removeItem?: Storage["removeItem"];
+};
+
+const UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+function createMessageId(): string {
+  return typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+    ? crypto.randomUUID()
+    : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+}
+
+function getSafeLocalStorage(): StorageLike | null {
+  if (typeof window === "undefined") return null;
+  try {
+    if (typeof localStorage !== "undefined") return localStorage;
+    return window.localStorage ?? null;
+  } catch {
+    return null;
+  }
+}
 
 export function getOrCreateConversationId(
-  storage: StorageLike,
-  createUuid: () => string = () => crypto.randomUUID(),
-) {
-  const stored = storage.getItem(CHAT_CONVERSATION_ID_KEY);
-  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(stored ?? "")) {
+  storage: StorageLike | null,
+  createUuid: () => string = createMessageId,
+): string {
+  let stored: string | null = null;
+  if (storage) {
+    try {
+      stored = storage.getItem(CHAT_CONVERSATION_ID_KEY);
+    } catch {
+      stored = null;
+    }
+  }
+  if (UUID_PATTERN.test(stored ?? "")) {
     return stored!;
   }
+  return rotateConversationId(storage, createUuid);
+}
+
+export function rotateConversationId(
+  storage: StorageLike | null,
+  createUuid: () => string = createMessageId,
+): string {
   const conversationId = createUuid();
-  storage.setItem(CHAT_CONVERSATION_ID_KEY, conversationId);
+  if (storage) {
+    try {
+      storage.setItem(CHAT_CONVERSATION_ID_KEY, conversationId);
+    } catch {
+      // Ignore storage errors (private browsing / quota exceeded)
+    }
+  }
   return conversationId;
 }
 
@@ -49,10 +90,50 @@ export function readFeedbackCredentials(payload: unknown): ChatFeedbackCredentia
     : undefined;
 }
 
-function createMessageId() {
-  return typeof crypto !== "undefined" && crypto.randomUUID
-    ? crypto.randomUUID()
-    : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+export function parseFollowUps(payload: unknown): {
+  followUp: string | null;
+  followUps?: string[];
+} {
+  if (!payload || typeof payload !== "object") {
+    return { followUp: null };
+  }
+  const record = payload as { followUp?: unknown; followUps?: unknown };
+  const followUp =
+    typeof record.followUp === "string" && record.followUp.trim()
+      ? record.followUp.trim()
+      : null;
+
+  const seen = new Set<string>();
+  const followUps: string[] = [];
+  if (Array.isArray(record.followUps)) {
+    for (const item of record.followUps) {
+      if (typeof item !== "string") continue;
+      const trimmed = item.trim();
+      if (!trimmed) continue;
+      const key = trimmed.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      followUps.push(trimmed);
+    }
+  }
+
+  return {
+    followUp,
+    ...(followUps.length > 0 ? { followUps } : {}),
+  };
+}
+
+export function extractSseDataPayload(block: string): string | null {
+  const dataLines = block
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.startsWith("data:"))
+    .map((line) => line.slice(5).trim());
+
+  if (dataLines.length === 0) return null;
+  const payloadRaw = dataLines.join("\n").trim();
+  if (!payloadRaw || payloadRaw === "[DONE]") return null;
+  return payloadRaw;
 }
 
 function applyTruncation(messages: ChatMessage[]) {
@@ -60,9 +141,10 @@ function applyTruncation(messages: ChatMessage[]) {
 }
 
 function loadMessagesFromStorage(): ChatMessage[] {
-  if (typeof window === "undefined") return [];
+  const storage = getSafeLocalStorage();
+  if (!storage) return [];
   try {
-    const stored = localStorage.getItem(CHAT_STORAGE_KEY);
+    const stored = storage.getItem(CHAT_STORAGE_KEY);
     if (!stored) return [];
     const parsed = JSON.parse(stored);
     if (!Array.isArray(parsed)) return [];
@@ -76,9 +158,10 @@ function loadMessagesFromStorage(): ChatMessage[] {
 }
 
 function saveMessagesToStorage(messages: ChatMessage[]) {
-  if (typeof window === "undefined") return;
+  const storage = getSafeLocalStorage();
+  if (!storage) return;
   try {
-    localStorage.setItem(CHAT_STORAGE_KEY, JSON.stringify(messages));
+    storage.setItem(CHAT_STORAGE_KEY, JSON.stringify(messages));
   } catch (error) {
     if (error instanceof DOMException && error.name === "QuotaExceededError") {
       console.warn("Chat history storage quota exceeded");
@@ -87,10 +170,12 @@ function saveMessagesToStorage(messages: ChatMessage[]) {
 }
 
 function clearMessagesFromStorage() {
-  if (typeof window === "undefined") return;
+  const storage = getSafeLocalStorage();
+  if (!storage) return;
   try {
-    localStorage.removeItem(CHAT_STORAGE_KEY);
+    storage.removeItem?.(CHAT_STORAGE_KEY);
   } catch {
+    // Ignore storage errors
   }
 }
 
@@ -107,16 +192,25 @@ export function useChat({ streaming = true }: UseChatOptions = {}) {
   const abortControllerRef = useRef<AbortController | null>(null);
   const initialized = useRef(false);
   const conversationIdRef = useRef<string | null>(null);
+  const requestIdRef = useRef(0);
 
   useEffect(() => {
     if (!initialized.current) {
-      conversationIdRef.current = getOrCreateConversationId(localStorage);
+      conversationIdRef.current = getOrCreateConversationId(getSafeLocalStorage());
       const storedMessages = loadMessagesFromStorage();
       if (storedMessages.length > 0) {
         setState((prev) => ({ ...prev, messages: storedMessages }));
       }
       initialized.current = true;
     }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      requestIdRef.current += 1;
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
+    };
   }, []);
 
   useEffect(() => {
@@ -129,11 +223,15 @@ export function useChat({ streaming = true }: UseChatOptions = {}) {
     async (
       content: string,
       baseMessages: ChatMessage[],
-      userMessage: ChatMessage
+      userMessage: ChatMessage,
+      requestId: number,
+      controller: AbortController,
     ) => {
       const assistantId = createMessageId();
       const messagesWithUser = applyTruncation([...baseMessages, userMessage]);
       const contextPayload = prepareChatContextPayload(baseMessages);
+
+      const isCurrentRequest = () => requestIdRef.current === requestId;
 
       setState({
         messages: messagesWithUser,
@@ -141,7 +239,8 @@ export function useChat({ streaming = true }: UseChatOptions = {}) {
         error: null,
       });
 
-      const addAssistantPlaceholder = () =>
+      const addAssistantPlaceholder = () => {
+        if (!isCurrentRequest()) return;
         setState((prev) => ({
           ...prev,
           messages: applyTruncation([
@@ -154,31 +253,41 @@ export function useChat({ streaming = true }: UseChatOptions = {}) {
             },
           ]),
         }));
+      };
 
       const updateAssistantMessage = (
         updater: (message: ChatMessage) => ChatMessage
-      ) =>
+      ) => {
+        if (!isCurrentRequest()) return;
         setState((prev) => ({
           ...prev,
           messages: prev.messages.map((message) =>
             message.id === assistantId ? updater(message) : message
           ),
         }));
+      };
 
       try {
+        const conversationId =
+          conversationIdRef.current ??
+          (conversationIdRef.current = getOrCreateConversationId(getSafeLocalStorage()));
+
         const res = await fetch("/api/chat", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(buildChatRequestBody({
-            message: content,
-            history: contextPayload.history,
-            summary: contextPayload.summary,
-            streaming,
-            conversationId:
-              conversationIdRef.current ?? getOrCreateConversationId(localStorage),
-          })),
-          signal: abortControllerRef.current!.signal,
+          body: JSON.stringify(
+            buildChatRequestBody({
+              message: content,
+              history: contextPayload.history,
+              summary: contextPayload.summary,
+              streaming,
+              conversationId,
+            }),
+          ),
+          signal: controller.signal,
         });
+
+        if (!isCurrentRequest()) return false;
 
         if (!res.ok) {
           const maybeError = await res.json().catch(() => null);
@@ -199,101 +308,125 @@ export function useChat({ streaming = true }: UseChatOptions = {}) {
           let events: EventMatch[] | undefined;
           let boardingHouses: BoardingHouseMatch[] | undefined;
           let followUp: string | null = null;
+          let followUps: string[] | undefined;
           let feedbackCredentials: ChatFeedbackCredentials | undefined;
 
-          while (!receivedFinal) {
-            const { done, value } = await reader.read();
-            if (done) break;
+          const processSseBlock = (block: string) => {
+            if (!isCurrentRequest()) return;
+            const payloadRaw = extractSseDataPayload(block);
+            if (!payloadRaw) return;
 
-            buffer += decoder.decode(value, { stream: true });
-            const lines = buffer.split("\n\n");
-            buffer = lines.pop() ?? "";
+            let payload: unknown;
+            try {
+              payload = JSON.parse(payloadRaw);
+            } catch {
+              return;
+            }
 
-            for (const event of lines) {
-              const line = event.trim();
-              if (!line.startsWith("data:")) continue;
+            if (!payload || typeof payload !== "object") return;
+            const type = (payload as { type?: string }).type;
 
-              const payloadRaw = line.slice(5).trim();
-              if (!payloadRaw || payloadRaw === "[DONE]") continue;
+            if (
+              type === "chunk" &&
+              typeof (payload as { content?: unknown }).content === "string"
+            ) {
+              fullContent += (payload as { content: string }).content;
+              updateAssistantMessage((message) => ({
+                ...message,
+                content: fullContent,
+              }));
+            } else if (type === "final") {
+              const finalContent = (payload as { content?: unknown }).content;
+              if (typeof finalContent !== "string" || !finalContent.trim()) return;
+              receivedFinal = true;
+              resolvedFinalContent = finalContent;
 
-              let payload: unknown;
-              try {
-                payload = JSON.parse(payloadRaw);
-              } catch {
-                continue;
+              const maybeFacilities = (payload as {
+                facilities?: FacilityMatch[];
+              }).facilities;
+              facilities = Array.isArray(maybeFacilities)
+                ? maybeFacilities
+                : undefined;
+
+              const maybeEvents = (payload as {
+                events?: EventMatch[];
+              }).events;
+              events = Array.isArray(maybeEvents) ? maybeEvents : undefined;
+
+              const maybeBoardingHouses = (payload as {
+                boardingHouses?: BoardingHouseMatch[];
+              }).boardingHouses;
+              boardingHouses = Array.isArray(maybeBoardingHouses)
+                ? maybeBoardingHouses
+                : undefined;
+
+              const parsedFollowUps = parseFollowUps(payload);
+              followUp = parsedFollowUps.followUp;
+              followUps = parsedFollowUps.followUps;
+              feedbackCredentials = readFeedbackCredentials(payload);
+
+              updateAssistantMessage((message) => ({
+                ...message,
+                content: finalContent,
+                facilities,
+                events,
+                boardingHouses,
+                followUp,
+                followUps,
+                ...feedbackCredentials,
+              }));
+            } else if (
+              type === "error" &&
+              (payload as { error?: unknown }).error
+            ) {
+              const message =
+                typeof (payload as { error?: unknown }).error === "string"
+                  ? (payload as { error: string }).error
+                  : "Chat failed";
+              throw new Error(message);
+            }
+          };
+
+          try {
+            while (!receivedFinal) {
+              const { done, value } = await reader.read();
+              if (!isCurrentRequest()) return false;
+
+              if (done) {
+                buffer = (buffer + decoder.decode()).replace(/\r\n/g, "\n");
+                for (const block of buffer.split("\n\n")) {
+                  if (receivedFinal || !isCurrentRequest()) break;
+                  processSseBlock(block);
+                }
+                break;
               }
 
-              if (!payload || typeof payload !== "object") continue;
-              const type = (payload as { type?: string }).type;
+              buffer = (buffer + decoder.decode(value, { stream: true })).replace(
+                /\r\n/g,
+                "\n",
+              );
+              const blocks = buffer.split("\n\n");
+              buffer = blocks.pop() ?? "";
 
-              if (
-                type === "chunk" &&
-                typeof (payload as { content?: unknown }).content === "string"
-              ) {
-                fullContent += (payload as { content: string }).content;
-                updateAssistantMessage((message) => ({
-                  ...message,
-                  content: fullContent,
-                }));
-              } else if (type === "final") {
-                const finalContent = (payload as { content?: unknown }).content;
-                if (typeof finalContent !== "string" || !finalContent.trim()) continue;
-                receivedFinal = true;
-                resolvedFinalContent = finalContent;
-
-                const maybeFacilities = (payload as {
-                  facilities?: FacilityMatch[];
-                }).facilities;
-                facilities = Array.isArray(maybeFacilities)
-                  ? maybeFacilities
-                  : undefined;
-
-                const maybeEvents = (payload as {
-                  events?: EventMatch[];
-                }).events;
-                events = Array.isArray(maybeEvents)
-                  ? maybeEvents
-                  : undefined;
-
-                const maybeBoardingHouses = (payload as {
-                  boardingHouses?: BoardingHouseMatch[];
-                }).boardingHouses;
-                boardingHouses = Array.isArray(maybeBoardingHouses)
-                  ? maybeBoardingHouses
-                  : undefined;
-
-                const maybeFollowUp = (payload as { followUp?: unknown })
-                  .followUp;
-                followUp =
-                  typeof maybeFollowUp === "string" && maybeFollowUp.trim()
-                    ? maybeFollowUp
-                    : null;
-                feedbackCredentials = readFeedbackCredentials(payload);
-
-                updateAssistantMessage((message) => ({
-                  ...message,
-                  content: finalContent,
-                  facilities,
-                  events,
-                  boardingHouses,
-                  followUp,
-                  ...feedbackCredentials,
-                }));
-                break;
-              } else if (
-                type === "error" &&
-                (payload as { error?: unknown }).error
-              ) {
-                const message =
-                  typeof (payload as { error?: unknown }).error === "string"
-                    ? (payload as { error: string }).error
-                    : "Chat failed";
-                throw new Error(message);
+              for (const block of blocks) {
+                if (receivedFinal || !isCurrentRequest()) break;
+                processSseBlock(block);
               }
             }
+          } finally {
+            reader.releaseLock();
           }
 
-          reader.releaseLock();
+          if (!isCurrentRequest()) {
+            setState((prev) => ({
+              ...prev,
+              messages: prev.messages.filter(
+                (message) => !(message.id === assistantId && !message.content.trim()),
+              ),
+            }));
+            return false;
+          }
+
           if (!receivedFinal) {
             throw new Error("The reply was interrupted. Please try again.");
           }
@@ -304,15 +437,16 @@ export function useChat({ streaming = true }: UseChatOptions = {}) {
             messages: prev.messages.map((message) =>
               message.id === assistantId
                 ? {
-                  ...message,
-                  content: resolvedFinalContent,
-                  facilities,
-                  events,
-                  boardingHouses,
-                  followUp,
-                  ...feedbackCredentials,
-                }
-                : message
+                    ...message,
+                    content: resolvedFinalContent,
+                    facilities,
+                    events,
+                    boardingHouses,
+                    followUp,
+                    followUps,
+                    ...feedbackCredentials,
+                  }
+                : message,
             ),
           }));
           return true;
@@ -324,15 +458,20 @@ export function useChat({ streaming = true }: UseChatOptions = {}) {
           events?: EventMatch[];
           boardingHouses?: BoardingHouseMatch[];
           followUp?: string | null;
+          followUps?: string[];
           turnId?: string;
           feedbackToken?: string;
           requestId?: string;
           error?: string;
         };
 
+        if (!isCurrentRequest()) return false;
+
         if (data.error) {
           throw new Error(data.error);
         }
+
+        const parsedFollowUps = parseFollowUps(data);
 
         const assistantMessage: ChatMessage = {
           id: assistantId,
@@ -342,7 +481,8 @@ export function useChat({ streaming = true }: UseChatOptions = {}) {
           facilities: data.facilities,
           events: data.events,
           boardingHouses: data.boardingHouses,
-          followUp: data.followUp ?? null,
+          followUp: parsedFollowUps.followUp,
+          followUps: parsedFollowUps.followUps,
           ...readFeedbackCredentials(data),
         };
 
@@ -353,8 +493,15 @@ export function useChat({ streaming = true }: UseChatOptions = {}) {
         }));
         return true;
       } catch (err) {
-        if (err instanceof Error && err.name === "AbortError") {
-          setState((prev) => ({ ...prev, isLoading: false }));
+        const isCurrent = isCurrentRequest();
+        if ((err instanceof Error && err.name === "AbortError") || !isCurrent) {
+          setState((prev) => ({
+            ...prev,
+            messages: prev.messages.filter(
+              (message) => !(message.id === assistantId && !message.content.trim()),
+            ),
+            ...(isCurrent ? { isLoading: false } : {}),
+          }));
           return false;
         }
 
@@ -381,7 +528,7 @@ export function useChat({ streaming = true }: UseChatOptions = {}) {
         return false;
       }
     },
-    [streaming]
+    [streaming],
   );
 
   const sendMessage = useCallback(
@@ -391,8 +538,10 @@ export function useChat({ streaming = true }: UseChatOptions = {}) {
       const trimmed = content.trim();
       if (!trimmed) return false;
 
+      const requestId = ++requestIdRef.current;
       abortControllerRef.current?.abort();
-      abortControllerRef.current = new AbortController();
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
 
       const userMessage: ChatMessage = {
         id: createMessageId(),
@@ -401,14 +550,30 @@ export function useChat({ streaming = true }: UseChatOptions = {}) {
         timestamp: new Date(),
       };
 
-      return executeRequest(trimmed, state.messages, userMessage);
+      return executeRequest(trimmed, state.messages, userMessage, requestId, controller);
     },
-    [state.messages, executeRequest]
+    [state.messages, executeRequest],
   );
 
-  const clearMessages = useCallback(() => {
+  const stopGeneration = useCallback(() => {
+    requestIdRef.current += 1;
     abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+    setState((prev) => ({
+      ...prev,
+      isLoading: false,
+      messages: prev.messages.filter(
+        (message) => !(message.role === "assistant" && !message.content.trim() && !message.isError),
+      ),
+    }));
+  }, []);
+
+  const clearMessages = useCallback(() => {
+    requestIdRef.current += 1;
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
     clearMessagesFromStorage();
+    conversationIdRef.current = rotateConversationId(getSafeLocalStorage());
     setState({
       messages: [],
       isLoading: false,
@@ -429,11 +594,13 @@ export function useChat({ streaming = true }: UseChatOptions = {}) {
     const cleanedMessages = state.messages.filter(
       (msg) =>
         !(msg.role === "assistant" && msg.isError) &&
-        msg.id !== lastUserMessage.id
+        msg.id !== lastUserMessage.id,
     );
 
+    const requestId = ++requestIdRef.current;
     abortControllerRef.current?.abort();
-    abortControllerRef.current = new AbortController();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
 
     const userMessage: ChatMessage = {
       id: createMessageId(),
@@ -442,7 +609,13 @@ export function useChat({ streaming = true }: UseChatOptions = {}) {
       timestamp: new Date(),
     };
 
-    return executeRequest(lastUserMessage.content, cleanedMessages, userMessage);
+    return executeRequest(
+      lastUserMessage.content,
+      cleanedMessages,
+      userMessage,
+      requestId,
+      controller,
+    );
   }, [state.messages, executeRequest]);
 
   return {
@@ -450,6 +623,7 @@ export function useChat({ streaming = true }: UseChatOptions = {}) {
     isLoading: state.isLoading,
     error: state.error,
     sendMessage,
+    stopGeneration,
     clearMessages,
     retryLastMessage,
   };

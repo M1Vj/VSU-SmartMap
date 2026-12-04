@@ -34,6 +34,7 @@ export interface StoredScheduleConflict {
   scope: ScheduleScope;
   courseId: string;
   local?: ScheduleCourse;
+  localDeleted?: boolean;
   remote?: ScheduleCourse;
   remoteDeleted?: boolean;
   serverRevision: number;

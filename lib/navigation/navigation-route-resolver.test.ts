@@ -442,3 +442,73 @@ test("a geolocation update supersedes a delayed schedule handoff route", async (
   assert.equal(oldSignal?.aborted, true);
   assert.deepEqual(published, ["new-geolocation-route"]);
 });
+
+test("outside-to-inside fails early with a campus-path error before calling external routing when internal routing fails", async () => {
+  const { dependencies: deps } = dependencies(false, true);
+  let externalCalled = false;
+  deps.buildInternalRoute = () => null;
+  deps.externalPath = async () => {
+    externalCalled = true;
+    return route("external");
+  };
+
+  await assert.rejects(
+    resolveNavigationRoute({
+      start: { lat: 1, lng: 1 },
+      end: { lat: 2, lng: 2 },
+      mode: "walking",
+      signal: new AbortController().signal,
+      dependencies: deps,
+    }),
+    /open campus path/i,
+  );
+  assert.equal(externalCalled, false);
+});
+
+test("inside-to-outside fails early with a campus-path error before calling external routing when internal routing fails", async () => {
+  const { dependencies: deps } = dependencies(true, false);
+  let externalCalled = false;
+  deps.buildInternalRoute = () => null;
+  deps.externalPath = async () => {
+    externalCalled = true;
+    return route("external");
+  };
+
+  await assert.rejects(
+    resolveNavigationRoute({
+      start: { lat: 1, lng: 1 },
+      end: { lat: 2, lng: 2 },
+      mode: "walking",
+      signal: new AbortController().signal,
+      dependencies: deps,
+    }),
+    /open campus path/i,
+  );
+  assert.equal(externalCalled, false);
+});
+
+test("outside-to-inside falls back to the next-best open gate when the closest gate has no internal route", async () => {
+  const { dependencies: deps } = dependencies(false, true);
+  const blockedGate = { id: "gate-blocked", lat: 3.1, lng: 3.1, type: "node" as const };
+  const openGate = { id: "gate-open", lat: 3.2, lng: 3.2, type: "node" as const };
+  let externalTarget: { lat: number; lng: number } | null = null;
+
+  const result = await resolveNavigationRoute({
+    start: { lat: 1, lng: 1 },
+    end: { lat: 2, lng: 2 },
+    mode: "walking",
+    signal: new AbortController().signal,
+    dependencies: {
+      ...deps,
+      findGates: () => [blockedGate, openGate],
+      buildInternalRoute: (from) => (from.lat === openGate.lat ? route("internal-open", { lat: openGate.lat, lng: openGate.lng }, { lat: 2, lng: 2 }) : null),
+      externalPath: async (start, end) => {
+        externalTarget = { lat: end.lat, lng: end.lng };
+        return route("external-open", start, end);
+      },
+    },
+  });
+
+  assert.deepEqual(externalTarget, { lat: openGate.lat, lng: openGate.lng });
+  assert.equal(result.path.some((node) => node.id === "internal-open"), true);
+});

@@ -13,40 +13,130 @@ import {
   type OwnerOfferingInput,
 } from "@/lib/boarding-houses/owner-validation";
 import {
+  OWNER_SUBMITTABLE_LISTING_STATUSES,
+  canOwnerEditListingStatus,
+  canOwnerSubmitListingStatus,
+  computeListingRequiresReview,
+  hasPdfMagicBytes,
+  isValidKeptOfferingImagePath,
+  normalizeVerificationDocumentFilename,
+  resolveListingAmenityFlags,
+  type ExistingOfferingSnapshot,
+} from "@/lib/boarding-houses/owner-security";
+import {
   assertOwnerAction,
   getAuthorizedSession,
 } from "@/lib/auth/server";
 import { notifyAdmins } from "@/lib/notifications/service";
 import { getSupabaseServiceRoleClient } from "@/lib/supabase/server-client";
+import { revalidateBoardingHousesCache } from "@/lib/supabase/queries/boarding-houses.server";
 import { STORAGE_LIMITS } from "@/lib/constants/storage";
 import {
   VERIFICATION_DOCUMENT_BUCKET,
   buildVerificationDocumentPath,
   type VerificationDocumentLabel,
 } from "@/lib/storage/verification-document-path";
+import {
+  inspectSuggestionImage,
+  UploadPolicyError,
+} from "@/lib/uploads/policy";
 
 const MAX_DOCUMENT_BYTES = 10 * 1024 * 1024;
-const ALLOWED_DOCUMENT_TYPES = new Set([
-  "image/png",
-  "image/jpeg",
-  "image/webp",
-  "application/pdf",
-]);
 
 const PHOTO_BUCKET = "boarding-house-photos";
 const MAX_PHOTOS = 8;
 const MAX_PHOTO_BYTES = STORAGE_LIMITS.compressedMaxMB * 1024 * 1024;
-const PHOTO_EXTENSIONS: Record<string, string> = {
-  "image/webp": "webp",
-};
+const NORMALIZED_PHOTO_MIME = "image/webp";
+const NORMALIZED_PHOTO_EXT = "webp";
 
 type ActionResult = {
   error?: string;
   message?: string;
 };
 
+type ValidatedDocument = {
+  bytes: Buffer;
+  contentType: "application/pdf" | "image/webp";
+  originalFilename: string;
+};
+
+type ValidatedPhoto = {
+  bytes: Buffer;
+  contentType: "image/webp";
+};
+
 const GENERIC_SAVE_ERROR =
   "Could not save your listing. Please check your details and try again.";
+
+async function revalidateListingSurfaces(
+  listingId?: string,
+  slug?: string | null,
+): Promise<void> {
+  revalidatePath("/owner");
+  if (listingId) {
+    revalidatePath(`/owner/listings/${listingId}/edit`);
+  }
+  revalidatePath("/boarding-houses");
+  if (slug) {
+    revalidatePath(`/boarding-houses/${slug}`);
+  }
+  await revalidateBoardingHousesCache();
+}
+
+async function inspectOwnerPhoto(file: File): Promise<ValidatedPhoto | { error: string }> {
+  try {
+    const inspected = await inspectSuggestionImage(file);
+    if (inspected.bytes.byteLength > MAX_PHOTO_BYTES) {
+      return {
+        error: `Each photo must be ${STORAGE_LIMITS.compressedMaxMB} MB or smaller after compression.`,
+      };
+    }
+    return {
+      bytes: inspected.bytes,
+      contentType: NORMALIZED_PHOTO_MIME,
+    };
+  } catch (error) {
+    if (error instanceof UploadPolicyError) {
+      return { error: error.message };
+    }
+    return { error: "Could not validate the uploaded photo. Please choose a valid image." };
+  }
+}
+
+async function inspectVerificationDocument(
+  file: File,
+): Promise<ValidatedDocument | { error: string }> {
+  if (file.size <= 0 || file.size > MAX_DOCUMENT_BYTES) {
+    return { error: "Each document must be 10MB or smaller." };
+  }
+
+  const rawBytes = Buffer.from(await file.arrayBuffer());
+  if (rawBytes.byteLength <= 0 || rawBytes.byteLength > MAX_DOCUMENT_BYTES) {
+    return { error: "Each document must be 10MB or smaller." };
+  }
+
+  if (hasPdfMagicBytes(rawBytes)) {
+    return {
+      bytes: rawBytes,
+      contentType: "application/pdf",
+      originalFilename: file.name,
+    };
+  }
+
+  try {
+    const inspected = await inspectSuggestionImage(file);
+    return {
+      bytes: inspected.bytes,
+      contentType: "image/webp",
+      originalFilename: file.name,
+    };
+  } catch (error) {
+    if (error instanceof UploadPolicyError) {
+      return { error: error.message };
+    }
+    return { error: "Documents must be a valid image (PNG, JPG, WebP, HEIC) or PDF file." };
+  }
+}
 
 export async function submitOwnerApplication(formData: FormData): Promise<ActionResult> {
   const session = await getAuthorizedSession();
@@ -69,9 +159,12 @@ export async function submitOwnerApplication(formData: FormData): Promise<Action
     return { error: "Upload both an identity document and proof of listing authority." };
   }
 
-  const documentError =
-    validateDocument(identityDocument) ?? validateDocument(authorityDocument);
-  if (documentError) return { error: documentError };
+  const [inspectedIdentity, inspectedAuthority] = await Promise.all([
+    inspectVerificationDocument(identityDocument),
+    inspectVerificationDocument(authorityDocument),
+  ]);
+  if ("error" in inspectedIdentity) return { error: inspectedIdentity.error };
+  if ("error" in inspectedAuthority) return { error: inspectedAuthority.error };
 
   const serviceClient = getSupabaseServiceRoleClient();
   const { data: existingApplication } = await serviceClient
@@ -102,21 +195,49 @@ export async function submitOwnerApplication(formData: FormData): Promise<Action
     return { error: "Could not submit your application. Please try again." };
   }
 
+  const uploadedPaths: string[] = [];
+
+  const rollbackApplication = async () => {
+    if (uploadedPaths.length > 0) {
+      const { error: storageCleanupError } = await serviceClient.storage
+        .from(VERIFICATION_DOCUMENT_BUCKET)
+        .remove(uploadedPaths);
+      if (storageCleanupError) {
+        console.error("submitOwnerApplication storage rollback failed", storageCleanupError);
+      }
+    }
+    const { error: deleteError } = await serviceClient
+      .from("owner_applications")
+      .delete()
+      .eq("id", application.id);
+    if (deleteError) {
+      console.error("submitOwnerApplication row rollback failed", deleteError);
+    }
+  };
+
   const uploadResult = await uploadVerificationDocument({
     applicationId: application.id,
     userId: session.user.id,
     label: "identity",
-    file: identityDocument,
+    document: inspectedIdentity,
   });
-  if (uploadResult.error) return { error: uploadResult.error };
+  if ("error" in uploadResult) {
+    await rollbackApplication();
+    return { error: uploadResult.error };
+  }
+  uploadedPaths.push(uploadResult.storagePath);
 
   const authorityUploadResult = await uploadVerificationDocument({
     applicationId: application.id,
     userId: session.user.id,
     label: "authority",
-    file: authorityDocument,
+    document: inspectedAuthority,
   });
-  if (authorityUploadResult.error) return { error: authorityUploadResult.error };
+  if ("error" in authorityUploadResult) {
+    await rollbackApplication();
+    return { error: authorityUploadResult.error };
+  }
+  uploadedPaths.push(authorityUploadResult.storagePath);
 
   await notifyAdmins({
     eventType: "owner_application_submitted",
@@ -135,6 +256,7 @@ export async function submitOwnerApplication(formData: FormData): Promise<Action
     client: serviceClient,
   });
 
+  revalidatePath("/owner/apply");
   revalidatePath("/admin/boarding-houses");
   revalidatePath("/admin/notifications");
   return { message: "Application submitted. An admin will review it before listings can go live." };
@@ -151,6 +273,11 @@ export async function createOwnerListing(formData: FormData): Promise<ActionResu
   }
 
   const aggregates = deriveListingAggregates(parsed.data.offerings);
+  const amenityFlags = resolveListingAmenityFlags({
+    formAirConditioning: parsed.data.airConditioning,
+    formPrivateBathroom: parsed.data.privateBathroom,
+    offerings: parsed.data.offerings,
+  });
 
   const serviceClient = getSupabaseServiceRoleClient();
   const { data: ownerProfile, error: ownerError } = await serviceClient
@@ -191,10 +318,10 @@ export async function createOwnerListing(formData: FormData): Promise<ActionResu
       furnished: parsed.data.furnished,
       water_included: parsed.data.waterIncluded,
       electricity_included: parsed.data.electricityIncluded,
-      private_bathroom: parsed.data.privateBathroom || aggregates.privateBathroom,
+      private_bathroom: amenityFlags.privateBathroom,
       advance_months: parsed.data.advanceMonths,
       deposit_months: parsed.data.depositMonths,
-      air_conditioning: parsed.data.airConditioning || aggregates.hasAircon,
+      air_conditioning: amenityFlags.airConditioning,
       laundry_area: parsed.data.laundryArea,
       drying_area: parsed.data.dryingArea,
       parking: parsed.data.parking,
@@ -217,12 +344,14 @@ export async function createOwnerListing(formData: FormData): Promise<ActionResu
     return { error: GENERIC_SAVE_ERROR };
   }
 
+  // New listing has zero existing offering photos in DB.
   const offeringBuild = await buildOfferingRowsWithImages(
     serviceClient,
     listing.id,
     parsed.data.offerings,
     parsed.data.occupancyPolicies[0],
     formData,
+    new Set<string>(),
   );
   if ("error" in offeringBuild) {
     const { error: cleanupError } = await serviceClient
@@ -254,23 +383,32 @@ export async function createOwnerListing(formData: FormData): Promise<ActionResu
     return { error: GENERIC_SAVE_ERROR };
   }
 
-  const photoResult = await syncListingPhotos(
+  const photoPlan = await prepareListingPhotoSync(
     serviceClient,
     listing.id,
-    parsed.data.name,
     formData,
   );
-  if ("error" in photoResult) {
-    console.error("createOwnerListing photo sync failed", photoResult.error);
-  } else if (photoResult.thumbnailPath) {
-    const { error: thumbError } = await serviceClient
-      .from("boarding_house_listings")
-      .update({ thumbnail_url: photoResult.thumbnailPath })
-      .eq("id", listing.id);
-    if (thumbError) console.error("createOwnerListing thumbnail sync failed", thumbError);
+  if ("error" in photoPlan) {
+    console.error("createOwnerListing photo prepare failed", photoPlan.error);
+  } else {
+    const commitResult = await commitListingPhotoSync(
+      serviceClient,
+      listing.id,
+      parsed.data.name,
+      photoPlan,
+    );
+    if ("error" in commitResult) {
+      console.error("createOwnerListing photo commit failed", commitResult.error);
+    } else if (photoPlan.thumbnailPath) {
+      const { error: thumbError } = await serviceClient
+        .from("boarding_house_listings")
+        .update({ thumbnail_url: photoPlan.thumbnailPath })
+        .eq("id", listing.id);
+      if (thumbError) console.error("createOwnerListing thumbnail sync failed", thumbError);
+    }
   }
 
-  revalidatePath("/owner");
+  await revalidateListingSurfaces(listing.id, slug);
   redirect("/owner");
 }
 
@@ -289,6 +427,13 @@ export async function updateOfferingSlots(
   const serviceClient = getSupabaseServiceRoleClient();
   const ownership = await loadOwnedListing(serviceClient, owner.user.id, listingId);
   if ("error" in ownership) return { error: ownership.error };
+
+  if (!canOwnerEditListingStatus(ownership.listing.status)) {
+    return {
+      error:
+        "This listing was suspended by an admin and cannot be modified. Please contact the administrators.",
+    };
+  }
 
   const { data: offering, error: offeringError } = await serviceClient
     .from("boarding_house_offerings")
@@ -332,7 +477,7 @@ export async function updateOfferingSlots(
     return { error: GENERIC_SAVE_ERROR };
   }
 
-  revalidatePath("/owner");
+  await revalidateListingSurfaces(ownership.listing.id, ownership.listing.slug);
   return { message: "Availability updated." };
 }
 
@@ -344,25 +489,41 @@ export async function submitListingForReview(listingId: string): Promise<ActionR
   const ownership = await loadOwnedListing(serviceClient, owner.user.id, listingId);
   if ("error" in ownership) return { error: ownership.error };
 
-  if (ownership.listing.status === "suspended") {
+  if (!canOwnerEditListingStatus(ownership.listing.status)) {
     return {
       error:
         "This listing was suspended by an admin. Please resolve the issue with the administrators before resubmitting.",
     };
   }
 
-  const { error: updateError } = await serviceClient
+  if (!canOwnerSubmitListingStatus(ownership.listing.status)) {
+    return {
+      error:
+        "Only draft, rejected, or unpublished listings can be submitted for review.",
+    };
+  }
+
+  const { data: updatedListing, error: updateError } = await serviceClient
     .from("boarding_house_listings")
     .update({
       status: "pending_review",
       submitted_at: new Date().toISOString(),
       moderation_note: null,
     })
-    .eq("id", ownership.listing.id);
+    .eq("id", ownership.listing.id)
+    .in("status", [...OWNER_SUBMITTABLE_LISTING_STATUSES])
+    .select("id")
+    .maybeSingle();
 
   if (updateError) {
     console.error("submitListingForReview update failed", updateError);
     return { error: GENERIC_SAVE_ERROR };
+  }
+  if (!updatedListing) {
+    return {
+      error:
+        "Only draft, rejected, or unpublished listings can be submitted for review.",
+    };
   }
 
   await notifyAdmins({
@@ -380,7 +541,7 @@ export async function submitListingForReview(listingId: string): Promise<ActionR
     client: serviceClient,
   });
 
-  revalidatePath("/owner");
+  await revalidateListingSurfaces(ownership.listing.id, ownership.listing.slug);
   revalidatePath("/admin/boarding-houses");
   revalidatePath("/admin/notifications");
   return { message: "Listing submitted for review." };
@@ -403,32 +564,96 @@ export async function updateOwnerListing(
   if ("error" in ownership) return { error: ownership.error };
 
   const current = ownership.listing;
-  const aggregates = deriveListingAggregates(parsed.data.offerings);
+  if (!canOwnerEditListingStatus(current.status)) {
+    return {
+      error:
+        "This listing was suspended by an admin and cannot be edited. Please resolve the issue with the administrators first.",
+    };
+  }
 
-  const photoResult = await syncListingPhotos(
+  // Load existing offerings before mutating anything so we can:
+  // 1) validate kept room image paths against the exact DB set,
+  // 2) detect offering label/image changes for `requiresReview`, and
+  // 3) recompute non-sticky aircon/private-bathroom flags.
+  const { data: oldOfferingsData, error: offeringLoadError } = await serviceClient
+    .from("boarding_house_offerings")
+    .select("id, label, image_path, has_aircon, private_bathroom")
+    .eq("listing_id", current.id);
+  if (offeringLoadError) {
+    console.error("updateOwnerListing offering load failed", offeringLoadError);
+    return { error: GENERIC_SAVE_ERROR };
+  }
+
+  const oldOfferings = (oldOfferingsData ?? []) as Array<
+    ExistingOfferingSnapshot & { id: string }
+  >;
+  const allowedExistingImagePaths = new Set(
+    oldOfferings
+      .map((row) => row.image_path)
+      .filter((path): path is string => typeof path === "string" && path.length > 0),
+  );
+
+  const offeringBuild = await buildOfferingRowsWithImages(
     serviceClient,
     current.id,
-    parsed.data.name,
+    parsed.data.offerings,
+    parsed.data.occupancyPolicies[0],
+    formData,
+    allowedExistingImagePaths,
+  );
+  if ("error" in offeringBuild) return { error: offeringBuild.error };
+
+  // Phase 1: validate & upload new gallery photos without mutating existing photo
+  // DB rows or deleting approved Storage objects until listing & offering updates succeed.
+  const photoPlan = await prepareListingPhotoSync(
+    serviceClient,
+    current.id,
     formData,
   );
-  if ("error" in photoResult) return { error: photoResult.error };
+  if ("error" in photoPlan) {
+    if (offeringBuild.uploadedPaths.length > 0) {
+      await serviceClient.storage.from(PHOTO_BUCKET).remove(offeringBuild.uploadedPaths);
+    }
+    return { error: photoPlan.error };
+  }
 
-  // Substantive edits (identity, location, copy, photos) require admin re-review;
-  // safe edits (pricing, slots, contacts, amenities/rules, move-in terms) apply live.
-  const substantiveChanged =
-    parsed.data.name !== current.name ||
-    parsed.data.addressLine !== current.address_line ||
-    parsed.data.latitude !== current.latitude ||
-    parsed.data.longitude !== current.longitude ||
-    parsed.data.description !== (current.description ?? "") ||
-    !sameStringSet(parsed.data.safetyFeatures, current.safety_features ?? []);
+  const allUploadedPaths = [
+    ...offeringBuild.uploadedPaths,
+    ...photoPlan.uploadedPaths,
+  ];
+  const cleanupAllUploadedPaths = async () => {
+    if (allUploadedPaths.length > 0) {
+      const { error: cleanupError } = await serviceClient.storage
+        .from(PHOTO_BUCKET)
+        .remove(allUploadedPaths);
+      if (cleanupError) {
+        console.error("updateOwnerListing upload rollback failed", cleanupError);
+      }
+    }
+  };
 
-  const photosChanged = photoResult.added > 0 || photoResult.removed > 0;
+  const aggregates = deriveListingAggregates(parsed.data.offerings);
+  const amenityFlags = resolveListingAmenityFlags({
+    formAirConditioning: parsed.data.airConditioning,
+    formPrivateBathroom: parsed.data.privateBathroom,
+    offerings: parsed.data.offerings,
+    previousOfferings: oldOfferings,
+    previousListingAirConditioning: current.air_conditioning,
+    previousListingPrivateBathroom: current.private_bathroom,
+  });
 
   const isLive =
     current.status === "published" || current.verification_status === "verified";
 
-  const requiresReview = isLive && (substantiveChanged || photosChanged);
+  const requiresReview = computeListingRequiresReview({
+    isLive,
+    current,
+    next: parsed.data,
+    galleryPhotosAdded: photoPlan.added,
+    galleryPhotosRemoved: photoPlan.removed,
+    oldOfferings,
+    offeringImagesUploaded: offeringBuild.uploadedPaths.length,
+  });
 
   const statusFields = requiresReview
     ? { status: "pending_review" as const, submitted_at: new Date().toISOString() }
@@ -453,7 +678,7 @@ export async function updateOwnerListing(
       price_max: aggregates.priceMax,
       ...(priceChanged ? { price_changed_at: new Date().toISOString() } : {}),
       available_slots: aggregates.availableSlots,
-      thumbnail_url: photoResult.thumbnailPath,
+      thumbnail_url: photoPlan.thumbnailPath,
       room_types: aggregates.roomTypes,
       occupancy_policies: parsed.data.occupancyPolicies,
       wifi: parsed.data.wifi,
@@ -461,10 +686,10 @@ export async function updateOwnerListing(
       furnished: parsed.data.furnished,
       water_included: parsed.data.waterIncluded,
       electricity_included: parsed.data.electricityIncluded,
-      private_bathroom: parsed.data.privateBathroom || aggregates.privateBathroom,
+      private_bathroom: amenityFlags.privateBathroom,
       advance_months: parsed.data.advanceMonths,
       deposit_months: parsed.data.depositMonths,
-      air_conditioning: parsed.data.airConditioning || aggregates.hasAircon,
+      air_conditioning: amenityFlags.airConditioning,
       laundry_area: parsed.data.laundryArea,
       drying_area: parsed.data.dryingArea,
       parking: parsed.data.parking,
@@ -484,39 +709,22 @@ export async function updateOwnerListing(
 
   if (updateError) {
     console.error("updateOwnerListing update failed", updateError);
+    await cleanupAllUploadedPaths();
     return { error: GENERIC_SAVE_ERROR };
   }
 
-  // Replace the full offering set so rooms added/removed/edited stay in sync.
-  // Insert the new rows before deleting the old ones so a mid-sequence failure
-  // never leaves the listing with zero offerings.
-  const { data: oldOfferings, error: offeringLoadError } = await serviceClient
+  // Replace the full offering set: insert the new rows before deleting the old
+  // ones so a mid-sequence failure never leaves the listing with zero offerings.
+  const { data: insertedOfferings, error: offeringInsertError } = await serviceClient
     .from("boarding_house_offerings")
-    .select("id, image_path")
-    .eq("listing_id", current.id);
-  if (offeringLoadError) {
-    console.error("updateOwnerListing offering load failed", offeringLoadError);
-    return { error: GENERIC_SAVE_ERROR };
-  }
-  const offeringBuild = await buildOfferingRowsWithImages(
-    serviceClient,
-    current.id,
-    parsed.data.offerings,
-    parsed.data.occupancyPolicies[0],
-    formData,
-  );
-  if ("error" in offeringBuild) return { error: offeringBuild.error };
-  const { error: offeringInsertError } = await serviceClient
-    .from("boarding_house_offerings")
-    .insert(offeringBuild.rows);
+    .insert(offeringBuild.rows)
+    .select("id");
   if (offeringInsertError) {
     console.error("updateOwnerListing offering insert failed", offeringInsertError);
-    if (offeringBuild.uploadedPaths.length > 0) {
-      await serviceClient.storage.from(PHOTO_BUCKET).remove(offeringBuild.uploadedPaths);
-    }
+    await cleanupAllUploadedPaths();
     return { error: GENERIC_SAVE_ERROR };
   }
-  const oldOfferingIds = (oldOfferings ?? []).map((row) => row.id);
+  const oldOfferingIds = oldOfferings.map((row) => row.id);
   if (oldOfferingIds.length > 0) {
     const { error: offeringDeleteError } = await serviceClient
       .from("boarding_house_offerings")
@@ -524,9 +732,33 @@ export async function updateOwnerListing(
       .in("id", oldOfferingIds);
     if (offeringDeleteError) {
       console.error("updateOwnerListing offering delete failed", offeringDeleteError);
+      const insertedOfferingIds = (insertedOfferings ?? []).map((row) => row.id);
+      if (insertedOfferingIds.length > 0) {
+        const { error: rollbackError } = await serviceClient
+          .from("boarding_house_offerings")
+          .delete()
+          .in("id", insertedOfferingIds);
+        if (rollbackError) {
+          console.error("updateOwnerListing offering rollback failed", rollbackError);
+        }
+      }
+      await cleanupAllUploadedPaths();
       return { error: GENERIC_SAVE_ERROR };
     }
   }
+
+  // Phase 2: commit gallery photo DB deletes/updates/inserts and remove old deleted
+  // gallery objects only after listing status transition and offering replacement succeeded.
+  const photoCommitResult = await commitListingPhotoSync(
+    serviceClient,
+    current.id,
+    parsed.data.name,
+    photoPlan,
+  );
+  if ("error" in photoCommitResult) {
+    return { error: photoCommitResult.error };
+  }
+
   // Remove room-image objects the previous offering set referenced but the new
   // set no longer does; kept paths stay because they appear in nextImagePaths.
   const nextImagePaths = new Set(
@@ -534,7 +766,7 @@ export async function updateOwnerListing(
       .map((row) => row.image_path)
       .filter((path): path is string => typeof path === "string" && path.length > 0),
   );
-  const orphanImagePaths = (oldOfferings ?? [])
+  const orphanImagePaths = oldOfferings
     .map((row) => row.image_path)
     .filter(
       (path): path is string =>
@@ -578,7 +810,7 @@ export async function updateOwnerListing(
     });
   }
 
-  revalidatePath("/owner");
+  await revalidateListingSurfaces(current.id, current.slug);
   if (requiresReview) {
     revalidatePath("/admin/boarding-houses");
     revalidatePath("/admin/notifications");
@@ -594,22 +826,26 @@ async function uploadVerificationDocument({
   applicationId,
   userId,
   label,
-  file,
+  document,
 }: {
   applicationId: string;
   userId: string;
   label: VerificationDocumentLabel;
-  file: File;
-}): Promise<ActionResult> {
+  document: ValidatedDocument;
+}): Promise<{ storagePath: string } | { error: string }> {
   const serviceClient = getSupabaseServiceRoleClient();
   const documentId = randomUUID();
   const now = Date.now();
+  const normalizedFilename = normalizeVerificationDocumentFilename(
+    document.originalFilename,
+    document.contentType,
+  );
   const storagePath = buildVerificationDocumentPath({
     userId,
     applicationId,
     label,
     timestamp: now,
-    filename: file.name,
+    filename: normalizedFilename,
   });
   const { error: rowError } = await serviceClient
     .from("owner_verification_documents")
@@ -619,9 +855,9 @@ async function uploadVerificationDocument({
       user_id: userId,
       storage_bucket: VERIFICATION_DOCUMENT_BUCKET,
       storage_path: storagePath,
-      original_filename: file.name,
-      mime_type: file.type,
-      size_bytes: file.size,
+      original_filename: document.originalFilename,
+      mime_type: document.contentType,
+      size_bytes: document.bytes.byteLength,
       delete_after: new Date(now + 90 * 24 * 60 * 60 * 1000).toISOString(),
     });
 
@@ -632,8 +868,8 @@ async function uploadVerificationDocument({
 
   const { error: uploadError } = await serviceClient.storage
     .from(VERIFICATION_DOCUMENT_BUCKET)
-    .upload(storagePath, file, {
-      contentType: file.type,
+    .upload(storagePath, document.bytes, {
+      contentType: document.contentType,
       upsert: false,
     });
 
@@ -648,11 +884,12 @@ async function uploadVerificationDocument({
     }
     return { error: "Could not upload your documents. Please try again." };
   }
-  return {};
+  return { storagePath };
 }
 
 type OwnedListing = {
   id: string;
+  slug: string;
   name: string;
   description: string | null;
   address_line: string;
@@ -663,6 +900,8 @@ type OwnedListing = {
   price_min: number | null;
   price_max: number | null;
   safety_features: string[] | null;
+  air_conditioning: boolean | null;
+  private_bathroom: boolean | null;
 };
 
 async function loadOwnedListing(
@@ -686,7 +925,7 @@ async function loadOwnedListing(
   const { data: listing, error: listingError } = await serviceClient
     .from("boarding_house_listings")
     .select(
-      "id, name, description, address_line, latitude, longitude, status, verification_status, price_min, price_max, safety_features, owner_id",
+      "id, slug, name, description, address_line, latitude, longitude, status, verification_status, price_min, price_max, safety_features, air_conditioning, private_bathroom, owner_id",
     )
     .eq("id", listingId)
     .maybeSingle();
@@ -747,20 +986,30 @@ function parseListingForm(formData: FormData) {
 
 type PhotoManifestEntry = { t: "e"; id: string } | { t: "n" };
 
-type PhotoSyncResult =
-  | { added: number; removed: number; thumbnailPath: string | null }
-  | { error: string };
+type ExistingPhotoRow = {
+  id: string;
+  storage_bucket: string;
+  storage_path: string;
+};
 
-// Reconcile a listing's photos against the ordered manifest the owner form sends:
-// existing photos are kept/reordered/removed and newly uploaded files are inserted,
-// keeping thumbnail_url pointed at the sort_order=0 storage path (the read pipeline
-// re-signs that path on display). Runs with the service role, which bypasses RLS.
-async function syncListingPhotos(
+type PreparedListingPhotoSync = {
+  added: number;
+  removed: number;
+  thumbnailPath: string | null;
+  uploadedPaths: string[];
+  manifest: PhotoManifestEntry[];
+  currentById: Map<string, ExistingPhotoRow>;
+  removedPhotos: ExistingPhotoRow[];
+};
+
+// Phase 1: validate manifest & files, inspect/normalize new photos via Sharp,
+// and upload new objects to Storage without mutating existing DB photo rows or
+// deleting approved Storage objects. Cleans up partial uploads on failure.
+async function prepareListingPhotoSync(
   serviceClient: ReturnType<typeof getSupabaseServiceRoleClient>,
   listingId: string,
-  listingName: string,
   formData: FormData,
-): Promise<PhotoSyncResult> {
+): Promise<PreparedListingPhotoSync | { error: string }> {
   const manifest = parsePhotoManifest(formData.get("photoManifest"));
   if (!manifest) return { error: "Could not read the photo order. Please try again." };
 
@@ -777,13 +1026,11 @@ async function syncListingPhotos(
     return { error: "The photos did not upload correctly. Please try again." };
   }
 
+  const validatedPhotos: ValidatedPhoto[] = [];
   for (const file of newFiles) {
-    if (!PHOTO_EXTENSIONS[file.type]) {
-      return { error: "Photos must be converted to WebP before upload." };
-    }
-    if (file.size > MAX_PHOTO_BYTES) {
-      return { error: `Each photo must be ${STORAGE_LIMITS.compressedMaxMB} MB or smaller after compression.` };
-    }
+    const inspected = await inspectOwnerPhoto(file);
+    if ("error" in inspected) return { error: inspected.error };
+    validatedPhotos.push(inspected);
   }
 
   const { data: currentPhotos, error: loadError } = await serviceClient
@@ -793,27 +1040,26 @@ async function syncListingPhotos(
     .order("sort_order", { ascending: true });
 
   if (loadError) {
-    console.error("syncListingPhotos load failed", loadError);
+    console.error("prepareListingPhotoSync load failed", loadError);
     return { error: GENERIC_SAVE_ERROR };
   }
 
-  const currentById = new Map(
-    (currentPhotos ?? []).map((photo) => [photo.id, photo]),
-  );
+  const existingRows = (currentPhotos ?? []) as ExistingPhotoRow[];
+  const currentById = new Map(existingRows.map((photo) => [photo.id, photo]));
   const keptIds = new Set(
     manifest.flatMap((entry) => (entry.t === "e" && currentById.has(entry.id) ? [entry.id] : [])),
   );
-  const removed = (currentPhotos ?? []).filter((photo) => !keptIds.has(photo.id));
+  const removedPhotos = existingRows.filter((photo) => !keptIds.has(photo.id));
 
-  // Upload the new files first so we can resolve every storage path before writing rows.
+  // Upload normalized WebP buffers; remove any already-uploaded paths if a later upload fails.
   const uploadedPaths: string[] = [];
-  for (const file of newFiles) {
-    const path = `${listingId}/${randomUUID()}.${PHOTO_EXTENSIONS[file.type]}`;
+  for (const photo of validatedPhotos) {
+    const path = `${listingId}/${randomUUID()}.${NORMALIZED_PHOTO_EXT}`;
     const { error: uploadError } = await serviceClient.storage
       .from(PHOTO_BUCKET)
-      .upload(path, file, { contentType: file.type, upsert: false });
+      .upload(path, photo.bytes, { contentType: photo.contentType, upsert: false });
     if (uploadError) {
-      console.error("syncListingPhotos upload failed", uploadError);
+      console.error("prepareListingPhotoSync upload failed", uploadError);
       if (uploadedPaths.length > 0) {
         await serviceClient.storage.from(PHOTO_BUCKET).remove(uploadedPaths);
       }
@@ -822,45 +1068,78 @@ async function syncListingPhotos(
     uploadedPaths.push(path);
   }
 
-  if (removed.length > 0) {
-    const removedIds = removed.map((photo) => photo.id);
+  let thumbnailPath: string | null = null;
+  if (manifest.length > 0) {
+    const firstEntry = manifest[0];
+    if (firstEntry.t === "e") {
+      thumbnailPath = currentById.get(firstEntry.id)?.storage_path ?? null;
+    } else {
+      thumbnailPath = uploadedPaths[0] ?? null;
+    }
+  }
+
+  return {
+    added: validatedPhotos.length,
+    removed: removedPhotos.length,
+    thumbnailPath,
+    uploadedPaths,
+    manifest,
+    currentById,
+    removedPhotos,
+  };
+}
+
+// Phase 2: commit boarding_house_photos deletes/updates/inserts and remove
+// old deleted gallery objects from Storage after listing & offering updates succeed.
+async function commitListingPhotoSync(
+  serviceClient: ReturnType<typeof getSupabaseServiceRoleClient>,
+  listingId: string,
+  listingName: string,
+  plan: PreparedListingPhotoSync,
+): Promise<{ committed: true } | { error: string }> {
+  const cleanupNewUploads = async () => {
+    if (plan.uploadedPaths.length > 0) {
+      const { error: removeError } = await serviceClient.storage
+        .from(PHOTO_BUCKET)
+        .remove(plan.uploadedPaths);
+      if (removeError) {
+        console.error("commitListingPhotoSync upload rollback failed", removeError);
+      }
+    }
+  };
+
+  if (plan.removedPhotos.length > 0) {
+    const removedIds = plan.removedPhotos.map((photo) => photo.id);
     const { error: deleteRowError } = await serviceClient
       .from("boarding_house_photos")
       .delete()
       .in("id", removedIds);
     if (deleteRowError) {
-      console.error("syncListingPhotos delete rows failed", deleteRowError);
+      console.error("commitListingPhotoSync delete rows failed", deleteRowError);
+      await cleanupNewUploads();
       return { error: GENERIC_SAVE_ERROR };
-    }
-    const removedPaths = removed.map((photo) => photo.storage_path);
-    const { error: deleteObjectError } = await serviceClient.storage
-      .from(PHOTO_BUCKET)
-      .remove(removedPaths);
-    if (deleteObjectError) {
-      console.error("syncListingPhotos delete objects failed", deleteObjectError);
     }
   }
 
   let newPointer = 0;
-  let thumbnailPath: string | null = null;
   const inserts: Array<Record<string, unknown>> = [];
 
-  for (let index = 0; index < manifest.length; index += 1) {
-    const entry = manifest[index];
+  for (let index = 0; index < plan.manifest.length; index += 1) {
+    const entry = plan.manifest[index];
     if (entry.t === "e") {
-      const existing = currentById.get(entry.id);
+      const existing = plan.currentById.get(entry.id);
       if (!existing) continue;
       const { error: reorderError } = await serviceClient
         .from("boarding_house_photos")
         .update({ sort_order: index })
         .eq("id", entry.id);
       if (reorderError) {
-        console.error("syncListingPhotos reorder failed", reorderError);
+        console.error("commitListingPhotoSync reorder failed", reorderError);
+        await cleanupNewUploads();
         return { error: GENERIC_SAVE_ERROR };
       }
-      if (index === 0) thumbnailPath = existing.storage_path;
     } else {
-      const path = uploadedPaths[newPointer];
+      const path = plan.uploadedPaths[newPointer];
       newPointer += 1;
       inserts.push({
         listing_id: listingId,
@@ -870,7 +1149,6 @@ async function syncListingPhotos(
         alt_text: `${listingName} photo ${index + 1}`,
         sort_order: index,
       });
-      if (index === 0) thumbnailPath = path;
     }
   }
 
@@ -879,12 +1157,23 @@ async function syncListingPhotos(
       .from("boarding_house_photos")
       .insert(inserts);
     if (insertError) {
-      console.error("syncListingPhotos insert failed", insertError);
+      console.error("commitListingPhotoSync insert failed", insertError);
+      await cleanupNewUploads();
       return { error: GENERIC_SAVE_ERROR };
     }
   }
 
-  return { added: newFiles.length, removed: removed.length, thumbnailPath };
+  if (plan.removedPhotos.length > 0) {
+    const removedPaths = plan.removedPhotos.map((photo) => photo.storage_path);
+    const { error: deleteObjectError } = await serviceClient.storage
+      .from(PHOTO_BUCKET)
+      .remove(removedPaths);
+    if (deleteObjectError) {
+      console.error("commitListingPhotoSync delete objects failed", deleteObjectError);
+    }
+  }
+
+  return { committed: true };
 }
 
 function parsePhotoManifest(value: FormDataEntryValue | null): PhotoManifestEntry[] | null {
@@ -939,15 +1228,16 @@ function deriveListingAggregates(offerings: OwnerOfferingInput[]) {
 const OFFERING_IMAGE_FOLDER = "rooms";
 
 // Build the offering rows for a listing, resolving each row's optional room image:
-// "keep" reuses the existing path (validated to belong to this listing), "new"
-// uploads the next file from the ordered offeringImages field, "none" clears it.
-// Uploaded objects are cleaned up if a later step fails so nothing is orphaned.
+// "keep" reuses an existing path strictly validated against both the DB set and
+// `<listingId>/rooms/<hex>.webp`, "new" inspects/normalizes via Sharp to WebP,
+// and "none" clears it. Uploaded objects are cleaned up on failure.
 async function buildOfferingRowsWithImages(
   serviceClient: ReturnType<typeof getSupabaseServiceRoleClient>,
   listingId: string,
   offerings: OwnerOfferingInput[],
   occupancyPolicy: string,
   formData: FormData,
+  allowedExistingImagePaths: ReadonlySet<string>,
 ): Promise<
   { rows: Array<Record<string, unknown>>; uploadedPaths: string[] } | { error: string }
 > {
@@ -959,13 +1249,28 @@ async function buildOfferingRowsWithImages(
   if (expectedNew !== newFiles.length) {
     return { error: "The room photos did not upload correctly. Please try again." };
   }
+
+  // Validate all kept paths up front before uploading anything.
+  for (const offering of offerings) {
+    if (offering.image.t === "keep") {
+      if (
+        offering.imagePath &&
+        !isValidKeptOfferingImagePath(
+          listingId,
+          offering.imagePath,
+          allowedExistingImagePaths,
+        )
+      ) {
+        return { error: GENERIC_SAVE_ERROR };
+      }
+    }
+  }
+
+  const validatedPhotos: ValidatedPhoto[] = [];
   for (const file of newFiles) {
-    if (!PHOTO_EXTENSIONS[file.type]) {
-      return { error: "Room photos must be converted to WebP before upload." };
-    }
-    if (file.size > MAX_PHOTO_BYTES) {
-      return { error: `Each room photo must be ${STORAGE_LIMITS.compressedMaxMB} MB or smaller after compression.` };
-    }
+    const inspected = await inspectOwnerPhoto(file);
+    if ("error" in inspected) return { error: inspected.error };
+    validatedPhotos.push(inspected);
   }
 
   const uploadedPaths: string[] = [];
@@ -978,7 +1283,9 @@ async function buildOfferingRowsWithImages(
     if (offering.image.t === "keep") {
       const kept = offering.imagePath;
       if (kept) {
-        if (!kept.startsWith(`${listingId}/`)) {
+        if (
+          !isValidKeptOfferingImagePath(listingId, kept, allowedExistingImagePaths)
+        ) {
           if (uploadedPaths.length > 0) {
             await serviceClient.storage.from(PHOTO_BUCKET).remove(uploadedPaths);
           }
@@ -987,12 +1294,12 @@ async function buildOfferingRowsWithImages(
         imagePath = kept;
       }
     } else if (offering.image.t === "new") {
-      const file = newFiles[filePointer];
+      const photo = validatedPhotos[filePointer];
       filePointer += 1;
-      const path = `${listingId}/${OFFERING_IMAGE_FOLDER}/${randomUUID()}.${PHOTO_EXTENSIONS[file.type]}`;
+      const path = `${listingId}/${OFFERING_IMAGE_FOLDER}/${randomUUID()}.${NORMALIZED_PHOTO_EXT}`;
       const { error: uploadError } = await serviceClient.storage
         .from(PHOTO_BUCKET)
-        .upload(path, file, { contentType: file.type, upsert: false });
+        .upload(path, photo.bytes, { contentType: photo.contentType, upsert: false });
       if (uploadError) {
         console.error("buildOfferingRowsWithImages upload failed", uploadError);
         if (uploadedPaths.length > 0) {
@@ -1022,13 +1329,6 @@ async function buildOfferingRowsWithImages(
   return { rows, uploadedPaths };
 }
 
-function sameStringSet(a: readonly string[], b: readonly string[]): boolean {
-  if (a.length !== b.length) return false;
-  const sortedA = [...a].sort();
-  const sortedB = [...b].sort();
-  return sortedA.every((value, index) => value === sortedB[index]);
-}
-
 function firstIssueMessage(error: z.ZodError): string {
   return error.issues[0]?.message ?? "Please complete the listing details correctly.";
 }
@@ -1036,20 +1336,4 @@ function firstIssueMessage(error: z.ZodError): string {
 function readFile(value: FormDataEntryValue | null): File | null {
   if (!(value instanceof File) || value.size === 0) return null;
   return value;
-}
-
-function validateDocument(file: File): string | null {
-  if (!ALLOWED_DOCUMENT_TYPES.has(file.type)) {
-    return "Documents must be PNG, JPG, WebP, or PDF files.";
-  }
-  if (file.type.startsWith("image/") && file.type !== "image/webp") {
-    return "Images must be converted to WebP before upload. PDFs remain unchanged.";
-  }
-  if (file.type === "image/webp" && file.size > STORAGE_LIMITS.compressedMaxMB * 1024 * 1024) {
-    return `Images must be ${STORAGE_LIMITS.compressedMaxMB} MB or smaller after compression.`;
-  }
-  if (file.size > MAX_DOCUMENT_BYTES) {
-    return "Each document must be 10MB or smaller.";
-  }
-  return null;
 }

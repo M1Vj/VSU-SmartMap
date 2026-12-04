@@ -3,8 +3,11 @@ import assert from "node:assert/strict";
 
 import {
   CHAT_MODEL_IDS,
+  clearGeminiClientCache,
   DEFAULT_CHAT_MODEL_IDS,
+  getCachedGeminiClient,
   getChatModelIds,
+  getGenerationErrorMetadata,
   runWithKeyRotation,
   shouldTryNextChatModel,
 } from "./gemini.ts";
@@ -71,4 +74,74 @@ test("the request-wide budget stops before a seventh eligible model call", async
   }), { name: "ChatAttemptBudgetError" });
   assert.deepEqual(calls, models.slice(0, 6));
   assert.equal(credential.mock.callCount(), 6);
+});
+
+test("getCachedGeminiClient caches and reuses SDK clients per API key", () => {
+  clearGeminiClientCache();
+  const first = getCachedGeminiClient("fixture-key-alpha");
+  const second = getCachedGeminiClient("fixture-key-alpha");
+  const other = getCachedGeminiClient("fixture-key-beta");
+
+  assert.equal(first, second);
+  assert.notEqual(first, other);
+  clearGeminiClientCache();
+});
+
+test("runWithKeyRotation marks keys failed on 429/401/403 and attaches failure attemptCount", async (t) => {
+  const models = ["fixture-model-a", "fixture-model-b"];
+  const original = CHAT_MODEL_IDS.splice(0, CHAT_MODEL_IDS.length, ...models);
+  t.after(() => { CHAT_MODEL_IDS.splice(0, CHAT_MODEL_IDS.length, ...original); });
+
+  const cases = [
+    { status: 429, message: "Rate limit per minute", expectedKind: "rpm" },
+    { status: 429, message: "Quota exceeded per day", expectedKind: "rpd" },
+    { status: 401, message: "Unauthenticated", expectedKind: "rpd" },
+    { status: 403, message: "Permission denied", expectedKind: "rpd" },
+  ] as const;
+
+  for (const entry of cases) {
+    const markFailed = t.mock.method(apiKeyManager, "markKeyFailed", () => undefined);
+    t.mock.method(apiKeyManager, "getNextKey", () => "fixture-key-1");
+    const err = Object.assign(new Error(entry.message), { status: entry.status });
+    let capturedFailure: unknown;
+
+    await assert.rejects(
+      runWithKeyRotation(
+        async () => { throw err; },
+        { onFailure: (metadata) => { capturedFailure = metadata; } },
+      ),
+      (thrown) => thrown === err,
+    );
+
+    assert.equal(markFailed.mock.callCount(), 1);
+    assert.deepEqual(markFailed.mock.calls[0]?.arguments, ["fixture-key-1", entry.expectedKind]);
+    assert.deepEqual(getGenerationErrorMetadata(err), {
+      selectedModel: "fixture-model-a",
+      attemptCount: 1,
+    });
+    assert.deepEqual(capturedFailure, {
+      selectedModel: "fixture-model-a",
+      attemptCount: 1,
+    });
+    markFailed.mock.restore();
+  }
+
+  // Fallback after 503 then terminal failure records attemptCount = 2.
+  let attempt = 0;
+  t.mock.method(apiKeyManager, "getNextKey", () => "fixture-key-2");
+  const markFailed = t.mock.method(apiKeyManager, "markKeyFailed", () => undefined);
+  const terminalError = Object.assign(new Error("Quota exceeded"), { status: 429 });
+  await assert.rejects(
+    runWithKeyRotation(async () => {
+      attempt += 1;
+      if (attempt === 1) throw { status: 503 };
+      throw terminalError;
+    }),
+    (thrown) => thrown === terminalError,
+  );
+  assert.equal(markFailed.mock.callCount(), 1);
+  assert.deepEqual(getGenerationErrorMetadata(terminalError), {
+    selectedModel: "fixture-model-b",
+    attemptCount: 2,
+  });
 });

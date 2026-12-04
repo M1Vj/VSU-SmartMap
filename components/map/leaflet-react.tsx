@@ -95,27 +95,64 @@ export function ZoomControl({ position = "topleft" }: ZoomControlProps) {
   return null;
 }
 
+function toNumericLatLng(position: LatLngExpression): { lat: number; lng: number } | null {
+  if (Array.isArray(position)) {
+    const [lat, lng] = position;
+    return typeof lat === "number" && typeof lng === "number" ? { lat, lng } : null;
+  }
+  if (position && typeof position === "object" && "lat" in position && "lng" in position) {
+    const { lat, lng } = position;
+    return typeof lat === "number" && typeof lng === "number" ? { lat, lng } : null;
+  }
+  return null;
+}
+
+const initialAttachedHandlers = new WeakMap<L.Evented, LeafletEventHandlerFnMap>();
+
 function useEventHandlers(
   target: L.Evented | null,
   eventHandlers?: LeafletEventHandlerFnMap,
-  initiallyAttached?: LeafletEventHandlerFnMap,
 ) {
-  const initialHandlers = useRef(initiallyAttached);
+  const handlersRef = useRef(eventHandlers);
+
+  useLayoutEffect(() => {
+    handlersRef.current = eventHandlers;
+  }, [eventHandlers]);
+
+  const eventNamesKey = eventHandlers
+    ? Object.keys(eventHandlers)
+        .filter((key) => typeof eventHandlers[key as keyof LeafletEventHandlerFnMap] === "function")
+        .sort()
+        .join(",")
+    : "";
 
   useEffect(() => {
-    if (!target || !eventHandlers) return;
+    if (!target) return;
 
-    const alreadyAttached = initialHandlers.current === eventHandlers;
-    if (!alreadyAttached) {
-      if (initialHandlers.current) target.off(initialHandlers.current);
-      target.on(eventHandlers);
+    const pendingInitial = initialAttachedHandlers.get(target);
+    if (pendingInitial) {
+      target.off(pendingInitial);
+      initialAttachedHandlers.delete(target);
     }
-    initialHandlers.current = undefined;
+
+    if (!eventNamesKey) {
+      return;
+    }
+
+    const boundHandlers: LeafletEventHandlerFnMap = {};
+    for (const eventName of eventNamesKey.split(",")) {
+      (boundHandlers as Record<string, L.LeafletEventHandlerFn>)[eventName] = (event) => {
+        const handler = (handlersRef.current as Record<string, L.LeafletEventHandlerFn | undefined> | undefined)?.[eventName];
+        handler?.(event);
+      };
+    }
+
+    target.on(boundHandlers);
 
     return () => {
-      target.off(eventHandlers);
+      target.off(boundHandlers);
     };
-  }, [eventHandlers, target]);
+  }, [eventNamesKey, target]);
 }
 
 export function useMapEvents(eventHandlers: LeafletEventHandlerFnMap): L.Map {
@@ -143,9 +180,16 @@ export function TileLayer({ url, eventHandlers, ...options }: TileLayerProps) {
       map,
       attachedEventHandlers,
     );
+    if (attachedEventHandlers) {
+      initialAttachedHandlers.set(instance, attachedEventHandlers);
+    }
     setLayer(instance);
     return () => {
-      if (attachedEventHandlers) instance.off(attachedEventHandlers);
+      const pendingInitial = initialAttachedHandlers.get(instance);
+      if (pendingInitial) {
+        instance.off(pendingInitial);
+        initialAttachedHandlers.delete(instance);
+      }
       instance.removeFrom(map);
     };
   }, [map]);
@@ -159,7 +203,7 @@ export function TileLayer({ url, eventHandlers, ...options }: TileLayerProps) {
     if (typeof options.opacity === "number") layer.setOpacity(options.opacity);
     if (typeof options.zIndex === "number") layer.setZIndex(options.zIndex);
   }, [layer, options.opacity, options.zIndex]);
-  useEventHandlers(layer, eventHandlers, eventHandlers);
+  useEventHandlers(layer, eventHandlers);
 
   return null;
 }
@@ -191,7 +235,11 @@ export function CircleMarker({
   }, [map]);
 
   useEffect(() => {
-    layer?.setLatLng(center);
+    if (!layer) return;
+    const next = toNumericLatLng(center);
+    const current = layer.getLatLng();
+    if (next && current.lat === next.lat && current.lng === next.lng) return;
+    layer.setLatLng(center);
   }, [center, layer]);
   useEffect(() => {
     if (layer && typeof radius === "number") layer.setRadius(radius);
@@ -284,7 +332,11 @@ export const Marker = forwardRef<L.Marker, MarkerProps>(function Marker(
 
   useImperativeHandle(forwardedRef, () => marker as L.Marker, [marker]);
   useEffect(() => {
-    marker?.setLatLng(position);
+    if (!marker) return;
+    const next = toNumericLatLng(position);
+    const current = marker.getLatLng();
+    if (next && current.lat === next.lat && current.lng === next.lng) return;
+    marker.setLatLng(position);
   }, [marker, position]);
   useEffect(() => {
     if (marker && icon) marker.setIcon(icon);

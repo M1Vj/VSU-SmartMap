@@ -33,7 +33,9 @@ test("course conflict dialog exposes source-tagged versions without a default", 
     "Guest device",
     "Cloud version",
     "Deleted in cloud",
+    "Deleted on this device",
     "Keep this device",
+    "Keep local deletion",
     "Keep cloud version",
     "Keep cloud deletion",
   ]) {
@@ -44,8 +46,19 @@ test("course conflict dialog exposes source-tagged versions without a default", 
     source,
     /useState<ReconciliationSource \| undefined>\(undefined\)/,
   );
+  assert.match(source, /cloudVersion\?\.kind === "tombstone"/);
+  assert.match(source, /localVersion\?\.kind === "tombstone"/);
   assert.doesNotMatch(source, /version\\.course\\.notes/);
   assert.doesNotMatch(source, /version\\.course\\.instructor/);
+});
+
+test("ongoing review dialog builds an account-local tombstone candidate when localDeleted is set", async () => {
+  const review = await readFile(
+    new URL("./schedule-ongoing-review-dialog.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.match(review, /review\.localDeleted/);
+  assert.match(review, /kind:\s*"tombstone"\s+as\s+const[\s\S]*source:\s*"account-local"\s+as\s+const/);
 });
 
 test("ongoing conflict and invalid-payload quarantine have reachable review actions", async () => {
@@ -61,6 +74,8 @@ test("ongoing conflict and invalid-payload quarantine have reachable review acti
   assert.match(page, /ScheduleOngoingReviewDialog/);
   assert.match(review, /ScheduleConflictDialog/);
   assert.match(review, /Discard invalid cloud item/);
+  assert.doesNotMatch(review, /open=\{!busy\}/);
+  assert.match(review, /busy=\{busy\}/);
   assert.doesNotMatch(review, /remote\\.notes|remote\\.instructor/);
 });
 

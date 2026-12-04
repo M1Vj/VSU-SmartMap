@@ -43,7 +43,7 @@ export async function setCachedFacilities(facilities: Facility[] | FacilityLite[
     await db.transaction("rw", db.facilities, db.cache_meta, async () => {
       await db.facilities.clear();
       // Cast to Facility because IDB doesn't enforce strict shape beyond keys
-      await db.facilities.bulkAdd(facilities as Facility[]);
+      await db.facilities.bulkPut(facilities as Facility[]);
       await db.cache_meta.put({ key: FACILITIES_META_KEY, updatedAt: Date.now() });
     });
   } catch (error) {

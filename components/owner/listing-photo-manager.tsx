@@ -1,10 +1,11 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Image from "next/image";
 import { ArrowLeft, ArrowRight, ImagePlus, Loader2, X } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
+import { isSignedSupabaseUrl } from "@/lib/boarding-houses/image-url";
 import { STORAGE_LIMITS } from "@/lib/constants/storage";
 import { compressImage, validateImageSource } from "@/lib/utils/image-compression";
 
@@ -15,6 +16,12 @@ export type OwnerPhotoItem =
 const MAX_PHOTOS = 8;
 const MAX_COMPRESSED_BYTES = STORAGE_LIMITS.compressedMaxMB * 1024 * 1024;
 
+function revokeBlobUrl(url: string | null | undefined) {
+  if (url && url.startsWith("blob:")) {
+    URL.revokeObjectURL(url);
+  }
+}
+
 export function ListingPhotoManager({
   items,
   onItemsChange,
@@ -23,8 +30,21 @@ export function ListingPhotoManager({
   onItemsChange: (items: OwnerPhotoItem[]) => void;
 }) {
   const inputRef = useRef<HTMLInputElement>(null);
+  const itemsRef = useRef(items);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
+
+  useEffect(() => {
+    itemsRef.current = items;
+  }, [items]);
+
+  useEffect(() => {
+    return () => {
+      for (const item of itemsRef.current) {
+        if (item.kind === "new") revokeBlobUrl(item.url);
+      }
+    };
+  }, []);
 
   async function handleFiles(fileList: FileList | null) {
     if (!fileList || fileList.length === 0) return;
@@ -67,7 +87,7 @@ export function ListingPhotoManager({
       }
       onItemsChange([...items, ...nextItems]);
     } catch (error) {
-      createdUrls.forEach((url) => URL.revokeObjectURL(url));
+      createdUrls.forEach((url) => revokeBlobUrl(url));
       setNotice(error instanceof Error ? error.message : "Could not process one of the photos. Please try another image.");
     } finally {
       setBusy(false);
@@ -77,7 +97,7 @@ export function ListingPhotoManager({
 
   function removeAt(index: number) {
     const item = items[index];
-    if (item.kind === "new") URL.revokeObjectURL(item.url);
+    if (item.kind === "new") revokeBlobUrl(item.url);
     onItemsChange(items.filter((_, i) => i !== index));
   }
 
@@ -142,7 +162,7 @@ export function ListingPhotoManager({
                   src={item.url}
                   alt={item.kind === "existing" ? item.alt : "New listing photo"}
                   fill
-                  unoptimized
+                  unoptimized={item.kind === "new" || isSignedSupabaseUrl(item.url)}
                   sizes="(max-width: 640px) 50vw, 25vw"
                   className="object-cover"
                 />

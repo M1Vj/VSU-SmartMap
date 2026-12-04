@@ -144,7 +144,7 @@ test("owner upload retains its durable row and expedites exact-id retention on u
   assert.doesNotMatch(source, /function safeFilename\(/);
   assert.match(
     functionSource,
-    /const documentId = randomUUID\(\)[\s\S]*\.from\("owner_verification_documents"\)[\s\S]*\.insert\(\{[\s\S]*id: documentId[\s\S]*\.upload\(storagePath, file/,
+    /const documentId = randomUUID\(\)[\s\S]*\.from\("owner_verification_documents"\)[\s\S]*\.insert\(\{[\s\S]*id: documentId[\s\S]*\.upload\(storagePath, (?:file|document\.bytes)/,
   );
   assert.match(
     functionSource,

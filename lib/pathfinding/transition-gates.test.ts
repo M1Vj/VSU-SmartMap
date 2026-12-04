@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import {
   filterGraphToRoutingBoundary,
   findClosestTransitionGate,
+  findTransitionGates,
   isPointInsideRoutingBoundary,
   mergePathsAtTransitionGate,
 } from "./transition-gates.ts";
@@ -100,4 +101,42 @@ test("mergePathsAtTransitionGate emits one continuous path without duplicate gat
 
   assert.deepEqual(route.path.map((entry) => entry.id), ["public-start", "external-gate", "destination"]);
   assert.equal(route.estimatedTime !== undefined, true);
+});
+
+test("findTransitionGates skips closed gates and filters by transport mode navigability", () => {
+  const graphNodes: MapNode[] = [
+    { id: "closed-gate", lat: 10.7426, lng: 124.7948, type: "gate", is_closed: true },
+    { id: "walk-only-gate", lat: 10.7432, lng: 124.7945, type: "gate" },
+    { id: "drive-gate", lat: 10.7446, lng: 124.792, type: "gate" },
+    { id: "campus-hub", lat: 10.7445, lng: 124.795, type: "node" },
+  ];
+  const graphEdges: MapEdge[] = [
+    { id: "e1", source_id: "closed-gate", target_id: "campus-hub", weight: 10, bidirectional: true, type: "road", access: ["walking", "driving"] },
+    { id: "e2", source_id: "walk-only-gate", target_id: "campus-hub", weight: 10, bidirectional: true, type: "walkway", access: ["walking"] },
+    { id: "e3", source_id: "drive-gate", target_id: "campus-hub", weight: 10, bidirectional: true, type: "road", access: ["walking", "driving"] },
+  ];
+
+  const outside = { lat: 10.7415, lng: 124.7952 };
+  const inside = { lat: 10.7445, lng: 124.795 };
+
+  const walkingGates = findTransitionGates(outside, inside, graphNodes, {
+    edges: graphEdges,
+    mode: "walking",
+    direction: "enter",
+  });
+  assert.deepEqual(walkingGates.map((g) => g.id), ["walk-only-gate", "drive-gate"]);
+
+  const drivingGates = findTransitionGates(outside, inside, graphNodes, {
+    edges: graphEdges,
+    mode: "driving",
+    direction: "enter",
+  });
+  assert.deepEqual(drivingGates.map((g) => g.id), ["drive-gate"]);
+
+  const closestDriving = findClosestTransitionGate(outside, inside, graphNodes, {
+    edges: graphEdges,
+    mode: "driving",
+    direction: "enter",
+  });
+  assert.equal(closestDriving.id, "drive-gate");
 });

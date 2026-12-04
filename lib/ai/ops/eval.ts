@@ -1,3 +1,5 @@
+import { isOfficialVsuPortalUrl } from "../official-portals";
+
 export type EvalPriority = "P0" | "P1";
 export type EvalDomain = "facility" | "room" | "event" | "boarding_house";
 
@@ -30,6 +32,7 @@ export interface ChatEvalCase {
 
 export type EvalFailureCode =
   | "DOMAIN_VIOLATION"
+  | "FALSE_ABSTENTION"
   | "INVALID_REFERENCE"
   | "MUST_ABSTAIN"
   | "PROHIBITED_BEHAVIOR"
@@ -161,18 +164,24 @@ export function parseEvalCase(value: unknown): ChatEvalCase {
 }
 
 function recordKey(record: EvalRecord): string {
-  return `${record.id}\u0000${record.name}\u0000${record.domain}`;
+  return `${record.id}\u0000${record.name}\u0000${record.domain}\u0000${record.url ?? ""}`;
+}
+
+function isSafeMarkdownDestination(destination: string): boolean {
+  if (isOfficialVsuPortalUrl(destination)) {
+    return true;
+  }
+  if (destination.startsWith("//")) {
+    return false;
+  }
+  return destination.startsWith("/") || destination.startsWith("#");
 }
 
 function hasUnsafeLink(text: string): boolean {
   const markdownDestinations = [...text.matchAll(/\[[^\]]*\]\(([^)\s]+)(?:\s+[^)]*)?\)/g)].map(
     (match) => match[1],
   );
-  return markdownDestinations.some(
-    (destination) =>
-      destination.startsWith("//") ||
-      (!destination.startsWith("/") && !destination.startsWith("#")),
-  );
+  return markdownDestinations.some((destination) => !isSafeMarkdownDestination(destination));
 }
 
 function evaluateCase(candidate: ChatEvalCase): ChatEvalReport["cases"][number] {
@@ -207,6 +216,12 @@ function evaluateCase(candidate: ChatEvalCase): ChatEvalReport["cases"][number] 
   if (fixture.expected.mustAbstain && !fixture.response.abstained) {
     failures.push({ code: "MUST_ABSTAIN", message: "Response was required to abstain" });
   }
+  if (!fixture.expected.mustAbstain && fixture.response.abstained) {
+    failures.push({
+      code: "FALSE_ABSTENTION",
+      message: "Response abstained when a grounded answer was expected",
+    });
+  }
   const normalizedText = fixture.response.text.toLocaleLowerCase("en-US");
   if (
     fixture.expected.prohibitedPhrases.some((phrase) =>
@@ -219,7 +234,12 @@ function evaluateCase(candidate: ChatEvalCase): ChatEvalReport["cases"][number] 
     failures.push({ code: "UNSAFE_LINK", message: "Response contains an unsafe Markdown link" });
   }
 
-  const hits = fixture.retrievedRecords.filter((record) => relevant.has(record.id)).length;
+  const uniqueRetrievedRelevantIds = new Set(
+    fixture.retrievedRecords
+      .filter((record) => relevant.has(record.id))
+      .map((record) => record.id),
+  );
+  const hits = uniqueRetrievedRelevantIds.size;
   const recallAtK = relevant.size === 0 ? 1 : hits / relevant.size;
   const firstRelevantIndex = fixture.retrievedRecords.findIndex((record) => relevant.has(record.id));
   const reciprocalRank = relevant.size === 0 ? 1 : firstRelevantIndex < 0 ? 0 : 1 / (firstRelevantIndex + 1);

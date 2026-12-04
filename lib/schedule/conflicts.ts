@@ -28,11 +28,62 @@ export function meetingsOverlap(
 
 export function findScheduleConflicts(
   courses: readonly ScheduleCourse[],
+  options: { includeIntraCourse?: boolean } = {},
 ): ScheduleConflict[] {
   const conflicts: ScheduleConflict[] = [];
   const seenPairs = new Set<string>();
+  const recordIfOverlap = (
+    courseA: ScheduleCourse,
+    meetingA: ScheduleMeeting,
+    courseB: ScheduleCourse,
+    meetingB: ScheduleMeeting,
+  ) => {
+    if (courseA.id === courseB.id && meetingA.id === meetingB.id) return;
+    const endpointA = [courseA.id, meetingA.id] as const;
+    const endpointB = [courseB.id, meetingB.id] as const;
+    const endpoints =
+      compareEndpoint(endpointA, endpointB) <= 0
+        ? [endpointA, endpointB]
+        : [endpointB, endpointA];
+    const pairKey = JSON.stringify(endpoints);
+    if (!seenPairs.has(pairKey) && meetingsOverlap(meetingA, meetingB)) {
+      seenPairs.add(pairKey);
+      conflicts.push(
+        endpoints[0] === endpointA
+          ? { courseA, meetingA, courseB, meetingB }
+          : {
+              courseA: courseB,
+              meetingA: meetingB,
+              courseB: courseA,
+              meetingB: meetingA,
+            },
+      );
+    }
+  };
+
   for (let courseAIndex = 0; courseAIndex < courses.length; courseAIndex += 1) {
     const courseA = courses[courseAIndex]!;
+    if (options.includeIntraCourse) {
+      for (
+        let meetingAIndex = 0;
+        meetingAIndex < courseA.meetings.length;
+        meetingAIndex += 1
+      ) {
+        const meetingA = courseA.meetings[meetingAIndex]!;
+        for (
+          let meetingBIndex = meetingAIndex + 1;
+          meetingBIndex < courseA.meetings.length;
+          meetingBIndex += 1
+        ) {
+          recordIfOverlap(
+            courseA,
+            meetingA,
+            courseA,
+            courseA.meetings[meetingBIndex]!,
+          );
+        }
+      }
+    }
     for (
       let courseBIndex = courseAIndex + 1;
       courseBIndex < courses.length;
@@ -42,29 +93,7 @@ export function findScheduleConflicts(
       if (courseA.id === courseB.id) continue;
       for (const meetingA of courseA.meetings) {
         for (const meetingB of courseB.meetings) {
-          const endpointA = [courseA.id, meetingA.id] as const;
-          const endpointB = [courseB.id, meetingB.id] as const;
-          const endpoints =
-            compareEndpoint(endpointA, endpointB) <= 0
-              ? [endpointA, endpointB]
-              : [endpointB, endpointA];
-          const pairKey = JSON.stringify(endpoints);
-          if (
-            !seenPairs.has(pairKey) &&
-            meetingsOverlap(meetingA, meetingB)
-          ) {
-            seenPairs.add(pairKey);
-            conflicts.push(
-              endpoints[0] === endpointA
-                ? { courseA, meetingA, courseB, meetingB }
-                : {
-                    courseA: courseB,
-                    meetingA: meetingB,
-                    courseB: courseA,
-                    meetingB: meetingA,
-                  },
-            );
-          }
+          recordIfOverlap(courseA, meetingA, courseB, meetingB);
         }
       }
     }

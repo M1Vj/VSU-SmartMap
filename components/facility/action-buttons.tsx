@@ -1,28 +1,76 @@
 "use client";
 
+import { useEffect, useRef, useState } from "react";
+import { useSearchParams } from "next/navigation";
 import { Button } from "@/components/ui/button";
 import type { Facility } from "@/lib/types/facility";
 import { Share2, Navigation, Check } from "lucide-react";
-import { useState } from "react";
 import { useApp } from "@/lib/context/app-context";
+import { buildFacilityShareUrl } from "./facility-helpers";
 
 interface ActionButtonsProps {
     facility: Facility;
+    room?: string | null;
+    navigateOnShare?: boolean;
     className?: string;
 }
 
-export function ActionButtons({ facility, className }: ActionButtonsProps) {
+export function ActionButtons({
+    facility,
+    room,
+    navigateOnShare,
+    className,
+}: ActionButtonsProps) {
     const { startFacilityNavigation } = useApp();
+    const searchParams = useSearchParams();
     const [copied, setCopied] = useState(false);
-
     const [isNavigating, setIsNavigating] = useState(false);
+    const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const navTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+    useEffect(() => {
+        return () => {
+            if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
+            if (navTimerRef.current) clearTimeout(navTimerRef.current);
+        };
+    }, []);
 
     const handleShare = async () => {
-        const url = `${window.location.origin}/?facility=${facility.id}`;
+        const urlFacilityId = searchParams.get("facility");
+        const urlRoom = urlFacilityId === facility.id ? searchParams.get("room") : null;
+        const resolvedRoom = room ?? urlRoom;
+        const resolvedNavigate =
+            navigateOnShare ?? (urlFacilityId === facility.id && searchParams.get("navigate") === "1");
+
+        const url = buildFacilityShareUrl({
+            origin: window.location.origin,
+            facilityId: facility.id,
+            room: resolvedRoom,
+            navigate: resolvedNavigate,
+        });
+
+        if (typeof navigator !== "undefined" && typeof navigator.share === "function") {
+            try {
+                await navigator.share({
+                    title: facility.name,
+                    text: resolvedRoom
+                        ? `${facility.name} (${resolvedRoom}) on VSU SmartMap`
+                        : `${facility.name} on VSU SmartMap`,
+                    url,
+                });
+                return;
+            } catch (err) {
+                if (err instanceof Error && err.name === "AbortError") {
+                    return;
+                }
+            }
+        }
+
         try {
             await navigator.clipboard.writeText(url);
             setCopied(true);
-            setTimeout(() => setCopied(false), 2000);
+            if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
+            copiedTimerRef.current = setTimeout(() => setCopied(false), 2000);
         } catch (err) {
             console.error("Failed to copy:", err);
         }
@@ -31,7 +79,8 @@ export function ActionButtons({ facility, className }: ActionButtonsProps) {
     const handleDirections = () => {
         setIsNavigating(true);
         startFacilityNavigation(facility);
-        setTimeout(() => setIsNavigating(false), 300);
+        if (navTimerRef.current) clearTimeout(navTimerRef.current);
+        navTimerRef.current = setTimeout(() => setIsNavigating(false), 300);
     };
 
     return (

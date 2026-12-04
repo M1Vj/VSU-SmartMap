@@ -1,61 +1,104 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
+import { z } from "zod";
+
+import { getBugScreenshotStoragePath } from "@/app/admin/bugs/screenshot-path";
+import { requireAdminSession } from "@/lib/auth/server";
 import { STORAGE_BUCKETS } from "@/lib/constants/storage";
-import { assertAdminAction } from "@/lib/auth/server";
+import { getSupabaseServiceRoleClient } from "@/lib/supabase/server-client";
+import type { BugStatus } from "@/lib/types/bug-report";
+
+export type BugReportStatus = BugStatus;
 
 type ActionResult = {
+  success?: true;
   error?: string;
 };
 
-function getBugScreenshotStoragePath(url: string | null): string | null {
-  if (!url) return null;
+const bugIdSchema = z.string().uuid();
+const bugStatusSchema = z.enum(["OPEN", "IN_PROGRESS", "RESOLVED", "CLOSED"]);
+const updateBugStatusSchema = z.object({
+  bugId: bugIdSchema,
+  status: bugStatusSchema,
+});
 
-  const marker = `/storage/v1/object/public/${STORAGE_BUCKETS.facilityImages}/`;
-  const markerIndex = url.indexOf(marker);
-  if (markerIndex === -1) return null;
+export async function updateBugReportStatusAction(
+  bugId: string,
+  status: BugReportStatus,
+): Promise<ActionResult> {
+  await requireAdminSession();
 
-  const path = url.slice(markerIndex + marker.length).split("?")[0];
-  return path ? decodeURIComponent(path) : null;
+  const parsed = updateBugStatusSchema.safeParse({ bugId, status });
+  if (!parsed.success) {
+    return { error: "Invalid bug report status update." };
+  }
+
+  const adminClient = getSupabaseServiceRoleClient();
+  const { data, error } = await adminClient
+    .from("bug_reports")
+    .update({ status: parsed.data.status })
+    .eq("id", parsed.data.bugId)
+    .select("id")
+    .maybeSingle();
+
+  if (error) {
+    return { error: "Failed to update bug report status." };
+  }
+
+  if (!data) {
+    return { error: "Bug report not found." };
+  }
+
+  revalidatePath("/admin/bugs");
+  revalidatePath("/admin");
+  return { success: true };
 }
 
 export async function deleteBugReportAction(id: string): Promise<ActionResult> {
-  const admin = await assertAdminAction();
-  if ("error" in admin) {
-    return { error: "Unauthorized" };
+  await requireAdminSession();
+
+  const parsedId = bugIdSchema.safeParse(id);
+  if (!parsedId.success) {
+    return { error: "Invalid bug report ID." };
   }
 
-  const adminClient = admin.serviceClient;
+  const adminClient = getSupabaseServiceRoleClient();
   const { data: report, error: fetchError } = await adminClient
     .from("bug_reports")
     .select("id, screenshot_url")
-    .eq("id", id)
+    .eq("id", parsedId.data)
     .maybeSingle();
 
   if (fetchError) {
-    return { error: fetchError.message };
+    return { error: "Failed to load bug report." };
   }
 
   if (!report) {
-    return { error: "Bug report not found" };
+    return { error: "Bug report not found." };
   }
 
   const { error: deleteError } = await adminClient
     .from("bug_reports")
     .delete()
-    .eq("id", id);
+    .eq("id", parsedId.data);
 
   if (deleteError) {
-    return { error: deleteError.message };
+    return { error: "Failed to delete bug report." };
   }
 
   const screenshotPath = getBugScreenshotStoragePath(report.screenshot_url);
   if (screenshotPath) {
-    await adminClient.storage
-      .from(STORAGE_BUCKETS.facilityImages)
-      .remove([screenshotPath]);
+    try {
+      await adminClient.storage
+        .from(STORAGE_BUCKETS.facilityImages)
+        .remove([screenshotPath]);
+    } catch {
+      // Best-effort storage cleanup after row deletion.
+    }
   }
 
   revalidatePath("/admin/bugs");
-  return {};
+  revalidatePath("/admin");
+  return { success: true };
 }

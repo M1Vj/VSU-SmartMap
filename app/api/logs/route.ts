@@ -4,7 +4,7 @@ import { NextResponse } from "next/server";
 
 import { parseClientTelemetryPayload } from "@/lib/observability/client-telemetry";
 import { recordClientTelemetryEvents } from "@/lib/observability/server";
-import { consumeRateLimit } from "@/lib/security/rate-limit";
+import { consumeRateLimit, getTrustedClientIp } from "@/lib/security/rate-limit";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -67,14 +67,6 @@ async function readBoundedBody(request: Request): Promise<Uint8Array> {
   return bytes;
 }
 
-function clientAddress(request: Request): string {
-  return (
-    request.headers.get("x-forwarded-for")?.split(",", 1)[0]?.trim() ||
-    request.headers.get("x-real-ip")?.trim() ||
-    "127.0.0.1"
-  );
-}
-
 export async function POST(request: Request) {
   let body: Uint8Array;
   try {
@@ -86,11 +78,20 @@ export async function POST(request: Request) {
     return jsonResponse({ error: "Invalid telemetry payload." }, 400);
   }
 
+  const ip = getTrustedClientIp(request.headers);
+  if (!ip) {
+    return jsonResponse(
+      { error: "Too many telemetry requests. Please try again later." },
+      429,
+      { "retry-after": String(WINDOW_SECONDS) },
+    );
+  }
+
   let quota: { allowed: boolean; retryAfterSeconds: number };
   try {
     quota = await consumeRateLimit({
       scope: "public:client-logs",
-      subject: clientAddress(request),
+      subject: ip,
       requestLimit: REQUEST_LIMIT,
       byteLimit: BYTE_LIMIT,
       windowSeconds: WINDOW_SECONDS,

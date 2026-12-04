@@ -19,6 +19,16 @@ export async function updateSession(request: NextRequest) {
     request,
   });
 
+  const redirectWithCookies = (targetPathname: string) => {
+    const url = request.nextUrl.clone();
+    url.pathname = targetPathname;
+    const redirectResponse = NextResponse.redirect(url);
+    for (const cookie of supabaseResponse.cookies.getAll()) {
+      redirectResponse.cookies.set(cookie);
+    }
+    return redirectResponse;
+  };
+
   const anonymousResponse = () => {
     const adminDecision = decideAdminRouteAccess({
       pathname,
@@ -26,18 +36,14 @@ export async function updateSession(request: NextRequest) {
       hasAdminAccess: false,
     });
     if (adminDecision.redirectTo) {
-      const url = request.nextUrl.clone();
-      url.pathname = adminDecision.redirectTo;
-      return NextResponse.redirect(url);
+      return redirectWithCookies(adminDecision.redirectTo);
     }
     if (
       isOwnerRoute &&
       pathname !== "/owner/login" &&
       pathname !== "/owner/apply"
     ) {
-      const url = request.nextUrl.clone();
-      url.pathname = "/owner/login";
-      return NextResponse.redirect(url);
+      return redirectWithCookies("/owner/login");
     }
     return supabaseResponse;
   };
@@ -112,9 +118,7 @@ export async function updateSession(request: NextRequest) {
   });
 
   if (adminRouteDecision.redirectTo) {
-    const url = request.nextUrl.clone();
-    url.pathname = adminRouteDecision.redirectTo;
-    return NextResponse.redirect(url);
+    return redirectWithCookies(adminRouteDecision.redirectTo);
   }
 
   if (isAdminRoute) {
@@ -124,17 +128,13 @@ export async function updateSession(request: NextRequest) {
   if (isOwnerRoute) {
     if (pathname === "/owner/login" || pathname === "/owner/apply") {
       if (user && canAccessOwnerArea(roles)) {
-        const url = request.nextUrl.clone();
-        url.pathname = "/owner";
-        return NextResponse.redirect(url);
+        return redirectWithCookies("/owner");
       }
       return supabaseResponse;
     }
 
     if (!user || !canAccessOwnerArea(roles)) {
-      const url = request.nextUrl.clone();
-      url.pathname = user ? "/owner/apply" : "/owner/login";
-      return NextResponse.redirect(url);
+      return redirectWithCookies(user ? "/owner/apply" : "/owner/login");
     }
   }
 

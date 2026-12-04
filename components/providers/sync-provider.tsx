@@ -12,7 +12,7 @@ export function SyncProvider({ children }: { children: React.ReactNode }) {
     };
 
     const handleOffline = () => {
-      toast.info("You are offline. Changes will be saved locally.");
+      toast.info("You're offline. Cached map, directory, and schedule stay available.");
     };
 
     window.addEventListener("online", handleOnline);

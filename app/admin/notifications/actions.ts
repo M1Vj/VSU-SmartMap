@@ -25,7 +25,11 @@ export async function addNotificationRecipient(
   if (!email) return { error: "Enter a valid email address." };
 
   const label = String(formData.get("label") ?? "").trim().slice(0, 120);
-  const eventTypes = normalizeRecipientEvents(formData.getAll("eventTypes"));
+  const hasExplicitEvents =
+    formData.has("eventTypesSubmitted") || formData.has("eventTypes");
+  const eventTypes = normalizeRecipientEvents(
+    hasExplicitEvents ? formData.getAll("eventTypes") : null,
+  );
 
   const { error } = await admin.serviceClient.from("notification_recipients").insert({
     email,

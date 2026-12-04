@@ -3,7 +3,9 @@ import test from "node:test";
 import type { MapEdge, MapNode } from "@/lib/types/graph";
 import { findPath } from "./astar";
 import {
+  analyzeClosureDetour,
   createRouteEngine,
+  findPreparedAlternatePath,
   findPreparedNearestEdge,
   findPreparedPath,
   getRouteGraphRevision,
@@ -151,4 +153,61 @@ test("prepared engine preserves established path and cost semantics for both mod
     assert.equal(preparedResult?.totalDistance, established?.totalDistance);
     assert.equal(preparedResult?.estimatedTime, established?.estimatedTime);
   }
+});
+
+test("findPreparedAlternatePath finds a distinct second-best campus route by penalizing primary edges", async () => {
+  const diamondNodes: MapNode[] = [
+    { id: "a", lat: 10.744, lng: 124.79, type: "node" },
+    { id: "b", lat: 10.7445, lng: 124.7905, type: "node" },
+    { id: "c", lat: 10.7435, lng: 124.7906, type: "node" },
+    { id: "d", lat: 10.744, lng: 124.7912, type: "node" },
+  ];
+  const diamondEdges: MapEdge[] = [
+    { id: "ab", source_id: "a", target_id: "b", weight: 50, bidirectional: true, type: "walkway" },
+    { id: "bd", source_id: "b", target_id: "d", weight: 50, bidirectional: true, type: "walkway" },
+    { id: "ac", source_id: "a", target_id: "c", weight: 65, bidirectional: true, type: "walkway" },
+    { id: "cd", source_id: "c", target_id: "d", weight: 65, bidirectional: true, type: "walkway" },
+  ];
+
+  const engine = createRouteEngine();
+  engine.setGraph(diamondNodes, diamondEdges);
+  const analysis = await engine.routeWithAlternatives({
+    startNodeId: "a",
+    endNodeId: "d",
+    mode: "walking",
+  });
+
+  assert.ok(analysis);
+  assert.equal(analysis.primary.path.map((n) => n.id).join(">"), "a>b>d");
+  assert.equal(analysis.alternate?.path.map((n) => n.id).join(">"), "a>c>d");
+  assert.equal(analysis.detourAroundClosure, false);
+
+  const singlePathGraph = prepareRouteGraph(nodes, edges, "single");
+  const primarySingle = findPreparedPath(singlePathGraph, "a", "c", "walking");
+  assert.ok(primarySingle);
+  assert.equal(findPreparedAlternatePath(singlePathGraph, "a", "c", "walking", primarySingle), null);
+});
+
+test("analyzeClosureDetour flags when active closures forced a campus detour", () => {
+  const diamondNodes: MapNode[] = [
+    { id: "a", lat: 10.744, lng: 124.79, type: "node" },
+    { id: "b", lat: 10.7445, lng: 124.7905, type: "node" },
+    { id: "c", lat: 10.7435, lng: 124.7906, type: "node" },
+    { id: "d", lat: 10.744, lng: 124.7912, type: "node" },
+  ];
+  const diamondEdges: MapEdge[] = [
+    { id: "ab", source_id: "a", target_id: "b", weight: 50, bidirectional: true, type: "walkway", is_closed: true, closure_reason: "Flooded path" },
+    { id: "bd", source_id: "b", target_id: "d", weight: 50, bidirectional: true, type: "walkway" },
+    { id: "ac", source_id: "a", target_id: "c", weight: 65, bidirectional: true, type: "walkway" },
+    { id: "cd", source_id: "c", target_id: "d", weight: 65, bidirectional: true, type: "walkway" },
+  ];
+
+  const graph = prepareRouteGraph(diamondNodes, diamondEdges, "detour");
+  const primary = findPreparedPath(graph, "a", "d", "walking");
+  assert.ok(primary);
+  assert.equal(primary.path.map((n) => n.id).join(">"), "a>c>d");
+
+  const detour = analyzeClosureDetour(graph, "a", "d", "walking", primary);
+  assert.equal(detour.detourAroundClosure, true);
+  assert.deepEqual(detour.closureReasons, ["Flooded path"]);
 });

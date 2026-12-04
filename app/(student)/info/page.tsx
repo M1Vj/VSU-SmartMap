@@ -11,7 +11,7 @@ export const metadata: Metadata = {
 
 export default function InfoPage() {
   return (
-    <main className="h-full overflow-y-auto">
+    <div className="h-full overflow-y-auto">
       <div className="container mx-auto max-w-7xl space-y-8 py-6 md:py-10">
         <div className="space-y-4 text-center">
           <h1 className="text-3xl font-bold tracking-tighter md:text-4xl">Information Hub</h1>
@@ -35,7 +35,9 @@ export default function InfoPage() {
         <TabsContent value="about">
           <Card>
             <CardHeader>
-              <CardTitle>About Campus SmartMap for VSU</CardTitle>
+              <CardTitle>
+                <h2>About Campus SmartMap for VSU</h2>
+              </CardTitle>
               <CardDescription>
                 Navigating Visayas State University made easy.
               </CardDescription>
@@ -69,7 +71,9 @@ export default function InfoPage() {
         <TabsContent value="faq">
           <Card>
             <CardHeader>
-              <CardTitle>Frequently Asked Questions</CardTitle>
+              <CardTitle>
+                <h2>Frequently Asked Questions</h2>
+              </CardTitle>
               <CardDescription>Common questions about using the map.</CardDescription>
             </CardHeader>
             <CardContent>
@@ -117,7 +121,9 @@ export default function InfoPage() {
         <TabsContent value="terms">
           <Card>
             <CardHeader>
-              <CardTitle>Terms and Conditions</CardTitle>
+              <CardTitle>
+                <h2>Terms and Conditions</h2>
+              </CardTitle>
               <CardDescription>Last updated: December 2025</CardDescription>
             </CardHeader>
             <CardContent className="space-y-4 text-sm text-muted-foreground h-[400px]">
@@ -156,7 +162,9 @@ export default function InfoPage() {
         <TabsContent value="privacy">
           <Card>
             <CardHeader>
-              <CardTitle>Privacy Policy</CardTitle>
+              <CardTitle>
+                <h2>Privacy Policy</h2>
+              </CardTitle>
               <CardDescription>How we handle your data.</CardDescription>
             </CardHeader>
             <CardContent className="space-y-4 text-sm text-muted-foreground">
@@ -165,9 +173,9 @@ export default function InfoPage() {
               </p>
               <h3 className="text-foreground font-semibold">Data Collection</h3>
               <ul className="list-disc pl-5 space-y-1">
-                <li>**Location Data**: We use your location <strong>only locally</strong> on your device to show where you are on the map. We do not store or track your movements.</li>
-                <li>**Chat History**: Chat conversations are stored locally on your device and sent to our AI provider (Google Gemini) for processing. We may store anonymized logs for quality improvement.</li>
-                <li>**Cookies**: We use essential cookies for authentication (if you are an admin) and preferences (like theme).</li>
+                <li><strong>Location Data</strong>: We use your location <strong>only locally</strong> on your device to show where you are on the map. We do not store or track your movements.</li>
+                <li><strong>Chat History</strong>: Chat conversations are stored locally on your device and sent to our AI provider (Google Gemini) for processing. We may store anonymized logs for quality improvement.</li>
+                <li><strong>Cookies</strong>: We use essential cookies for authentication (if you are an admin) and preferences (like theme).</li>
               </ul>
               <h3 className="text-foreground font-semibold">Third-Party Services</h3>
               <p>
@@ -182,7 +190,9 @@ export default function InfoPage() {
         <TabsContent value="contact">
           <Card>
             <CardHeader>
-              <CardTitle>Contact Us</CardTitle>
+              <CardTitle>
+                <h2>Contact Us</h2>
+              </CardTitle>
               <CardDescription>Get in touch with the developer.</CardDescription>
             </CardHeader>
             <CardContent className="space-y-6">
@@ -211,6 +221,6 @@ export default function InfoPage() {
 
         </Tabs>
       </div>
-    </main>
+    </div>
   );
 }

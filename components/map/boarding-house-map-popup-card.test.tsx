@@ -92,3 +92,23 @@ test("boarding popup has no bottom-sheet or timer-based action behavior", async 
   assert.doesNotMatch(source, /useState/);
   assert.doesNotMatch(source, /loading/);
 });
+
+test("boarding popup uses formatAvailabilityLabel instead of rendering 0 slots", () => {
+  const fullMarkup = renderToStaticMarkup(
+    <BoardingHouseMapPopupCard
+      listing={{ ...listing, availableSlots: 0 }}
+      onDirections={() => null}
+    />,
+  );
+  assert.match(fullMarkup, /Fully booked/);
+  assert.doesNotMatch(fullMarkup, /0 slots/);
+
+  const onRequestMarkup = renderToStaticMarkup(
+    <BoardingHouseMapPopupCard
+      listing={{ ...listing, availableSlots: null }}
+      onDirections={() => null}
+    />,
+  );
+  assert.match(onRequestMarkup, /Slots on request/);
+  assert.doesNotMatch(onRequestMarkup, /0 slots/);
+});

@@ -1,8 +1,10 @@
 "use client";
 
-import { useEffect, useState, useCallback } from "react";
-import { createClient } from "@/lib/supabase/client";
-import { deleteBugReportAction } from "@/app/admin/bugs/actions";
+import { useEffect, useState } from "react";
+import {
+  deleteBugReportAction,
+  updateBugReportStatusAction,
+} from "@/app/admin/bugs/actions";
 import type { BugReport, BugStatus } from "@/lib/types/bug-report";
 import { format } from "date-fns";
 import { Loader2, Bug, CheckCircle2, AlertCircle, XCircle, Clock, Trash2 } from "lucide-react";
@@ -61,61 +63,82 @@ const StatusBadge = ({ status }: { status: BugStatus }) => {
   );
 };
 
-export function BugReportsTable() {
-  const [reports, setReports] = useState<BugReport[]>([]);
-  const [loading, setLoading] = useState(true);
+interface BugReportsTableProps {
+  initialReports?: BugReport[];
+  initialError?: string | null;
+}
+
+export function BugReportsTable({
+  initialReports = [],
+  initialError = null,
+}: BugReportsTableProps) {
+  const [reports, setReports] = useState<BugReport[]>(initialReports);
   const [selectedReport, setSelectedReport] = useState<BugReport | null>(null);
   const [reportToDelete, setReportToDelete] = useState<BugReport | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
-
-  const fetchReports = useCallback(async () => {
-    try {
-      setLoading(true);
-      const supabase = createClient();
-      const { data, error } = await supabase
-        .from("bug_reports")
-        .select("*")
-        .order("created_at", { ascending: false });
-
-      if (error) throw error;
-      setReports(data as BugReport[]);
-    } catch (error) {
-      console.error("Error fetching bug reports:", error);
-      toast.error("Failed to load bug reports");
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+  const [updatingIds, setUpdatingIds] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
-    fetchReports();
-  }, [fetchReports]);
+    setReports(initialReports);
+  }, [initialReports]);
+
+  useEffect(() => {
+    if (initialError) {
+      toast.error(initialError);
+    }
+  }, [initialError]);
 
   const updateStatus = async (id: string, newStatus: BugStatus) => {
+    const currentReport = reports.find((report) => report.id === id);
+    if (!currentReport || currentReport.status === newStatus || updatingIds[id]) {
+      return;
+    }
+
+    const previousStatus = currentReport.status;
+
+    setUpdatingIds((prev) => ({ ...prev, [id]: true }));
+    setReports((prev) =>
+      prev.map((report) =>
+        report.id === id ? { ...report, status: newStatus } : report
+      )
+    );
+    setSelectedReport((prev) =>
+      prev?.id === id ? { ...prev, status: newStatus } : prev
+    );
+
     try {
-      const supabase = createClient();
-      const { error } = await supabase
-        .from("bug_reports")
-        .update({ status: newStatus })
-        .eq("id", id);
-
-      if (error) throw error;
-
-      setReports((prev) =>
-        prev.map((report) =>
-          report.id === id ? { ...report, status: newStatus } : report
-        )
-      );
-
-      // Update selected report if it's the one being modified
-      if (selectedReport?.id === id) {
-        setSelectedReport(prev => prev ? { ...prev, status: newStatus } : null);
+      const result = await updateBugReportStatusAction(id, newStatus);
+      if (result.error) {
+        setReports((prev) =>
+          prev.map((report) =>
+            report.id === id ? { ...report, status: previousStatus } : report
+          )
+        );
+        setSelectedReport((prev) =>
+          prev?.id === id ? { ...prev, status: previousStatus } : prev
+        );
+        toast.error(result.error);
+        return;
       }
 
       toast.success("Status updated");
     } catch (error) {
       console.error("Error updating status:", error);
+      setReports((prev) =>
+        prev.map((report) =>
+          report.id === id ? { ...report, status: previousStatus } : report
+        )
+      );
+      setSelectedReport((prev) =>
+        prev?.id === id ? { ...prev, status: previousStatus } : prev
+      );
       toast.error("Failed to update status");
+    } finally {
+      setUpdatingIds((prev) => {
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
     }
   };
 
@@ -139,21 +162,11 @@ export function BugReportsTable() {
     }
   };
 
-
-
-  if (loading) {
-    return (
-      <div className="flex justify-center items-center py-20">
-        <Loader2 className="h-8 w-8 animate-spin text-muted-foreground" />
-      </div>
-    );
-  }
-
   if (reports.length === 0) {
     return (
       <div className="flex flex-col items-center justify-center py-20 text-muted-foreground">
         <Bug className="h-12 w-12 mb-4 opacity-20" />
-        <p>No bug reports found.</p>
+        <p>{initialError ?? "No bug reports found."}</p>
       </div>
     );
   }
@@ -204,9 +217,10 @@ export function BugReportsTable() {
                 )}
               </TableCell>
               <TableCell>
-                <div onClick={(e) => e.stopPropagation()}>
+                <div className="flex items-center gap-2" onClick={(e) => e.stopPropagation()}>
                   <Select
-                    defaultValue={report.status}
+                    value={report.status}
+                    disabled={Boolean(updatingIds[report.id]) || deletingId === report.id}
                     onValueChange={(value) => updateStatus(report.id, value as BugStatus)}
                   >
                     <SelectTrigger className="h-8 w-[130px]">
@@ -219,6 +233,12 @@ export function BugReportsTable() {
                       <SelectItem value="CLOSED">Closed</SelectItem>
                     </SelectContent>
                   </Select>
+                  {updatingIds[report.id] && (
+                    <Loader2
+                      className="h-3.5 w-3.5 animate-spin text-muted-foreground shrink-0"
+                      aria-label="Updating status"
+                    />
+                  )}
                 </div>
               </TableCell>
               <TableCell className="text-muted-foreground text-sm">

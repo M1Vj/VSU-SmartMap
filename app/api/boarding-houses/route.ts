@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 
+import { isHttpImageUrl } from "@/lib/boarding-houses/image-url";
 import { signStoragePaths } from "@/lib/boarding-houses/photo-urls";
 import type { BoardingHouseSummary } from "@/lib/boarding-houses/types";
 import { getBoardingHouseSummaries } from "@/lib/supabase/queries/boarding-houses";
@@ -7,8 +8,8 @@ import { getSupabaseServerClient } from "@/lib/supabase/server-client";
 
 export const dynamic = "force-dynamic";
 
-const DEFAULT_LIMIT = 200;
-const MAX_LIMIT = 500;
+const DEFAULT_LIMIT = 100;
+const MAX_LIMIT = 100;
 
 function parsePositiveInt(value: string | null, fallback: number): number {
   if (value === null) return fallback;
@@ -55,10 +56,15 @@ export async function GET(request: Request) {
     }),
   );
 
-  const result: BoardingHouseSummary[] = summaries.map((summary, index) => ({
-    ...summary,
-    thumbnailUrl: signedThumbnails[index] ?? summary.thumbnailUrl ?? null,
-  }));
+  const result: BoardingHouseSummary[] = summaries.map((summary, index) => {
+    const safeFallbackThumbnail = isHttpImageUrl(summary.thumbnailUrl)
+      ? summary.thumbnailUrl
+      : null;
+    return {
+      ...summary,
+      thumbnailUrl: signedThumbnails[index] ?? safeFallbackThumbnail,
+    };
+  });
 
   return NextResponse.json(result, { status: 200 });
 }

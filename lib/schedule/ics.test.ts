@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { exportScheduleIcs } from "./ics";
+import {
+  countScheduleIcsEvents,
+  defaultScheduleTermEnd,
+  exportScheduleIcs,
+  parseScheduleIcs,
+} from "./ics";
 import type { ScheduleCourse, ScheduleMeeting } from "./types";
 
 const BASE: ScheduleCourse = {
@@ -207,4 +212,157 @@ test("accepts rollover-safe term years and rejects unsupported years", () => {
       generatedAt: OPTIONS.generatedAt,
     }), RangeError);
   }
+});
+
+test("defaultScheduleTermEnd advances civil dates by 120 days accurately", () => {
+  assert.equal(defaultScheduleTermEnd("2026-08-01"), "2026-11-29");
+  assert.equal(defaultScheduleTermEnd("2026-11-01"), "2027-03-01");
+  assert.equal(defaultScheduleTermEnd("2024-01-01", 60), "2024-03-01");
+});
+
+test("countScheduleIcsEvents counts located events in range and flags invalid/empty ranges", () => {
+  const located = countScheduleIcsEvents([BASE], OPTIONS);
+  assert.deepEqual(located, { eventCount: 1 });
+
+  // 2026-07-28 is a Tuesday; BASE only meets Mon/Wed so a 1-day Tuesday range produces 0 events
+  const singleDayMiss = countScheduleIcsEvents([BASE], {
+    termStart: "2026-07-28",
+    termEnd: "2026-07-28",
+  });
+  assert.deepEqual(singleDayMiss, { eventCount: 0 });
+
+  // TBA-only meetings produce 0 events
+  const tbaOnly = countScheduleIcsEvents(
+    [{
+      ...BASE,
+      meetings: [{ ...BASE.meetings[0], locationLabel: "TBA" }],
+    }],
+    OPTIONS,
+  );
+  assert.deepEqual(tbaOnly, { eventCount: 0 });
+
+  // Reversed range produces error
+  const reversed = countScheduleIcsEvents([BASE], {
+    termStart: "2026-08-10",
+    termEnd: "2026-07-28",
+  });
+  assert.equal(reversed.eventCount, 0);
+  assert.ok(reversed.error);
+});
+
+test("parseScheduleIcs round-trips exported ICS with folded lines, escapes, and grouped meetings", () => {
+  const multiMeetingCourse: ScheduleCourse = {
+    ...BASE,
+    meetings: [
+      BASE.meetings[0],
+      {
+        id: "123e4567-e89b-42d3-a456-426614174009",
+        days: [5],
+        startMinute: 13 * 60,
+        endMinute: 15 * 60,
+        locationLabel: "Lab Building · Room 204",
+      },
+    ],
+  };
+  const ics = exportScheduleIcs([multiMeetingCourse], OPTIONS);
+  const parsed = parseScheduleIcs(ics, {
+    now: new Date("2026-08-01T00:00:00.000Z"),
+  });
+
+  assert.equal(parsed.totalEvents, 2);
+  assert.equal(parsed.skippedCount, 0);
+  assert.equal(parsed.courses.length, 1);
+  const [course] = parsed.courses;
+  assert.equal(course.code, "CS,101");
+  assert.equal(course.title, "Intro; Computing");
+  assert.equal(course.instructor, "Ada\\Lovelace");
+  assert.equal(course.notes, "Line one\nLine two");
+  assert.equal(course.meetings.length, 2);
+  assert.deepEqual(course.meetings[0]?.days, [1, 3]);
+  assert.equal(course.meetings[0]?.startMinute, 480);
+  assert.equal(course.meetings[0]?.endMinute, 570);
+  assert.equal(course.meetings[0]?.locationLabel, "Room, 1");
+  assert.deepEqual(course.meetings[1]?.days, [5]);
+  assert.equal(course.meetings[1]?.startMinute, 780);
+  assert.equal(course.meetings[1]?.endMinute, 900);
+  assert.equal(course.meetings[1]?.locationLabel, "Lab Building · Room 204");
+});
+
+test("parseScheduleIcs handles UTC timestamps, floating times, midnight rollover, and nested VALARM", () => {
+  const ics = [
+    "BEGIN:VCALENDAR",
+    "VERSION:2.0",
+    "BEGIN:VEVENT",
+    "SUMMARY:MATH 101 - Calculus I",
+    // 2026-07-27T16:30:00Z = Tuesday 00:30 Asia/Manila -> 02:00 Asia/Manila
+    "DTSTART:20260727T163000Z",
+    "DTEND:20260727T180000Z",
+    "LOCATION:Science Hall",
+    "BEGIN:VALARM",
+    "ACTION:DISPLAY",
+    "SUMMARY:Alarm Summary Should Be Ignored",
+    "DESCRIPTION:Alarm Description Should Be Ignored",
+    "END:VALARM",
+    "END:VEVENT",
+    "BEGIN:VEVENT",
+    "SUMMARY:PHYS 201: Late Lab",
+    "DTSTART:20261231T220000",
+    "DTEND:20270101T000000",
+    "RRULE:FREQ=WEEKLY;BYDAY=TH,SA",
+    "DESCRIPTION:Bring lab coat",
+    "END:VEVENT",
+    "END:VCALENDAR",
+  ].join("\r\n");
+
+  const parsed = parseScheduleIcs(ics);
+  assert.equal(parsed.totalEvents, 2);
+  assert.equal(parsed.skippedCount, 0);
+  assert.equal(parsed.courses.length, 2);
+
+  assert.equal(parsed.courses[0]?.code, "MATH 101");
+  assert.equal(parsed.courses[0]?.title, "Calculus I");
+  assert.deepEqual(parsed.courses[0]?.meetings[0]?.days, [2]);
+  assert.equal(parsed.courses[0]?.meetings[0]?.startMinute, 30);
+  assert.equal(parsed.courses[0]?.meetings[0]?.endMinute, 120);
+  assert.equal(parsed.courses[0]?.notes, undefined);
+
+  assert.equal(parsed.courses[1]?.code, "PHYS 201");
+  assert.equal(parsed.courses[1]?.title, "Late Lab");
+  assert.deepEqual(parsed.courses[1]?.meetings[0]?.days, [4, 6]);
+  assert.equal(parsed.courses[1]?.meetings[0]?.startMinute, 22 * 60);
+  assert.equal(parsed.courses[1]?.meetings[0]?.endMinute, 1440);
+  assert.equal(parsed.courses[1]?.meetings[0]?.locationLabel, "TBA");
+  assert.equal(parsed.courses[1]?.notes, "Bring lab coat");
+});
+
+test("parseScheduleIcs gracefully handles empty, invalid, and all-day events", () => {
+  assert.equal(parseScheduleIcs("").courses.length, 0);
+  assert.ok(parseScheduleIcs("").warnings.length > 0);
+  assert.equal(parseScheduleIcs("not an ics file").courses.length, 0);
+
+  const mixed = [
+    "BEGIN:VCALENDAR",
+    "VERSION:2.0",
+    "BEGIN:VEVENT",
+    "SUMMARY:Holiday",
+    "DTSTART;VALUE=DATE:20260801",
+    "DTEND;VALUE=DATE:20260802",
+    "END:VEVENT",
+    "BEGIN:VEVENT",
+    "SUMMARY:Missing End",
+    "DTSTART:20260803T090000",
+    "END:VEVENT",
+    "BEGIN:VEVENT",
+    "SUMMARY:Valid Class",
+    "DTSTART;TZID=Asia/Manila:20260803T090000",
+    "DTEND;TZID=Asia/Manila:20260803T103000",
+    "END:VEVENT",
+    "END:VCALENDAR",
+  ].join("\r\n");
+
+  const result = parseScheduleIcs(mixed);
+  assert.equal(result.totalEvents, 3);
+  assert.equal(result.skippedCount, 2);
+  assert.equal(result.courses.length, 1);
+  assert.equal(result.warnings.length, 2);
 });

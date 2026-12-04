@@ -14,10 +14,13 @@ import {
   analyzeDayConflicts,
   endTimeValueToMinute,
   facilitySelectionError,
+  findDraftCourseConflicts,
   firstFacilityErrorIndex,
+  getConflictDays,
   getFacilityOptionsStatus,
   getActiveFacilityQuery,
   getMeetingGridPosition,
+  getSafeWeekGridBlockRect,
   mapScheduleIssuesToFormErrors,
   MAX_WEEK_GRID_OCCURRENCES,
   minuteToTimeValue,
@@ -259,11 +262,77 @@ test("bounds conflict details at maximum valid schedule cardinality", () => {
   const started = performance.now();
   const analysis = analyzeDayConflicts(courses, 1);
   const elapsed = performance.now() - started;
-  assert.equal(analysis.totalPairCount, 1_273_600);
+  assert.equal(analysis.totalPairCount, 1_279_200);
   assert.equal(analysis.notices.length, 100);
-  assert.equal(analysis.remainingPairCount, 1_273_500);
+  assert.equal(analysis.remainingPairCount, 1_279_100);
   assert.equal(analysis.conflictMeetingIds.size, 1600);
   assert.ok(elapsed < 250, `analysis took ${elapsed.toFixed(1)}ms`);
+});
+
+test("detects intra-course overlapping meetings without self-conflicting a single meeting", () => {
+  const intraCourse: ScheduleCourse = {
+    id: "course-self",
+    code: "CS101",
+    title: "Intro to CS",
+    color: "blue",
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+    meetings: [
+      { id: "m1", days: [1, 3], startMinute: 540, endMinute: 630 },
+      { id: "m2", days: [1], startMinute: 600, endMinute: 690 },
+    ],
+  };
+  const monAnalysis = analyzeDayConflicts([intraCourse], 1);
+  assert.equal(monAnalysis.totalPairCount, 1);
+  assert.equal(monAnalysis.conflictMeetingIds.has("course-self:m1"), true);
+  assert.equal(monAnalysis.conflictMeetingIds.has("course-self:m2"), true);
+  assert.match(monAnalysis.notices[0]?.label ?? "", /CS101 has overlapping meetings/);
+
+  const wedAnalysis = analyzeDayConflicts([intraCourse], 3);
+  assert.equal(wedAnalysis.totalPairCount, 0);
+  assert.deepEqual([...getConflictDays([intraCourse])], [1]);
+});
+
+test("findDraftCourseConflicts detects live cross-course and intra-course overlaps", () => {
+  const existing: ScheduleCourse = {
+    id: "course-existing",
+    code: "MATH101",
+    title: "Calculus",
+    color: "green",
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:00.000Z",
+    meetings: [{ id: "m-math", days: [1, 3], startMinute: 480, endMinute: 570 }],
+  };
+  const previews = findDraftCourseConflicts(
+    {
+      courseId: "course-new",
+      meetings: [
+        { days: [1], start: "09:00", end: "10:00" },
+        { days: [1], start: "09:30", end: "10:30" },
+      ],
+    },
+    [existing],
+  );
+  assert.equal(previews.length, 2);
+  assert.match(previews[0]?.label ?? "", /Meeting 1 overlaps with Meeting 2/);
+  assert.match(previews[1]?.label ?? "", /Meeting 1 overlaps with MATH101/);
+});
+
+test("getSafeWeekGridBlockRect clamps near-midnight blocks within 0..100% bounds", () => {
+  for (const [start, end] of [
+    [1425, 1435],
+    [1430, 1439],
+    [1439, 1440],
+    [0, 15],
+  ] as const) {
+    const rect = getSafeWeekGridBlockRect(start, end, 1200, 44);
+    assert.ok(rect.topPercent >= 0, `topPercent >= 0 for ${start}-${end}`);
+    assert.ok(rect.heightPercent >= (44 / 1200) * 100 - 1e-9);
+    assert.ok(
+      rect.topPercent + rect.heightPercent <= 100 + 1e-9,
+      `bottom <= 100 for ${start}-${end} (got ${rect.topPercent + rect.heightPercent})`,
+    );
+  }
 });
 
 test("weekly grid preflight skips all expensive work above its occurrence budget", () => {
@@ -377,6 +446,9 @@ test("requires a selected facility to match the loaded facility options", () => 
   assert.equal(facilitySelectionError("facility", "stale", ["known"]), "Choose a valid campus facility.");
   assert.equal(facilitySelectionError("facility", "known", ["known"]), undefined);
   assert.equal(facilitySelectionError("text", "", ["known"]), undefined);
+  assert.equal(facilitySelectionError("facility", "saved-offline", [], ["saved-offline"]), undefined);
+  assert.equal(facilitySelectionError("facility", "unsaved-offline", [], ["saved-offline"]), "Choose a valid campus facility.");
+  assert.equal(facilitySelectionError("facility", "saved-offline", ["known"], ["saved-offline"]), "Choose a valid campus facility.");
 });
 
 test("cached facility handoff survives refresh failure and live refresh replaces it", () => {

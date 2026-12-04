@@ -45,8 +45,8 @@
     /* #FFFFFF */
     --popover-foreground: 129 15% 26%;
     /* #384C3B */
-    --primary: 144 38% 48%;
-    /* #4CA771 */
+    --primary: 147 46% 34%;
+    /* #2F7F53 — WCAG AA >= 4.9:1 with white text */
     --primary-foreground: 0 0% 100%;
     /* #FFFFFF */
     --secondary: 100 20% 90%;
@@ -55,22 +55,22 @@
     /* #0F1C11 */
     --muted: 100 15% 86%;
     /* #D8E0D4 */
-    --muted-foreground: 127 8% 45%;
-    /* #6B7C6D */
+    --muted-foreground: 127 10% 36%;
+    /* #536555 — WCAG AA >= 4.6:1 on --muted, >= 5.8:1 on --background, >= 6.2:1 on white */
     --accent: 44 90% 67%;
     /* #F7D060 */
     --accent-foreground: 129 30% 8%;
     /* #0F1C11 */
-    --destructive: 3 72% 67%;
-    /* #E8726C */
+    --destructive: 2 60% 48%;
+    /* #C43631 — WCAG AA >= 5.3:1 with white text */
     --destructive-foreground: 0 0% 100%;
     /* #FFFFFF */
     --border: 100 15% 86%;
     /* #D8E0D4 */
     --input: 100 15% 86%;
     /* #D8E0D4 */
-    --ring: 144 38% 48%;
-    /* #4CA771 */
+    --ring: 147 46% 34%;
+    /* #2F7F53 */
     --radius: 0.5rem;
     --student-mobile-nav-height: 4.5625rem;
     --chart-1: 12 76% 61%;
@@ -81,30 +81,41 @@
   }
 
   .dark {
-    --background: 0 0% 13%;
-    --foreground: 0 0% 98%;
-    --card: 0 0% 16%;
-    --card-foreground: 0 0% 98%;
-    --popover: 0 0% 13%;
-    --popover-foreground: 0 0% 98%;
-    --primary: 0 0% 98%;
-    --primary-foreground: 0 0% 9%;
-    --secondary: 0 0% 20%;
-    --secondary-foreground: 0 0% 98%;
-    --muted: 0 0% 20%;
-    --muted-foreground: 0 0% 70%;
-    --accent: 0 0% 20%;
-    --accent-foreground: 0 0% 98%;
-    --destructive: 0 62.8% 30.6%;
+    /* VSU Forest-Charcoal Dark Theme — WCAG AA verified pairs */
+    --background: 140 20% 9%;
+    /* #121C15 */
+    --foreground: 120 14% 95%;
+    /* #F0F4F0 */
+    --card: 144 18% 12%;
+    /* #19241D */
+    --card-foreground: 120 14% 95%;
+    --popover: 144 18% 12%;
+    --popover-foreground: 120 14% 95%;
+    --primary: 148 56% 52%;
+    /* #40C980 — vibrant VSU emerald */
+    --primary-foreground: 145 35% 8%;
+    /* #0D1B12 */
+    --secondary: 144 16% 18%;
+    /* #26352C */
+    --secondary-foreground: 120 14% 95%;
+    --muted: 144 15% 18%;
+    --muted-foreground: 135 12% 68%;
+    /* #A4B6A9 */
+    --accent: 43 84% 58%;
+    /* #EEBB3A — warm VSU gold */
+    --accent-foreground: 145 35% 8%;
+    /* #0D1B12 */
+    --destructive: 2 68% 48%;
+    /* #CE322B */
     --destructive-foreground: 0 0% 98%;
-    --border: 0 0% 20%;
-    --input: 0 0% 20%;
-    --ring: 0 0% 83.1%;
-    --chart-1: 220 70% 50%;
-    --chart-2: 160 60% 45%;
-    --chart-3: 30 80% 55%;
-    --chart-4: 280 65% 60%;
-    --chart-5: 340 75% 55%;
+    --border: 144 16% 22%;
+    --input: 144 16% 22%;
+    --ring: 148 56% 52%;
+    --chart-1: 148 56% 52%;
+    --chart-2: 43 84% 58%;
+    --chart-3: 173 58% 48%;
+    --chart-4: 205 70% 58%;
+    --chart-5: 12 76% 61%;
   }
 }
 
@@ -251,6 +262,10 @@ select:focus-visible,
   color: hsl(var(--accent-foreground));
 }
 
+.dark .vsu-pin-container.pin-selected .vsu-pin-label {
+  color: hsl(var(--accent));
+}
+
 .leaflet-marker-icon {
   contain: layout style paint;
   will-change: transform;
@@ -344,7 +359,7 @@ body,
 [data-radix-scroll-area-viewport],
 .scrollable {
   scrollbar-width: thin;
-  scrollbar-color: hsla(var(--foreground), 0.3) transparent;
+  scrollbar-color: hsl(var(--foreground) / 0.3) transparent;
 }
 
 *::-webkit-scrollbar {
@@ -357,14 +372,14 @@ body,
 }
 
 *::-webkit-scrollbar-thumb {
-  background: hsla(var(--foreground), 0.28);
+  background: hsl(var(--foreground) / 0.28);
   border-radius: 9999px;
   border: 2px solid transparent;
   background-clip: content-box;
 }
 
 .dark *::-webkit-scrollbar-thumb {
-  background: hsla(var(--foreground), 0.35);
+  background: hsl(var(--foreground) / 0.35);
 }
 
 /* React Big Calendar Overrides for VSU Theme */
@@ -404,6 +419,16 @@ body,
 }
 .dark .rbc-show-more {
   color: hsl(var(--primary));
+}
+.dark .rbc-overlay {
+  background-color: hsl(var(--popover));
+  color: hsl(var(--popover-foreground));
+  border-color: hsl(var(--border));
+  box-shadow: 0 10px 30px -10px hsl(0 0% 0% / 0.6);
+}
+.dark .rbc-overlay-header {
+  border-bottom-color: hsl(var(--border));
+  color: hsl(var(--foreground));
 }
 
 /* React Big Calendar: keep week/time events readable even when very narrow */

@@ -28,6 +28,7 @@ export interface OfflineAction {
   action: string;
   payload: unknown;
   timestamp: number;
+  retries?: number;
 }
 
 export class VSUDatabase extends Dexie {
@@ -46,6 +47,9 @@ export class VSUDatabase extends Dexie {
 
   constructor() {
     super("VSUSmartMapDB");
+    this.on("versionchange", () => {
+      this.close();
+    });
     this.version(1).stores({
       rooms: "++id, id, name, room_code, facility_id",
       facilities: "++id, id, name",
@@ -118,17 +122,42 @@ export class VSUDatabase extends Dexie {
       schedule_conflicts: "&key, scope, courseId",
     }).upgrade(async (tx) => {
       const legacy = await tx.table("schedule_courses").toArray();
-      const migrated = legacy.map((value) => {
-        const course = parseStoredScheduleCourse(value);
-        return {
-          key: scopedCourseKey(GUEST_SCHEDULE_SCOPE, course.id),
-          scope: GUEST_SCHEDULE_SCOPE,
-          id: course.id,
-          course,
-        };
-      });
-      await tx.table("schedule_scoped_courses").bulkPut(migrated);
-      await tx.table("schedule_courses").clear();
+      const migrated: StoredScopedScheduleCourse[] = [];
+      const migratedKeys: string[] = [];
+      let quarantinedCount = 0;
+
+      for (const value of legacy) {
+        try {
+          const course = parseStoredScheduleCourse(value);
+          migrated.push({
+            key: scopedCourseKey(GUEST_SCHEDULE_SCOPE, course.id),
+            scope: GUEST_SCHEDULE_SCOPE,
+            id: course.id,
+            course,
+          });
+          const rawId =
+            value && typeof value === "object" && "id" in value && typeof value.id === "string"
+              ? value.id
+              : course.id;
+          migratedKeys.push(rawId);
+        } catch {
+          quarantinedCount += 1;
+        }
+      }
+
+      if (migrated.length > 0) {
+        await tx.table("schedule_scoped_courses").bulkPut(migrated);
+      }
+      if (quarantinedCount === 0) {
+        await tx.table("schedule_courses").clear();
+      } else if (migratedKeys.length > 0) {
+        await tx.table("schedule_courses").bulkDelete(migratedKeys);
+      }
+      if (quarantinedCount > 0) {
+        console.warn(
+          `[VSUDatabase] Quarantined ${quarantinedCount} invalid legacy schedule row(s) during v11 upgrade.`
+        );
+      }
     });
   }
 }

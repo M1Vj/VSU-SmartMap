@@ -410,7 +410,7 @@ test("malformed stored rows become a safe corrupt storage error", async () => {
   });
 });
 
-test("a real malformed v10 upgrade is classified as corrupt without leaking row detail", async (t) => {
+test("a real malformed v10 upgrade quarantines invalid legacy rows without aborting list or leaking row detail", async (t) => {
   await Dexie.delete(DATABASE_NAME);
   const legacy = new Dexie(DATABASE_NAME);
   legacy.version(10).stores({
@@ -425,8 +425,15 @@ test("a real malformed v10 upgrade is classified as corrupt without leaking row 
   await legacy.table("schedule_courses").put(malformed);
   legacy.close();
 
+  const warnings: string[] = [];
+  const originalWarn = console.warn;
+  console.warn = (...args: unknown[]) => {
+    warnings.push(args.map(String).join(" "));
+  };
+
   const database = new VSUDatabase();
   t.after(async () => {
+    console.warn = originalWarn;
     database.close();
     await Dexie.delete(DATABASE_NAME);
   });
@@ -439,15 +446,11 @@ test("a real malformed v10 upgrade is classified as corrupt without leaking row 
     return rows.map((row) => row.course);
   };
 
-  await assert.rejects(
-    new ScheduleRepository(GUEST_SCHEDULE_SCOPE, () => store).list(),
-    (error: unknown) => {
-      assert.ok(error instanceof ScheduleStorageError);
-      assert.equal(error.code, "corrupt");
-      assert.doesNotMatch(error.message, /PRIVATE-COURSE-CODE|updatedAt|meetings/);
-      return true;
-    },
-  );
+  const listed = await new ScheduleRepository(GUEST_SCHEDULE_SCOPE, () => store).list();
+  assert.deepEqual(listed, []);
+  assert.deepEqual(await database.schedule_courses.toArray(), [malformed]);
+  assert.equal(warnings.length, 1);
+  assert.doesNotMatch(warnings[0] ?? "", /PRIVATE-COURSE-CODE|updatedAt|meetings/);
 });
 
 test("direct validation failures from storage are classified as corrupt", async () => {

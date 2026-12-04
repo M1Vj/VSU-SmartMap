@@ -1,6 +1,6 @@
 "use client";
 
-import { Info, Navigation, MapPin } from "lucide-react";
+import { Info, Map as MapIcon, MapPin, Navigation } from "lucide-react";
 import { getCategoryMeta } from "@/lib/constants/facilities";
 import type { FacilityMatch } from "@/lib/types";
 import { Button } from "@/components/ui/button";
@@ -14,20 +14,24 @@ interface ChatFacilityCardProps {
 export function ChatFacilityCard({ match }: ChatFacilityCardProps) {
   const { facility, matchReason } = match;
   const meta = getCategoryMeta(facility.category);
-  const { selectFacility, setActiveTab } = useApp();
+  const { selectFacility, setActiveTab, startFacilityNavigation } = useApp();
 
-  const handleDirections = () => {
+  const handleNavigate = () => {
+    startFacilityNavigation(facility);
+  };
+
+  const handleViewOnMap = () => {
     const request = createFacilitySelectionRequest(facility);
     setActiveTab(request.tab, request.options);
   };
 
   const handleMoreInfo = () => {
     selectFacility(facility);
-    setActiveTab("directory");
+    setActiveTab("directory", { selectFacilityAfter: facility });
   };
 
   return (
-    <div className="flex w-60 flex-col gap-3 rounded-lg border bg-card/90 p-3 transition hover:border-primary/20">
+    <div className="flex w-64 shrink-0 flex-col justify-between gap-3 rounded-lg border bg-card/90 p-3 transition hover:border-primary/20">
       <div className="flex items-start gap-3">
         <div
           className="flex h-10 w-10 shrink-0 items-center justify-center rounded-md"
@@ -49,27 +53,38 @@ export function ChatFacilityCard({ match }: ChatFacilityCardProps) {
         </div>
       </div>
 
-      <div className="flex gap-2">
+      <div className="flex flex-col gap-1.5">
         <Button
           type="button"
-          variant="outline"
           size="sm"
-          className="flex-1 gap-1.5 text-xs"
-          onClick={handleDirections}
+          className="w-full gap-1.5 text-xs"
+          onClick={handleNavigate}
         >
           <Navigation className="h-3.5 w-3.5" />
-          Directions
+          Navigate
         </Button>
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          className="flex-1 gap-1.5 text-xs"
-          onClick={handleMoreInfo}
-        >
-          <Info className="h-3.5 w-3.5" />
-          More Info
-        </Button>
+        <div className="grid grid-cols-2 gap-1.5">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="gap-1 px-2 text-xs"
+            onClick={handleViewOnMap}
+          >
+            <MapIcon className="h-3.5 w-3.5 shrink-0" />
+            <span className="truncate">View on Map</span>
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            className="gap-1 px-2 text-xs"
+            onClick={handleMoreInfo}
+          >
+            <Info className="h-3.5 w-3.5 shrink-0" />
+            <span className="truncate">More Info</span>
+          </Button>
+        </div>
       </div>
     </div>
   );

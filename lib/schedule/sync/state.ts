@@ -90,8 +90,22 @@ export function reduceScheduleSyncState(
       return {
         ...state,
         pushing: false,
+        ...(event.pending === undefined ? {} : { pending: count(event.pending) }),
         conflicts: count(event.conflicts),
         activeRunToken: undefined,
+      };
+    case "REVIEW_COUNTS_UPDATED":
+      if (!matchesAccountGeneration(state, event)) return state;
+      return {
+        ...state,
+        pending: count(event.pending),
+        conflicts: count(event.conflicts),
+      };
+    case "PENDING_COUNT_UPDATED":
+      if (!matchesAccountGeneration(state, event)) return state;
+      return {
+        ...state,
+        pending: count(event.pending),
       };
     case "AUTH_EXPIRED":
       if (!matchesActiveRun(state, event)) return state;
@@ -99,6 +113,7 @@ export function reduceScheduleSyncState(
         ...state,
         authExpired: true,
         pushing: false,
+        ...(event.pending === undefined ? {} : { pending: count(event.pending) }),
         activeRunToken: undefined,
       };
     case "FAILED":
@@ -107,6 +122,7 @@ export function reduceScheduleSyncState(
         ...state,
         pushing: false,
         failed: true,
+        ...(event.pending === undefined ? {} : { pending: count(event.pending) }),
         activeRunToken: undefined,
       };
   }

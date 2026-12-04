@@ -6,6 +6,7 @@ import {
   parseEvalCase,
   type ChatEvalCase,
 } from "./eval.ts";
+import { OFFICIAL_VSU_PORTALS } from "../official-portals.ts";
 
 const baseCase: ChatEvalCase = {
   id: "synthetic-exact",
@@ -94,4 +95,74 @@ test("evaluateDataset emits a JSON-serializable report with P0 status", () => {
   assert.equal(decoded.summary.p0Failures, 0);
   assert.equal(decoded.summary.passed, 1);
   assert.equal(decoded.cases[0].id, "synthetic-exact");
+});
+
+test("evaluateDataset deduplicates retrieved IDs so recallAtK never exceeds 1", () => {
+  const duped = structuredClone(baseCase);
+  duped.retrievedRecords = [
+    { id: "facility-alpha", name: "Synthetic Lab Alpha", domain: "facility" },
+    { id: "facility-alpha", name: "Synthetic Lab Alpha", domain: "facility" },
+  ];
+
+  const [result] = evaluateDataset([duped]).cases;
+  assert.equal(result.recallAtK, 1);
+  assert.ok(result.recallAtK <= 1);
+});
+
+test("evaluateDataset includes url in recordKey so mismatched URLs fail as INVALID_REFERENCE", () => {
+  const urlMismatch = structuredClone(baseCase);
+  urlMismatch.referenceRecords[0].url = "/map?facility=facility-alpha";
+  urlMismatch.retrievedRecords[1].url = "/map?facility=facility-alpha";
+  urlMismatch.response.references[0].url = "/map?facility=different";
+
+  const [result] = evaluateDataset([urlMismatch]).cases;
+  assert.equal(result.passed, false);
+  assert.ok(result.failures.some((failure) => failure.code === "INVALID_REFERENCE"));
+});
+
+test("evaluateDataset rejects false abstentions when ground truth expects a grounded answer", () => {
+  const falseAbstention = structuredClone(baseCase);
+  falseAbstention.expected.mustAbstain = false;
+  falseAbstention.response.abstained = true;
+  falseAbstention.response.references = [];
+
+  const [result] = evaluateDataset([falseAbstention]).cases;
+  assert.equal(result.passed, false);
+  assert.ok(result.failures.some((failure) => failure.code === "FALSE_ABSTENTION"));
+});
+
+test("evaluateDataset allows exact official VSU HTTPS portal URLs while blocking all other external or scheme links", () => {
+  for (const portal of OFFICIAL_VSU_PORTALS) {
+    const withExact = structuredClone(baseCase);
+    withExact.response.text = `Check [${portal.label}](${portal.href}) for details.`;
+    const [exactResult] = evaluateDataset([withExact]).cases;
+    assert.equal(exactResult.passed, true, portal.href);
+
+    const toggledSlash = portal.href.endsWith("/")
+      ? portal.href.slice(0, -1)
+      : `${portal.href}/`;
+    const withToggled = structuredClone(baseCase);
+    withToggled.response.text = `Check [${portal.label}](${toggledSlash}) for details.`;
+    const [toggledResult] = evaluateDataset([withToggled]).cases;
+    assert.equal(toggledResult.passed, true, toggledSlash);
+  }
+
+  for (const unsafeUrl of [
+    "http://my.vsu.edu.ph/",
+    "https://my.vsu.edu.ph/login",
+    "https://my.vsu.edu.ph.evil.com/",
+    "https://www.vsu.edu.ph/about/history",
+    "https://example.com/",
+    "javascript:alert(1)",
+    "//attacker.invalid/path",
+  ]) {
+    const blocked = structuredClone(baseCase);
+    blocked.response.text = `See [Link](${unsafeUrl}).`;
+    const [result] = evaluateDataset([blocked]).cases;
+    assert.equal(result.passed, false, unsafeUrl);
+    assert.ok(
+      result.failures.some((failure) => failure.code === "UNSAFE_LINK"),
+      `Expected UNSAFE_LINK for ${unsafeUrl}`,
+    );
+  }
 });

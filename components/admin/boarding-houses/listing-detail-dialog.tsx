@@ -31,6 +31,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { LocationPreviewDialog } from "@/components/admin/location-preview-dialog";
 import { PhotoGallery } from "@/components/boarding-houses/photo-gallery";
+import { RoomOptionCard } from "@/components/boarding-houses/room-option-card";
 import { occupancyPolicyLabel, roomTypeLabel } from "@/lib/boarding-houses/labels";
 import {
   BOARDING_HOUSE_MOBILE_CARRIER_LABELS,
@@ -69,6 +70,21 @@ function formatDate(value: string | null): string {
   });
 }
 
+function formatMoveInTerms(
+  advanceMonths: number | null,
+  depositMonths: number | null,
+): string {
+  if (advanceMonths === null && depositMonths === null) return "Not specified";
+  const parts: string[] = [];
+  if (advanceMonths !== null) {
+    parts.push(advanceMonths === 0 ? "No advance" : `${advanceMonths} mo advance`);
+  }
+  if (depositMonths !== null) {
+    parts.push(depositMonths === 0 ? "No deposit" : `${depositMonths} mo deposit`);
+  }
+  return parts.join(" + ");
+}
+
 export function ListingDetailDialog({
   listing,
   label = "View details",
@@ -81,6 +97,7 @@ export function ListingDetailDialog({
     listing.amenities.cookingAllowed && "Cooking allowed",
     listing.amenities.waterIncluded && "Water included",
     listing.amenities.electricityIncluded && "Electricity included",
+    listing.amenities.privateBathroom && "Private bathroom available",
     listing.amenities.furnished && "Furnished",
     listing.amenities.airConditioning && "Air conditioning",
     listing.amenities.laundryArea && "Laundry area",
@@ -162,12 +179,27 @@ export function ListingDetailDialog({
                   ? "None"
                   : `${PESO.format(listing.applianceFee)} / appliance`}
               </Fact>
+              <Fact icon={CalendarClock} label="Move-in terms">
+                {formatMoveInTerms(listing.advanceMonths, listing.depositMonths)}
+              </Fact>
             </div>
 
             <Section title="Description">
               <p className="whitespace-pre-line text-sm leading-7 text-muted-foreground">
                 {listing.description || "No description has been added yet."}
               </p>
+            </Section>
+
+            <Section title="Room options">
+              {listing.offerings.length === 0 ? (
+                <p className="text-sm text-muted-foreground">No room options listed.</p>
+              ) : (
+                <div className="grid gap-3 sm:grid-cols-2">
+                  {listing.offerings.map((offering) => (
+                    <RoomOptionCard key={offering.id} offering={offering} />
+                  ))}
+                </div>
+              )}
             </Section>
 
             <div className="grid gap-5 sm:grid-cols-2">

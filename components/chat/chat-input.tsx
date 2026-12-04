@@ -1,11 +1,13 @@
 "use client";
 
 import { useRef, useState, type FormEvent, type KeyboardEvent } from "react";
-import { Send } from "lucide-react";
+import { Send, Square } from "lucide-react";
 import { Button } from "@/components/ui/button";
 
 interface ChatInputProps {
   onSubmit: (message: string) => void;
+  onStop?: () => void;
+  isLoading?: boolean;
   disabled?: boolean;
   placeholder?: string;
   remaining?: number;
@@ -14,6 +16,8 @@ interface ChatInputProps {
 
 export function ChatInput({
   onSubmit,
+  onStop,
+  isLoading = false,
   disabled = false,
   placeholder = "Ask about a location...",
   remaining,
@@ -25,7 +29,7 @@ export function ChatInput({
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
     const trimmed = value.trim();
-    if (!trimmed || disabled) return;
+    if (!trimmed || disabled || isLoading) return;
 
     onSubmit(trimmed);
     setValue("");
@@ -36,7 +40,7 @@ export function ChatInput({
   };
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === "Enter" && !e.shiftKey) {
+    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
       handleSubmit(e);
     }
@@ -76,7 +80,8 @@ export function ChatInput({
             onChange={(e) => setValue(e.target.value)}
             onKeyDown={handleKeyDown}
             onInput={handleInput}
-            disabled={disabled || isLimitReached}
+            enterKeyHint="send"
+            disabled={disabled || isLoading || isLimitReached}
             maxLength={maxLength}
             rows={1}
             className="mt-1 min-h-10 w-full resize-none bg-transparent pb-5 text-base focus:outline-none disabled:cursor-not-allowed disabled:opacity-50 md:text-sm"
@@ -86,15 +91,29 @@ export function ChatInput({
           </div>
         </div>
 
-        <Button
-          type="submit"
-          size="icon"
-          disabled={disabled || !value.trim() || isLimitReached}
-          className="h-11 w-11 shrink-0"
-        >
-          <Send className="h-4 w-4" />
-          <span className="sr-only">Send message</span>
-        </Button>
+        {isLoading && onStop ? (
+          <Button
+            type="button"
+            variant="destructive"
+            size="icon"
+            onClick={onStop}
+            aria-label="Stop generating"
+            className="h-11 w-11 shrink-0"
+          >
+            <Square className="h-4 w-4 fill-current" />
+            <span className="sr-only">Stop generating</span>
+          </Button>
+        ) : (
+          <Button
+            type="submit"
+            size="icon"
+            disabled={disabled || !value.trim() || isLimitReached}
+            className="h-11 w-11 shrink-0"
+          >
+            <Send className="h-4 w-4" />
+            <span className="sr-only">Send message</span>
+          </Button>
+        )}
       </form>
 
       <div className="mt-1.5 text-xs text-foreground">

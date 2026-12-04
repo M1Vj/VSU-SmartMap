@@ -26,7 +26,11 @@ export const viewport: Viewport = {
   width: "device-width",
   initialScale: 1,
   viewportFit: "cover",
-  themeColor: "#166534",
+  interactiveWidget: "resizes-content",
+  themeColor: [
+    { media: "(prefers-color-scheme: light)", color: "#166534" },
+    { media: "(prefers-color-scheme: dark)", color: "#121b15" },
+  ],
 };
 
 export const metadata: Metadata = {
@@ -40,9 +44,6 @@ export const metadata: Metadata = {
   generator: "Next.js",
   publisher: SITE_TITLE,
   manifest: "/manifest.json",
-  alternates: {
-    canonical: defaultUrl,
-  },
   appleWebApp: {
     capable: true,
     statusBarStyle: "default",
@@ -120,7 +121,7 @@ export default async function RootLayout({
               {children}
             </SyncProvider>
             {shouldEnableVercelAnalytics && <Analytics />}
-            <SpeedInsights />
+            {shouldEnableVercelAnalytics && <SpeedInsights />}
           </MapStyleProvider>
         </ThemeProvider>
       </body>

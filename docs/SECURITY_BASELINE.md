@@ -1,6 +1,6 @@
 # Production security baseline
 
-Last reviewed: 2026-08-12
+Last reviewed: 2026-12-04
 
 This document records the controls that protect the public VSU SmartMap source,
 build, deployment, and production data. It is an operational baseline, not a
@@ -21,12 +21,17 @@ claim that the system can never be compromised.
 
 ## Automated security gates
 
-- Quality gates cover types, lint, the full test suite, chat evaluations,
-  production build, dependency audit, local database reset, integration tests,
-  adversarial RLS matrices, and release-version consistency.
-- Security gates reject high-severity dependency advisories, sensitive tracked
-  file paths, high-confidence credential formats, and unsafe GitHub Actions
-  patterns.
+- Quality gates cover types, lint, the full test suite (across `app/`,
+  `components/`, `hooks/`, `lib/`, and `tools/`), 2-stage chat evaluations
+  (12 golden fixtures + 8 production pipeline checks), production build,
+  dependency audit (`npm audit --omit=dev --audit-level=high`), local database
+  reset, navigation DB integration tests, adversarial RLS matrices, and
+  release-version consistency.
+- Security gates (`security.yml`) enforce `npm audit --omit=dev
+  --audit-level=high` (rejecting high/critical advisories across production
+  dependencies), lockfile install hygiene, sensitive tracked file paths,
+  high-confidence credential formats, and `zizmor` GitHub Actions workflow
+  auditing.
 - GitHub Dependabot, dependency security updates, secret scanning with push
   protection, and CodeQL default setup are enabled.
 - Third-party Actions are pinned to immutable commit SHAs and checkout does not
@@ -37,18 +42,48 @@ claim that the system can never be compromised.
 - Vercel production deployments are restricted to protected branches; preview
   deployments accept branch builds. Environment administrators cannot bypass
   these branch policies.
-- Production responses use HSTS at the platform and application-controlled CSP,
-  clickjacking, MIME-sniffing, referrer, opener, and permissions policies.
-- Framework disclosure through `X-Powered-By` is disabled.
-- Request identifiers are generated at the server boundary rather than trusted
-  from clients.
-- Abuse-prone public writes use bounded payloads, durable quotas, Turnstile,
-  normalized uploads, generic failures, and server-only privileged clients.
+- `proxy.ts` explicitly matches `/admin/:path*`, `/owner/:path*`, and
+  `/api/:path*` (even when paths end in image-like extensions) alongside all
+  application pages. It sets per-request CSP script nonces
+  (`script-src 'self' 'nonce-...'`), clickjacking (`X-Frame-Options: DENY` and
+  `frame-ancestors 'none'`), MIME-sniffing (`nosniff`), referrer, COOP,
+  permissions policies, and production HSTS
+  (`max-age=63072000; includeSubDomains; preload`).
+- Framework disclosure through `X-Powered-By` is disabled (`poweredByHeader: false`).
+- Request identifiers (`x-request-id`) are generated at the server boundary
+  rather than trusted from clients.
+- Abuse-prone public writes — including server-backed bug and navigation route
+  reports (`app/actions/bug-reports.ts`), suggestions, chat, and admin login —
+  use strict Zod validation (rejecting forged fields and enforcing
+  `safeHttpUrlSchema` for HTTP/HTTPS URLs), unified trusted-IP extraction
+  (`getTrustedClientIp`), HMAC-peppered durable quotas (`consumeRateLimit`),
+  Cloudflare Turnstile where anonymous, generic failures, and server-only
+  privileged clients.
+- PostgREST `.or()` filters escape query metacharacters (`buildEventSearchFilter`
+  and `buildRoomSearchFilter`), and Chat Ops CSV exports neutralize spreadsheet
+  formula payloads.
+- Daily cron retention (`/api/cron/storage-retention`, Bearer-secret gated via
+  constant-time comparison) reclaims expired pending uploads, event proofs,
+  verification documents, Chat Ops rows, and expired rate-limit buckets
+  (`cleanup_security_rate_limit_buckets`).
 
 ## Authentication and data controls
 
-- Protected application routes verify Supabase users and database-backed roles;
-  editable user metadata is not an authorization source.
+- Every protected `/admin/*` page calls `requireAdminSession()` as
+  defense-in-depth (in addition to `proxy.ts` session refresh and
+  `assertAdminAction()` on server mutations). Editable user metadata is never an
+  authorization source; roles are resolved from `app_user_roles` plus the
+  server-only break-glass allowlist.
+- Admin password sign-in (`app/admin/login/actions.ts`) is rate-limited per
+  trusted IP (`auth:admin-login`, 10 attempts per 15 minutes) and returns a
+  uniform error message for invalid credentials and unauthorized accounts.
+- Owner media uploads enforce content verification rather than trusting client
+  MIME types: images are decoded and re-encoded to WebP via `sharp`
+  (`lib/uploads/policy.ts`, `app/owner/actions.ts`), verification PDFs require
+  `%PDF-` magic header bytes (`hasPdfMagicBytes`), and kept offering room-photo
+  paths are strictly verified against both the DB-loaded existing path set and
+  `^<listingId>/rooms/[0-9a-f-]+\.webp$` (`isValidKeptOfferingImagePath`) to
+  block path traversal and cross-listing object references.
 - Public-schema tables use RLS and explicit grants. Privileged database
   functions use fixed search paths, narrow execution grants, internal identity
   or role checks, and adversarial tests.
@@ -88,10 +123,10 @@ Feature: Protected production delivery
 
 ## Known residual risks and review triggers
 
-- The CSP permits inline scripts and styles required by the current Next.js,
-  theme-bootstrap, and styling stack. Moving to per-request nonces or hashes
-  would strengthen XSS containment but changes caching and rendering behavior;
-  treat that as a dedicated, browser-verified migration. This is tracked in
+- `proxy.ts` enforces per-request CSP nonces on `script-src`, while `style-src`
+  still permits `'unsafe-inline'` for runtime inline styles required by the
+  current map and UI styling stack. Removing `'unsafe-inline'` from `style-src`
+  remains a dedicated browser-verified follow-up tracked in
   [issue #58](https://github.com/M1Vj/VSU-SmartMap/issues/58).
 - Supabase leaked-password protection is a hosted Auth plan/account control. It
   should be enabled when available. Google OAuth remains the preferred student

@@ -347,3 +347,107 @@ test("review resolution permits the 200th active course but atomically rejects t
     await database.delete();
   }
 });
+
+test("push conflict with remote undefined records remoteDeleted: true and is resolvable", async () => {
+  const database = new VSUDatabase();
+  const local = course("Local edit on deleted remote");
+  const mutation = {
+    scope,
+    courseId: id,
+    mutationId,
+    expectedRevision: 4,
+    operation: "upsert" as const,
+    course: local,
+    createdAt: "2026-01-01T00:00:00.000Z",
+  };
+  await database.schedule_scoped_courses.put({
+    key: scopedCourseKey(scope, id),
+    scope,
+    id,
+    course: local,
+    serverRevision: 4,
+  });
+  await database.schedule_outbox.add(mutation);
+  const store = createDexieScheduleSyncLocalStore(database);
+  await store.recordPushConflict(scope, mutation, {
+    kind: "conflict",
+    courseId: id,
+    remote: undefined,
+  });
+
+  const stored = await database.schedule_conflicts.get(scopedCourseKey(scope, id));
+  assert.equal(stored?.remote, undefined);
+  assert.equal(stored?.remoteDeleted, true);
+  assert.equal(stored?.local?.title, "Local edit on deleted remote");
+
+  // Resolving as "remote" honors the cloud deletion without throwing
+  await resolveDexieScheduleReview(database, scope, scopedCourseKey(scope, id), "remote");
+  assert.equal(await database.schedule_scoped_courses.get(scopedCourseKey(scope, id)), undefined);
+  assert.equal(await database.schedule_conflicts.count(), 0);
+  await database.delete();
+});
+
+test("local deletion vs remote edit records localDeleted, preserves it across pull, and resolves local deletion", async () => {
+  const database = new VSUDatabase();
+  const deleteMutation = {
+    scope,
+    courseId: id,
+    mutationId,
+    expectedRevision: 4,
+    operation: "delete" as const,
+    createdAt: "2026-01-01T00:00:00.000Z",
+  };
+  await database.schedule_outbox.add(deleteMutation);
+  const store = createDexieScheduleSyncLocalStore(database);
+
+  await store.recordPushConflict(scope, deleteMutation, {
+    kind: "conflict",
+    courseId: id,
+    remote: {
+      id,
+      payload: course("Remote edit V5"),
+      revision: 5,
+      serverVersion: 5,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-02T00:00:00.000Z",
+    },
+  });
+
+  // Outbox mutation was cleared on push conflict; conflict row must record localDeleted: true
+  assert.equal(await database.schedule_outbox.where("scope").equals(scope).count(), 0);
+  const storedAfterPush = await database.schedule_conflicts.get(scopedCourseKey(scope, id));
+  assert.equal(storedAfterPush?.local, undefined);
+  assert.equal(storedAfterPush?.localDeleted, true);
+  assert.equal(storedAfterPush?.remote?.title, "Remote edit V5");
+  assert.equal(storedAfterPush?.serverRevision, 5);
+
+  // Subsequent pull updating the existing conflict preserves localDeleted: true and advances serverRevision
+  await store.applyPull(scope, [{
+    id,
+    payload: course("Remote edit V6"),
+    revision: 6,
+    serverVersion: 6,
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-03T00:00:00.000Z",
+  }], 6, resolvePulledRow);
+
+  const storedAfterPull = await database.schedule_conflicts.get(scopedCourseKey(scope, id));
+  assert.equal(storedAfterPull?.localDeleted, true);
+  assert.equal(storedAfterPull?.remote?.title, "Remote edit V6");
+  assert.equal(storedAfterPull?.serverRevision, 6);
+
+  // Resolving as "local" deletes courseKey and queues a rebased delete mutation
+  await resolveDexieScheduleReview(database, scope, scopedCourseKey(scope, id), "local", {
+    mutationId: () => "66666666-6666-4666-8666-666666666666",
+    now: () => new Date("2026-02-05T00:00:00.000Z"),
+  });
+
+  assert.equal(await database.schedule_conflicts.count(), 0);
+  assert.equal(await database.schedule_scoped_courses.get(scopedCourseKey(scope, id)), undefined);
+  const queued = await database.schedule_outbox.where("scope").equals(scope).first();
+  assert.equal(queued?.operation, "delete");
+  assert.equal(queued?.courseId, id);
+  assert.equal(queued?.expectedRevision, 6);
+  assert.equal(queued?.course, undefined);
+  await database.delete();
+});

@@ -157,22 +157,42 @@ test("health route runs a direct fixed synthetic generation and returns transcri
   assert.equal(alertCalls.length, 0);
 });
 
-test("health route rejects blank or grounding-invalid generated output", async () => {
+test("health route rejects blank or grounding-invalid generated output with synthetic outcome and alert key", async () => {
   const { GET } = await routeModule;
   generationResult.output.response = "   ";
   let response = await GET(request("server-health-secret"));
   assert.equal(response.status, 503);
   assert.deepEqual(await response.json(), { ok: false, error: "generation_failed" });
+  assert.equal(traceFinalizations.at(-1)?.outcome, "synthetic");
+  assert.equal(traceFinalizations.at(-1)?.validationStatus, "fail");
+  assert.deepEqual(traceFinalizations.at(-1)?.metadata, {
+    synthetic: true,
+    probeFailed: true,
+    groundingOutcome: "pass",
+  });
+  assert.deepEqual(alertCalls.at(-1), {
+    outcome: "synthetic",
+    errorClass: "validation_error",
+    releaseId: "ai_test_release",
+    requestId: "synthetic-request-id",
+    aggregate: { failureCount: 1 },
+  });
 
   generationResult.output.response = "Synthetic health response";
   generationResult.operations.grounding.outcome = "fail";
   response = await GET(request("server-health-secret"));
   assert.equal(response.status, 503);
   assert.deepEqual(await response.json(), { ok: false, error: "validation_failed" });
-  assert.equal(traceFinalizations.at(-1)?.outcome, "error");
+  assert.equal(traceFinalizations.at(-1)?.outcome, "synthetic");
   assert.equal(traceFinalizations.at(-1)?.validationStatus, "fail");
+  assert.equal(traceFinalizations.at(-1)?.errorClass, "validation_error");
+  assert.deepEqual(traceFinalizations.at(-1)?.metadata, {
+    synthetic: true,
+    probeFailed: true,
+    groundingOutcome: "fail",
+  });
   assert.deepEqual(alertCalls.at(-1), {
-    outcome: "error",
+    outcome: "synthetic",
     errorClass: "validation_error",
     releaseId: "ai_test_release",
     requestId: "synthetic-request-id",
@@ -194,6 +214,21 @@ test("synthetic persistence and alert failures never alter the health result", a
   response = await GET(request("server-health-secret"));
   assert.equal(response.status, 503);
   assert.deepEqual(await response.json(), { ok: false, error: "generation_failed" });
+  assert.equal(traceFinalizations.at(-1)?.outcome, "synthetic");
+  assert.equal(traceFinalizations.at(-1)?.validationStatus, "fail");
+  assert.equal(traceFinalizations.at(-1)?.errorClass, "provider_error");
+  assert.deepEqual(traceFinalizations.at(-1)?.metadata, {
+    synthetic: true,
+    probeFailed: true,
+    groundingOutcome: "unavailable",
+  });
+  assert.deepEqual(alertCalls.at(-1), {
+    outcome: "synthetic",
+    errorClass: "provider_error",
+    releaseId: "ai_test_release",
+    requestId: "synthetic-request-id",
+    aggregate: { failureCount: 1 },
+  });
   assert.equal(JSON.stringify(alertCalls).includes("private provider transcript"), false);
 });
 

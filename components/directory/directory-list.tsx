@@ -2,6 +2,7 @@
 
 import { useMemo } from "react";
 import { FacilityCard } from "./facility-card";
+import type { MatchedRoomChip } from "./directory-helpers";
 import { getCategoryMeta } from "@/lib/constants/facilities";
 import type { Facility, FacilityCategory } from "@/lib/types/facility";
 import { FACILITY_CATEGORIES } from "@/lib/types/facility";
@@ -9,8 +10,10 @@ import { cn } from "@/lib/utils";
 
 export interface DirectoryListProps {
   facilities: Facility[];
+  matchedRoomsByFacility?: ReadonlyMap<string, readonly MatchedRoomChip[]>;
   onFacilityClick?: (facility: Facility) => void;
   onViewOnMap?: (facility: Facility) => void;
+  onRoomClick?: (facility: Facility, roomCode: string) => void;
 
   className?: string;
 }
@@ -40,8 +43,10 @@ function groupFacilitiesByCategory(
 
 export function DirectoryList({
   facilities,
+  matchedRoomsByFacility,
   onFacilityClick,
   onViewOnMap,
+  onRoomClick,
 
   className,
 }: DirectoryListProps) {
@@ -82,8 +87,10 @@ export function DirectoryList({
                 <FacilityCard
                   key={facility.id}
                   facility={facility}
+                  matchedRooms={matchedRoomsByFacility?.get(facility.id)}
                   onClick={onFacilityClick}
                   onViewOnMap={onViewOnMap}
+                  onRoomClick={onRoomClick}
                 />
               ))}
             </div>

@@ -38,6 +38,7 @@ export function useScheduleReconciliation({
 }) {
   const gate = useRef(createReconciliationGeneration());
   const deferredScope = useRef<ScheduleScope | undefined>(undefined);
+  const [resumeTick, setResumeTick] = useState(0);
   const [snapshotState, setSnapshotState] = useState<{
     scope: ScheduleScope;
     snapshot: ValidatedScheduleReconciliationSnapshot;
@@ -122,7 +123,7 @@ export function useScheduleReconciliation({
       alive = false;
       generationGate.invalidate();
     };
-  }, [accountVerified, consentEnabled, enabled, onApplied, scope]);
+  }, [accountVerified, consentEnabled, enabled, onApplied, resumeTick, scope]);
 
   const cancel = useCallback(() => {
     gate.current.invalidate();
@@ -130,6 +131,12 @@ export function useScheduleReconciliation({
     setSnapshotState(undefined);
     setError("");
   }, [scope]);
+
+  const resume = useCallback(() => {
+    deferredScope.current = undefined;
+    setError("");
+    setResumeTick((tick) => tick + 1);
+  }, []);
 
   const choose = useCallback(
     async (choice: ReconciliationChoice): Promise<boolean> => {
@@ -186,6 +193,7 @@ export function useScheduleReconciliation({
     busy,
     error,
     cancel,
+    resume,
     choose,
   };
 }

@@ -11,6 +11,7 @@ import { reclaimExpiredVerificationDocuments } from "@/lib/storage/verification-
 import { getSupabaseServiceRoleClient } from "@/lib/supabase/server-client";
 
 const MAX_CHAT_OPS_DELETED_PER_TABLE = 5_000;
+const MAX_RATE_LIMIT_BUCKETS_DELETED = 1_000_000;
 
 function response(body: unknown, status: number) {
   return NextResponse.json(body, {
@@ -44,6 +45,20 @@ async function purgeAiChatOpsData() {
   };
 }
 
+async function cleanupRateLimitBuckets() {
+  const { data, error } = await getSupabaseServiceRoleClient().rpc(
+    "cleanup_security_rate_limit_buckets",
+  );
+  if (error) throw new Error("rate limit bucket retention failed");
+  const numericValue =
+    typeof data === "string" && /^\d+$/.test(data) ? Number(data) : data;
+  const deleted =
+    typeof numericValue === "number" && Number.isInteger(numericValue)
+      ? Math.min(Math.max(numericValue, 0), MAX_RATE_LIMIT_BUCKETS_DELETED)
+      : 0;
+  return { deleted };
+}
+
 export async function GET(request: Request) {
   const secret = process.env.CRON_SECRET;
   if (!secret) return response({ error: "Storage retention unavailable." }, 503);
@@ -51,18 +66,25 @@ export async function GET(request: Request) {
     return response({ error: "Unauthorized." }, 401);
   }
 
-  const [pendingUploads, eventProofs, verificationDocuments, chatOps] =
-    await Promise.allSettled([
-      reclaimExpiredPendingUploads(),
-      reclaimExpiredEventProofs(),
-      reclaimExpiredVerificationDocuments(),
-      purgeAiChatOpsData(),
-    ]);
+  const [
+    pendingUploads,
+    eventProofs,
+    verificationDocuments,
+    chatOps,
+    rateLimitBuckets,
+  ] = await Promise.allSettled([
+    reclaimExpiredPendingUploads(),
+    reclaimExpiredEventProofs(),
+    reclaimExpiredVerificationDocuments(),
+    purgeAiChatOpsData(),
+    cleanupRateLimitBuckets(),
+  ]);
   if (
     pendingUploads.status === "rejected"
     || eventProofs.status === "rejected"
     || verificationDocuments.status === "rejected"
     || chatOps.status === "rejected"
+    || rateLimitBuckets.status === "rejected"
   ) {
     return response({ error: "Unable to reclaim storage." }, 500);
   }
@@ -71,5 +93,6 @@ export async function GET(request: Request) {
     eventProofs: eventProofs.value,
     verificationDocuments: verificationDocuments.value,
     chatOps: chatOps.value,
+    rateLimitBuckets: rateLimitBuckets.value,
   }, 200);
 }

@@ -22,12 +22,26 @@ export async function GET(request: NextRequest) {
       headers: { "cache-control": "private, no-store" },
     });
   }
-  const data = await getChatOpsDashboard(admin.serviceClient, { limit: 100, filters });
-  return new NextResponse(serializeChatOpsCsv(data.turns), {
-    headers: {
-      "content-type": "text/csv; charset=utf-8",
-      "content-disposition": 'attachment; filename="smartmap-chat-operations.csv"',
-      "cache-control": "private, no-store",
-    },
-  });
+  try {
+    const data = await getChatOpsDashboard(admin.serviceClient, {
+      limit: 100,
+      filters,
+      throwOnError: true,
+    });
+    return new NextResponse(serializeChatOpsCsv(data.turns), {
+      headers: {
+        "content-type": "text/csv; charset=utf-8",
+        "content-disposition": 'attachment; filename="smartmap-chat-operations.csv"',
+        "cache-control": "private, no-store",
+      },
+    });
+  } catch {
+    return NextResponse.json(
+      { error: "Unable to export chat operations." },
+      {
+        status: 500,
+        headers: { "cache-control": "private, no-store" },
+      },
+    );
+  }
 }

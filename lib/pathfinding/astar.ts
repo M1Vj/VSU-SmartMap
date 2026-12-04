@@ -10,12 +10,55 @@ const DEFAULT_ACCESS: Record<string, TransportMode[]> = {
   walkway: ['walking'],
 };
 
+const MANILA_TIME_FORMATTER = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'Asia/Manila',
+  weekday: 'short',
+  hour: '2-digit',
+  minute: '2-digit',
+  hourCycle: 'h23',
+});
+
+const MANILA_WEEKDAY_INDEX: Record<string, number> = {
+  Sun: 0,
+  Mon: 1,
+  Tue: 2,
+  Wed: 3,
+  Thu: 4,
+  Fri: 5,
+  Sat: 6,
+};
+
+function getManilaTimeParts(now: Date): { day: number; hours: number; minutes: number } {
+  const parts = MANILA_TIME_FORMATTER.formatToParts(now);
+  const part = (type: Intl.DateTimeFormatPartTypes) =>
+    parts.find((candidate) => candidate.type === type)?.value;
+  const day = MANILA_WEEKDAY_INDEX[part('weekday') ?? ''];
+  const hours = Number(part('hour')) % 24;
+  const minutes = Number(part('minute'));
+  return {
+    day: Number.isInteger(day) ? day : now.getUTCDay(),
+    hours: Number.isInteger(hours) ? hours : now.getUTCHours(),
+    minutes: Number.isInteger(minutes) ? minutes : now.getUTCMinutes(),
+  };
+}
+
 export function isTimeInRange(now: Date, start: string, end: string): boolean {
-  const [startH, startM] = start.split(':').map(Number);
-  const [endH, endM] = end.split(':').map(Number);
-  
-  const currentH = now.getHours();
-  const currentM = now.getMinutes();
+  const startParts = start.split(':');
+  const endParts = end.split(':');
+  if (startParts.length !== 2 || endParts.length !== 2) return false;
+
+  const [startH, startM] = startParts.map(Number);
+  const [endH, endM] = endParts.map(Number);
+  if (
+    !Number.isFinite(startH) ||
+    !Number.isFinite(startM) ||
+    !Number.isFinite(endH) ||
+    !Number.isFinite(endM)
+  ) {
+    return false;
+  }
+
+  const { hours: currentH, minutes: currentM } = getManilaTimeParts(now);
   const currentMinutes = currentH * 60 + currentM;
   const startMinutes = startH * 60 + startM;
   const endMinutes = endH * 60 + endM;
@@ -29,47 +72,52 @@ export function isTimeInRange(now: Date, start: string, end: string): boolean {
   }
 }
 
-export function isEdgeClosed(edge: MapEdge): boolean {
-  return isElementClosed(edge);
+export function isEdgeClosed(edge: MapEdge, now: Date = new Date()): boolean {
+  return isElementClosed(edge, now);
 }
 
-export function isNodeClosed(node: MapNode): boolean {
-  return isElementClosed(node);
+export function isNodeClosed(node: MapNode, now: Date = new Date()): boolean {
+  return isElementClosed(node, now);
 }
 
-function isElementClosed(el: MapEdge | MapNode): boolean {
-  const now = new Date();
+function isElementClosed(el: MapEdge | MapNode, now: Date = new Date()): boolean {
+  // 0. Explicit closed flag
+  if (el.is_closed) return true;
 
   // 1. Force Close (Permanent Toggle)
   if (el.closed_until_toggled) return true;
 
   // 2. Date Range (Temporary Closure)
   if (el.closed_from || el.closed_until) {
-    const from = el.closed_from ? new Date(el.closed_from) : null;
-    const until = el.closed_until ? new Date(el.closed_until) : null;
+    const parsedFrom = el.closed_from ? new Date(el.closed_from) : null;
+    const parsedUntil = el.closed_until ? new Date(el.closed_until) : null;
+    const from = parsedFrom && Number.isFinite(parsedFrom.getTime()) ? parsedFrom : null;
+    const until = parsedUntil && Number.isFinite(parsedUntil.getTime()) ? parsedUntil : null;
 
-    let isInsideRange = true;
-    if (from && now < from) isInsideRange = false;
-    if (until && now > until) isInsideRange = false;
+    if (from || until) {
+      let isInsideRange = true;
+      if (from && now < from) isInsideRange = false;
+      if (until && now > until) isInsideRange = false;
 
-    if (isInsideRange) return true;
+      if (isInsideRange) return true;
+    }
   }
 
   // 3. Recurring Schedule
-  const hasRecurringSchedule = 
+  const hasRecurringSchedule =
     (el.closure_recurring_days && el.closure_recurring_days.length > 0) ||
     (el.closure_daily_schedule && Object.keys(el.closure_daily_schedule).length > 0) ||
     (el.closure_recurring_start && el.closure_recurring_end);
 
   if (hasRecurringSchedule) {
-    const day = now.getDay();
-    
+    const { day } = getManilaTimeParts(now);
+
     if (el.closure_recurring_days && el.closure_recurring_days.length > 0) {
       if (!el.closure_recurring_days.includes(day)) {
-        return true; 
+        return true;
       }
     }
-    
+
     let start = el.closure_recurring_start;
     let end = el.closure_recurring_end;
 
@@ -89,40 +137,47 @@ function isElementClosed(el: MapEdge | MapNode): boolean {
 }
 
 export function isNodeNavigable(
-  nodeId: string, 
-  mode: TransportMode, 
-  nodes: MapNode[], 
-  edges: MapEdge[],
-  asSource = true
+  nodeId: string,
+  mode: TransportMode,
+  nodes: readonly MapNode[],
+  edges: readonly MapEdge[],
+  asSource = true,
+  now: Date = new Date()
 ): boolean {
-  const node = nodes.find(n => n.id === nodeId);
-  if (!node || isNodeClosed(node)) return false;
+  const nodeMap = new Map(nodes.map(n => [n.id, n]));
+  const node = nodeMap.get(nodeId);
+  if (!node || isNodeClosed(node, now)) return false;
 
   return edges.some(edge => {
-    if (!canTraverse(edge, mode, nodes)) return false;
-    
+    if (!canTraverse(edge, mode, nodeMap, now)) return false;
+
     if (asSource) {
-        return edge.source_id === nodeId || (edge.bidirectional && edge.target_id === nodeId);
+      return edge.source_id === nodeId || (edge.bidirectional && edge.target_id === nodeId);
     } else {
-        return edge.target_id === nodeId || (edge.bidirectional && edge.source_id === nodeId);
+      return edge.target_id === nodeId || (edge.bidirectional && edge.source_id === nodeId);
     }
   });
 }
 
-function canTraverse(edge: MapEdge, mode: TransportMode, nodes: MapNode[]): boolean {
-  if (isEdgeClosed(edge)) return false;
+function canTraverse(
+  edge: MapEdge,
+  mode: TransportMode,
+  nodeMap: ReadonlyMap<string, MapNode>,
+  now: Date
+): boolean {
+  if (isEdgeClosed(edge, now)) return false;
 
   // Check if both nodes connected by the edge are open
-  const sourceNode = nodes.find(n => n.id === edge.source_id);
-  const targetNode = nodes.find(n => n.id === edge.target_id);
-  
-  if (sourceNode && isNodeClosed(sourceNode)) return false;
-  if (targetNode && isNodeClosed(targetNode)) return false;
+  const sourceNode = nodeMap.get(edge.source_id);
+  const targetNode = nodeMap.get(edge.target_id);
+
+  if (sourceNode && isNodeClosed(sourceNode, now)) return false;
+  if (targetNode && isNodeClosed(targetNode, now)) return false;
 
   if (edge.access && edge.access.length > 0) {
     return edge.access.includes(mode);
   }
-  
+
   const allowed = DEFAULT_ACCESS[edge.type] || ['walking'];
   return allowed.includes(mode);
 }
@@ -160,11 +215,12 @@ export function getNearestPointOnSegment(p: {lat: number, lng: number}, a: {lat:
 }
 
 export function findNearestEdge(
-  lat: number, 
-  lng: number, 
-  nodes: MapNode[], 
-  edges: MapEdge[],
-  mode: TransportMode = 'walking'
+  lat: number,
+  lng: number,
+  nodes: readonly MapNode[],
+  edges: readonly MapEdge[],
+  mode: TransportMode = 'walking',
+  now: Date = new Date()
 ) {
   let minDistance = Infinity;
   let nearestPoint = { lat, lng };
@@ -173,7 +229,7 @@ export function findNearestEdge(
   const nodeMap = new Map(nodes.map(n => [n.id, n]));
 
   for (const edge of edges) {
-    if (!canTraverse(edge, mode, nodes)) continue;
+    if (!canTraverse(edge, mode, nodeMap, now)) continue;
     const source = nodeMap.get(edge.source_id);
     const target = nodeMap.get(edge.target_id);
     if (!source || !target) continue;
@@ -192,23 +248,23 @@ export function findNearestEdge(
 }
 
 export function findPath(
-  nodes: MapNode[],
-  edges: MapEdge[],
+  nodes: readonly MapNode[],
+  edges: readonly MapEdge[],
   startNodeId: string,
   endNodeId: string,
-  mode: TransportMode = 'walking'
+  mode: TransportMode = 'walking',
+  now: Date = new Date()
 ): PathResult | null {
-  if (startNodeId === endNodeId) {
-    const node = nodes.find(n => n.id === startNodeId);
-    if (!node) return null;
-    return { path: [node, node], totalDistance: 0, estimatedTime: 0 };
-  }
-
   const nodeMap = new Map(nodes.map(n => [n.id, n]));
   const startNode = nodeMap.get(startNodeId);
   const endNode = nodeMap.get(endNodeId);
 
   if (!startNode || !endNode) return null;
+  if (isNodeClosed(startNode, now) || isNodeClosed(endNode, now)) return null;
+
+  if (startNodeId === endNodeId) {
+    return { path: [startNode, startNode], totalDistance: 0, estimatedTime: 0 };
+  }
 
   const openSet = new Set<string>([startNodeId]);
   const cameFrom = new Map<string, string>();
@@ -225,7 +281,7 @@ export function findPath(
 
   const adj = new Map<string, MapEdge[]>();
   for (const edge of edges) {
-    if (!canTraverse(edge, mode, nodes)) continue;
+    if (!canTraverse(edge, mode, nodeMap, now)) continue;
 
     if (!adj.has(edge.source_id)) adj.set(edge.source_id, []);
     adj.get(edge.source_id)!.push(edge);

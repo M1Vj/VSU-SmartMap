@@ -26,7 +26,11 @@ export type ChatAnswerCachePayload = {
 
 export type ChatAnswerCacheHit = ChatAnswerCachePayload & {
   questionHash: string;
+  followUp?: string | null;
+  followUps?: string[];
 };
+
+export type ChatAnswerCacheClient = ReturnType<typeof getSupabaseServiceRoleClient>;
 
 type ChatAnswerCacheRow = {
   question_hash: string;
@@ -38,8 +42,12 @@ type ChatAnswerCacheRow = {
   model: string | null;
 };
 
+const DEFAULT_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const UNSAFE_CACHE_CONTROL_CHARS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u;
+
 export function normalizeChatQuestion(question: string): string {
   return question
+    .replace(/\r\n?/g, "\n")
     .toLowerCase()
     .trim()
     .replace(/\s+/g, " ")
@@ -61,13 +69,15 @@ const SENSITIVE_CACHE_PATTERNS = [
 ] as const;
 
 export function isChatAnswerCacheEligible(question: string): boolean {
-  if (/[\u0000-\u001f\u007f]/.test(question)) return false;
+  if (UNSAFE_CACHE_CONTROL_CHARS.test(question)) return false;
   return !SENSITIVE_CACHE_PATTERNS.some((pattern) => pattern.test(question));
 }
 
 // Scope recognized relative-day questions to their campus calendar day.
 // Keep the previous key for ordinary questions, including campus directions.
-const RELATIVE_DAY = /\b(?:today|tomorrow|tonight|yesterday|ngayon|bukas|kahapon|karon|ugma|gahapon)\b/iu;
+const RELATIVE_DAY =
+  /\b(?:today|tomorrow|tonight|yesterday|ngayon|ngayong\s+araw|bukas|kahapon|karon|karong\s+adlawa|ugma|gahapon|upcoming\s+events?|this\s+week(?:end)?|next\s+week)\b/iu;
+
 export function getChatQuestionHash(
   question: string,
   releaseId = AI_RELEASE_ID,
@@ -84,54 +94,91 @@ export function getChatQuestionHash(
     .digest("hex");
 }
 
-export async function getCachedChatAnswer(questionHash: string): Promise<ChatAnswerCacheHit | null> {
-  const supabase = getSupabaseServiceRoleClient();
-  const { data, error } = await supabase
-    .from("chat_answer_cache")
-    .select("question_hash, question, content, facilities, events, boarding_houses, model")
-    .eq("question_hash", questionHash)
-    .gt("expires_at", new Date().toISOString())
-    .maybeSingle();
+export function computeChatAnswerCacheExpiresAt(
+  events: readonly EventMatch[] | undefined,
+  now = new Date(),
+): Date | null {
+  const nowMs = now.getTime();
+  let expiresAtMs = nowMs + DEFAULT_CACHE_TTL_MS;
 
-  if (error || !data) return null;
+  if (events && events.length > 0) {
+    for (const event of events) {
+      const endMs = Date.parse(event.endTime);
+      if (Number.isNaN(endMs) || endMs <= nowMs) {
+        return null;
+      }
+      if (endMs < expiresAtMs) {
+        expiresAtMs = endMs;
+      }
+    }
+  }
 
-  const row = data as ChatAnswerCacheRow;
-  if (!row.content.trim()) return null;
-  return {
-    questionHash: row.question_hash,
-    question: row.question,
-    content: row.content,
-    facilities: row.facilities ?? undefined,
-    events: row.events ?? undefined,
-    boardingHouses: row.boarding_houses ?? undefined,
-    model: row.model ?? undefined,
-  };
+  return new Date(expiresAtMs);
+}
+
+export async function getCachedChatAnswer(
+  questionHash: string,
+  client?: ChatAnswerCacheClient,
+): Promise<ChatAnswerCacheHit | null> {
+  try {
+    const supabase = client ?? getSupabaseServiceRoleClient();
+    const { data, error } = await supabase
+      .from("chat_answer_cache")
+      .select("question_hash, question, content, facilities, events, boarding_houses, model")
+      .eq("question_hash", questionHash)
+      .gt("expires_at", new Date().toISOString())
+      .maybeSingle();
+
+    if (error || !data) return null;
+
+    const row = data as ChatAnswerCacheRow;
+    if (!row.content.trim()) return null;
+    return {
+      questionHash: row.question_hash,
+      question: row.question,
+      content: row.content,
+      facilities: row.facilities ?? undefined,
+      events: row.events ?? undefined,
+      boardingHouses: row.boarding_houses ?? undefined,
+      model: row.model ?? undefined,
+    };
+  } catch {
+    console.warn("Failed to read chat answer cache");
+    return null;
+  }
 }
 
 export async function upsertCachedChatAnswer(
   questionHash: string,
   payload: ChatAnswerCachePayload,
-  now = new Date()
+  now = new Date(),
+  client?: ChatAnswerCacheClient,
 ): Promise<void> {
   if (!payload.content.trim()) return;
-  const supabase = getSupabaseServiceRoleClient();
-  const expiresAt = new Date(now.getTime() + 24 * 60 * 60 * 1000);
+  const expiresAt = computeChatAnswerCacheExpiresAt(payload.events, now);
+  if (!expiresAt) return;
 
-  const { error } = await supabase.from("chat_answer_cache").upsert(
-    {
-      question_hash: questionHash,
-      question: payload.question,
-      content: payload.content,
-      facilities: payload.facilities ?? null,
-      events: payload.events ?? null,
-      boarding_houses: payload.boardingHouses ?? null,
-      model: payload.model ?? null,
-      expires_at: expiresAt.toISOString(),
-    },
-    { onConflict: "question_hash" }
-  );
+  try {
+    const supabase = client ?? getSupabaseServiceRoleClient();
 
-  if (error) {
-    console.warn("Failed to upsert chat answer cache", error.message);
+    const { error } = await supabase.from("chat_answer_cache").upsert(
+      {
+        question_hash: questionHash,
+        question: payload.question,
+        content: payload.content,
+        facilities: payload.facilities ?? null,
+        events: payload.events ?? null,
+        boarding_houses: payload.boardingHouses ?? null,
+        model: payload.model ?? null,
+        expires_at: expiresAt.toISOString(),
+      },
+      { onConflict: "question_hash" }
+    );
+
+    if (error) {
+      console.warn("Failed to upsert chat answer cache", error.message);
+    }
+  } catch {
+    console.warn("Failed to upsert chat answer cache");
   }
 }

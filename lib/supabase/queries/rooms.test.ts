@@ -3,7 +3,17 @@ import test from "node:test";
 import { PostgrestClient } from "@supabase/postgrest-js";
 import { MAX_SEARCH_QUERY_LENGTH } from "@/lib/map/search-suggestions";
 
-import { buildRoomSearchFilter, searchRooms } from "./rooms.ts";
+import {
+  buildRoomSearchFilter,
+  escapeIlikePattern,
+  quotePostgrestValue,
+  searchRooms,
+} from "./rooms.ts";
+
+test("exports PostgREST escaping helpers for reuse across query modules", () => {
+  assert.equal(escapeIlikePattern(String.raw`a\b%c_d`), String.raw`a\\b\%c\_d`);
+  assert.equal(quotePostgrestValue('foo"bar\\baz'), '"foo\\"bar\\\\baz"');
+});
 
 test("room search filters normalize code separators without normalizing prose", () => {
   const filter = buildRoomSearchFilter(" AbC 123 ");

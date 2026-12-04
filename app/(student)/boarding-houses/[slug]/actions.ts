@@ -28,7 +28,7 @@ const reviewSchema = z.object({
   listingId: z.uuid(),
   rating: z.coerce.number().int().min(1).max(5),
   body: z.string().trim().max(2000),
-  slug: z.string().trim().min(1),
+  slug: z.string().trim().min(1).optional(),
   turnstileToken: z.string().optional(),
   turnstileIdempotencyKey: z.string().optional(),
 });
@@ -168,6 +168,16 @@ export async function submitReviewAction(
     return turnstileError;
   }
 
+  const quota = await consumeRateLimit({
+    scope: "public:boarding-house-review",
+    subject: getClientIp(await headers()),
+    requestLimit: 10,
+    windowSeconds: 60 * 60,
+  });
+  if (!quota.allowed) {
+    return { error: "Too many review attempts. Please try again later." };
+  }
+
   const metadata = session.user.user_metadata ?? {};
   const authorDisplayName =
     (typeof metadata.full_name === "string" && metadata.full_name) ||
@@ -178,7 +188,7 @@ export async function submitReviewAction(
   const serviceClient = getSupabaseServiceRoleClient();
   const { data: listing } = await serviceClient
     .from("boarding_house_listings")
-    .select("id,owner_id")
+    .select("id,owner_id,slug")
     .eq("id", parsed.data.listingId)
     .eq("status", "published")
     .eq("verification_status", "verified")
@@ -218,6 +228,7 @@ export async function submitReviewAction(
     return { error: GENERIC_REVIEW_ERROR };
   }
 
-  revalidatePath(`/boarding-houses/${parsed.data.slug}`);
+  revalidatePath(`/boarding-houses/${listing.slug}`);
+  revalidatePath("/boarding-houses");
   return { message: "Thanks! Your review has been posted." };
 }

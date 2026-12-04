@@ -74,3 +74,25 @@ test("day view preserves date navigation and uses the latest event list for keyb
     await act(async () => root.unmount());
   }
 });
+
+test("getHorizontalDayTimelineBounds aligns strictly to Asia/Manila day bounds across UTC date boundaries", async () => {
+  const { getHorizontalDayTimelineBounds } = await import("./event-calendar");
+
+  // 2026-11-27T15:59:59.000Z is 2026-11-27 23:59:59+08:00 (still Nov 27 in Manila)
+  const lateManilaNov27 = getHorizontalDayTimelineBounds(new Date("2026-11-27T15:59:59.000Z"));
+  assert.equal(lateManilaNov27.dayStart.toISOString(), "2026-11-26T16:00:00.000Z");
+  assert.equal(lateManilaNov27.dayEnd.toISOString(), "2026-11-27T16:00:00.000Z");
+  assert.equal(
+    lateManilaNov27.dayEnd.getTime() - lateManilaNov27.dayStart.getTime(),
+    24 * 60 * 60 * 1000,
+  );
+
+  // 2026-11-27T16:30:00.000Z is 2026-11-28 00:30:00+08:00 (already Nov 28 in Manila, still Nov 27 in UTC)
+  const earlyManilaNov28 = getHorizontalDayTimelineBounds(new Date("2026-11-27T16:30:00.000Z"));
+  assert.equal(earlyManilaNov28.dayStart.toISOString(), "2026-11-27T16:00:00.000Z");
+  assert.equal(earlyManilaNov28.dayEnd.toISOString(), "2026-11-28T16:00:00.000Z");
+  assert.equal(
+    earlyManilaNov28.dayEnd.getTime() - earlyManilaNov28.dayStart.getTime(),
+    24 * 60 * 60 * 1000,
+  );
+});

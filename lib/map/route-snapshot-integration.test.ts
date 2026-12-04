@@ -79,16 +79,19 @@ test("popup selection and changed search never own committed-route clearing", as
   assert.doesNotMatch(selectedHandler, /clearRouteState\(\)/);
 });
 
-test("route adapter allocates fresh IDs for calculations and forwards metadata", async () => {
+test("route adapter stabilizes coordinator via refs, forwards metadata, and keeps requestId consistent", async () => {
   const source = await readFile(new URL("../../components/map/navigation-layer.tsx", import.meta.url), "utf8");
-  assert.match(source, /requestStarted: \(requestId\) => \{\s*onRouteRequestStarted\?\.\(requestId, requestMetadata\);\s*\}/);
+  assert.match(source, /const requestMetadataRef = useRef\(requestMetadata\)/);
+  assert.match(source, /callbacksRef\.current\.onRouteRequestStarted\?\.\(requestId, requestMetadataRef\.current\)/);
   assert.doesNotMatch(source, /e2e-probe|MapEvidence/);
-  assert.match(source, /onRouteRequestStarted\?\.\(requestId, requestMetadata\)/);
-  assert.doesNotMatch(source, /resolve: resolveRoute,[\s\S]{0,120}requestId: navigationSessionId/);
+  assert.match(source, /sessionId: navigationSessionId,\s*requestId: navigationSessionId,/);
   assert.doesNotMatch(source, /let requestSignal/);
   assert.match(source, /buildInternalRoute[\s\S]{0,260}signal\?: AbortSignal/);
   assert.match(source, /reuseCommittedRoute\?: boolean/);
   assert.match(source, /if \(!enabled \|\| reuseCommittedRoute\)/);
+  assert.match(source, /map\.fitBounds\(/);
+  assert.match(source, /prefers-reduced-motion/);
+  assert.match(source, /ALTERNATE_ROUTE_PATH_OPTIONS/);
 });
 
 test("navigation keeps destination geometry honest and renders only the committed route", async () => {

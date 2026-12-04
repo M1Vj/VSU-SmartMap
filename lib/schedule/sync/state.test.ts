@@ -354,3 +354,38 @@ test("OFFLINE is global connectivity state and cannot carry a late account pendi
   assert.equal(state.pending, 1);
   assert.deepEqual(scheduleSyncStatus(state), { kind: "offline", pending: 1 });
 });
+
+test("REVIEW_COUNTS_UPDATED refreshes counts for the active account and generation only", () => {
+  let state = reduceScheduleSyncState(initialScheduleSyncState, {
+    type: "AUTH_CHANGED",
+    accountId: accountA,
+    pending: 1,
+    conflicts: 2,
+    generation: 3,
+    lastSyncedAt: "2026-01-01T00:00:00.000Z",
+  });
+  assert.deepEqual(scheduleSyncStatus(state), {
+    kind: "needs-review",
+    conflicts: 2,
+  });
+
+  // Stale generation is ignored
+  const ignored = reduceScheduleSyncState(state, {
+    type: "REVIEW_COUNTS_UPDATED",
+    accountId: accountA,
+    generation: 2,
+    pending: 0,
+    conflicts: 0,
+  });
+  assert.equal(ignored.conflicts, 2);
+
+  // Active generation updates counts and transitions status
+  state = reduceScheduleSyncState(state, {
+    type: "REVIEW_COUNTS_UPDATED",
+    accountId: accountA,
+    generation: 3,
+    pending: 2,
+    conflicts: 0,
+  });
+  assert.deepEqual(scheduleSyncStatus(state), { kind: "pending", pending: 2 });
+});

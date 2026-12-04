@@ -35,18 +35,97 @@ const mapFacilityUpdate = (input: FacilityUpdate): FacilityUpdate => {
   const update: FacilityUpdate = {};
   if (input.code !== undefined) update.code = input.code;
   if (input.name !== undefined) update.name = input.name;
-  if (input.description !== undefined) update.description = input.description ?? undefined;
+  if (input.description !== undefined) update.description = input.description;
   if (input.category !== undefined) update.category = input.category as FacilityCategory;
   if (input.hasRooms !== undefined) update.hasRooms = input.hasRooms;
   if (input.coordinates) update.coordinates = input.coordinates;
-  if (input.imageUrl !== undefined) update.imageUrl = input.imageUrl ?? undefined;
-  if (input.imageCredit !== undefined) update.imageCredit = input.imageCredit ?? undefined;
-  if (input.website !== undefined) update.website = input.website ?? undefined;
-  if (input.facebook !== undefined) update.facebook = input.facebook ?? undefined;
-  if (input.phone !== undefined) update.phone = input.phone ?? undefined;
+  if (input.imageUrl !== undefined) update.imageUrl = input.imageUrl;
+  if (input.imageCredit !== undefined) update.imageCredit = input.imageCredit;
+  if (input.website !== undefined) update.website = input.website;
+  if (input.facebook !== undefined) update.facebook = input.facebook;
+  if (input.phone !== undefined) update.phone = input.phone;
   if (input.slug !== undefined) update.slug = input.slug;
   return update;
 };
+
+type SupabaseAdminClient = Exclude<
+  Awaited<ReturnType<typeof assertAdminAction>>,
+  { error: string }
+>["serviceClient"];
+
+async function resolveEditRoomTarget(
+  suggestion: { targetId: string | null; payload: Record<string, unknown> },
+  overridePayload: unknown,
+  client: SupabaseAdminClient,
+) {
+  const originalPayload =
+    suggestion.payload && typeof suggestion.payload === "object"
+      ? suggestion.payload
+      : {};
+  const overrideObj =
+    overridePayload && typeof overridePayload === "object"
+      ? (overridePayload as Record<string, unknown>)
+      : {};
+
+  const payloadRoomId =
+    (typeof originalPayload.roomId === "string" && originalPayload.roomId.trim()) ||
+    (typeof overrideObj.roomId === "string" && overrideObj.roomId.trim()) ||
+    null;
+
+  const primaryId = payloadRoomId ?? suggestion.targetId;
+  if (!primaryId) {
+    return { roomId: null, currentRoom: null };
+  }
+
+  let { data: currentRoom } = await getRoomById({ id: primaryId, client });
+  let resolvedId = primaryId;
+
+  if (!currentRoom && payloadRoomId && suggestion.targetId && suggestion.targetId !== payloadRoomId) {
+    const fallback = await getRoomById({ id: suggestion.targetId, client });
+    if (fallback.data) {
+      currentRoom = fallback.data;
+      resolvedId = suggestion.targetId;
+    }
+  }
+
+  return { roomId: resolvedId, currentRoom };
+}
+
+async function claimPendingSuggestion(
+  client: SupabaseAdminClient,
+  id: string,
+  status: "APPROVED" | "REJECTED",
+  adminNote?: string | null,
+) {
+  const patch: Record<string, unknown> = { status };
+  if (adminNote !== undefined) {
+    patch.admin_note = adminNote;
+  }
+
+  const { data, error } = await client
+    .from("suggestions")
+    .update(patch)
+    .eq("id", id)
+    .eq("status", "PENDING")
+    .select("id")
+    .maybeSingle();
+
+  if (error) {
+    return { ok: false as const, error: error.message ?? GENERIC_ERROR };
+  }
+  if (!data) {
+    return { ok: false as const, error: "Suggestion already processed." };
+  }
+  return { ok: true as const };
+}
+
+async function rollbackApprovedClaim(client: SupabaseAdminClient, id: string) {
+  await client
+    .from("suggestions")
+    .update({ status: "PENDING" })
+    .eq("id", id)
+    .eq("status", "APPROVED");
+}
 
 export async function approveSuggestion(id: string, overridePayload?: unknown) {
   const admin = await assertAdminAction();
@@ -72,9 +151,15 @@ export async function approveSuggestion(id: string, overridePayload?: unknown) {
         return { error: "Suggestion payload is invalid." };
       }
 
+      const claim = await claimPendingSuggestion(client, id, "APPROVED");
+      if (!claim.ok) {
+        return { error: claim.error };
+      }
+
       const payload = mapFacilityInsert(parsed.data);
       const { data, error: createError } = await createFacility(payload, client);
       if (createError || !data) {
+        await rollbackApprovedClaim(client, id);
         return { error: createError?.message ?? GENERIC_ERROR };
       }
 
@@ -94,23 +179,36 @@ export async function approveSuggestion(id: string, overridePayload?: unknown) {
         return { error: "Suggestion payload is invalid." };
       }
 
-      // Delete old image if being replaced with a new one OR if being cleared
-      const isClearing = parsed.data.imageUrl === null || parsed.data.imageUrl === '';
-      const isReplacing = typeof parsed.data.imageUrl === "string" && parsed.data.imageUrl;
+      const isClearing = parsed.data.imageUrl === null || parsed.data.imageUrl === "";
+      const isReplacing = typeof parsed.data.imageUrl === "string" && Boolean(parsed.data.imageUrl);
+      let oldImageUrlToDelete: string | null = null;
       if (isClearing || isReplacing) {
         const { data: currentFacility } = await getFacilityById({
           id: suggestion.targetId,
           client,
         });
-        if (currentFacility?.imageUrl && (isClearing || currentFacility.imageUrl !== parsed.data.imageUrl)) {
-          await deleteImage(currentFacility.imageUrl, true);
+        if (
+          currentFacility?.imageUrl &&
+          (isClearing || currentFacility.imageUrl !== parsed.data.imageUrl)
+        ) {
+          oldImageUrlToDelete = currentFacility.imageUrl;
         }
+      }
+
+      const claim = await claimPendingSuggestion(client, id, "APPROVED");
+      if (!claim.ok) {
+        return { error: claim.error };
       }
 
       const updatePayload = mapFacilityUpdate(parsed.data);
       const { error: updateError } = await updateFacility(suggestion.targetId, updatePayload, client);
       if (updateError) {
+        await rollbackApprovedClaim(client, id);
         return { error: updateError.message ?? GENERIC_ERROR };
+      }
+
+      if (oldImageUrlToDelete) {
+        await deleteImage(oldImageUrlToDelete, true);
       }
 
       await updateSuggestion(id, { status: "APPROVED", payload: parsed.data }, client);
@@ -119,52 +217,100 @@ export async function approveSuggestion(id: string, overridePayload?: unknown) {
     }
 
     case "ADD_ROOM": {
-      const parsed = roomSchema.safeParse(payloadToUse);
+      const roomInput =
+        payloadToUse &&
+        typeof payloadToUse === "object" &&
+        !("facilityId" in payloadToUse) &&
+        suggestion.targetId
+          ? { ...(payloadToUse as Record<string, unknown>), facilityId: suggestion.targetId }
+          : payloadToUse;
+
+      const parsed = roomSchema.safeParse(roomInput);
       if (!parsed.success) {
         return { error: "Room payload is invalid." };
       }
 
-      const { error: addRoomError } = await createRoom(parsed.data, client);
+      const claim = await claimPendingSuggestion(client, id, "APPROVED");
+      if (!claim.ok) {
+        return { error: claim.error };
+      }
+
+      const { data: createdRoom, error: addRoomError } = await createRoom(parsed.data, client);
       if (addRoomError) {
+        await rollbackApprovedClaim(client, id);
         return { error: addRoomError.message ?? GENERIC_ERROR };
       }
 
-      await updateSuggestion(id, { status: "APPROVED", payload: parsed.data }, client);
+      await updateSuggestion(
+        id,
+        {
+          status: "APPROVED",
+          payload: {
+            ...parsed.data,
+            ...(createdRoom?.id ? { roomId: createdRoom.id } : {}),
+          },
+        },
+        client,
+      );
+      await revalidateFacilitiesCache();
       break;
     }
 
     case "EDIT_ROOM": {
-      if (!suggestion.targetId) {
-        return { error: "Missing target room for edit." };
-      }
-
       const parsed = roomSchema.partial().safeParse(payloadToUse);
       if (!parsed.success) {
         return { error: "Room payload is invalid." };
       }
 
-      // Delete old room image if being replaced with a new one OR if being cleared
-      const isClearing = parsed.data.imageUrl === null || parsed.data.imageUrl === '';
-      const isReplacing = typeof parsed.data.imageUrl === "string" && parsed.data.imageUrl;
-      if (isClearing || isReplacing) {
-        const { data: currentRoom } = await getRoomById({
-          id: suggestion.targetId,
-          client,
-        });
-        if (currentRoom && "image_url" in currentRoom && currentRoom.image_url && (isClearing || currentRoom.image_url !== parsed.data.imageUrl)) {
-          await deleteImage(currentRoom.image_url, true);
-        }
+      const { roomId: targetRoomId, currentRoom } = await resolveEditRoomTarget(
+        suggestion,
+        overridePayload,
+        client,
+      );
+      if (!targetRoomId) {
+        return { error: "Missing target room for edit." };
+      }
+
+      const isClearing = parsed.data.imageUrl === null || parsed.data.imageUrl === "";
+      const isReplacing = typeof parsed.data.imageUrl === "string" && Boolean(parsed.data.imageUrl);
+      let oldRoomImageUrlToDelete: string | null = null;
+      if (
+        (isClearing || isReplacing) &&
+        currentRoom &&
+        "image_url" in currentRoom &&
+        currentRoom.image_url &&
+        (isClearing || currentRoom.image_url !== parsed.data.imageUrl)
+      ) {
+        oldRoomImageUrlToDelete = currentRoom.image_url;
+      }
+
+      const claim = await claimPendingSuggestion(client, id, "APPROVED");
+      if (!claim.ok) {
+        return { error: claim.error };
       }
 
       const { error: editRoomError } = await updateRoom(
-        { id: suggestion.targetId, ...parsed.data },
+        { id: targetRoomId, ...parsed.data },
         client,
       );
       if (editRoomError) {
+        await rollbackApprovedClaim(client, id);
         return { error: editRoomError.message ?? GENERIC_ERROR };
       }
 
-      await updateSuggestion(id, { status: "APPROVED", payload: parsed.data }, client);
+      if (oldRoomImageUrlToDelete) {
+        await deleteImage(oldRoomImageUrlToDelete, true);
+      }
+
+      await updateSuggestion(
+        id,
+        {
+          status: "APPROVED",
+          payload: { ...parsed.data, roomId: targetRoomId },
+        },
+        client,
+      );
+      await revalidateFacilitiesCache();
       break;
     }
 
@@ -196,33 +342,44 @@ export async function rejectSuggestion(id: string, reason?: string) {
     return { error: "Suggestion already processed." };
   }
 
-  if (suggestion.type === "ADD_FACILITY") {
-    const payload = suggestion.payload as unknown as FacilityInsert;
-    if (typeof payload.imageUrl === "string" && payload.imageUrl) {
-      await deleteImage(payload.imageUrl, true);
-    }
-  } else if (suggestion.type === "EDIT_FACILITY") {
-    const payload = suggestion.payload as unknown as FacilityUpdate;
-    if (typeof payload.imageUrl === "string" && payload.imageUrl && suggestion.targetId) {
+  const claim = await claimPendingSuggestion(client, id, "REJECTED", reason ?? null);
+  if (!claim.ok) {
+    return { error: claim.error };
+  }
+
+  const payload =
+    suggestion.payload && typeof suggestion.payload === "object"
+      ? suggestion.payload
+      : {};
+  const suggestedImageUrl =
+    typeof payload.imageUrl === "string" && payload.imageUrl.trim()
+      ? payload.imageUrl
+      : null;
+
+  if (suggestedImageUrl) {
+    if (suggestion.type === "ADD_FACILITY" || suggestion.type === "ADD_ROOM") {
+      await deleteImage(suggestedImageUrl, true);
+    } else if (suggestion.type === "EDIT_FACILITY" && suggestion.targetId) {
       const { data: currentFacility } = await getFacilityById({
         id: suggestion.targetId,
         client,
       });
 
-      if (currentFacility && currentFacility.imageUrl !== payload.imageUrl) {
-        await deleteImage(payload.imageUrl, true);
+      if (currentFacility && currentFacility.imageUrl !== suggestedImageUrl) {
+        await deleteImage(suggestedImageUrl, true);
+      }
+    } else if (suggestion.type === "EDIT_ROOM") {
+      const { currentRoom } = await resolveEditRoomTarget(suggestion, undefined, client);
+
+      if (
+        currentRoom &&
+        "image_url" in currentRoom &&
+        currentRoom.image_url !== suggestedImageUrl
+      ) {
+        await deleteImage(suggestedImageUrl, true);
       }
     }
   }
-
-  await updateSuggestion(
-    id,
-    {
-      status: "REJECTED",
-      adminNote: reason ?? null,
-    },
-    client,
-  );
 
   revalidatePath("/admin/suggestions");
   revalidatePath(`/admin/suggestions/${id}`);

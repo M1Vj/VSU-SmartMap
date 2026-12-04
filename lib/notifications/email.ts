@@ -14,6 +14,8 @@ export type EmailDeliveryResult = {
 
 export type EmailProvider = "resend" | "gmail";
 
+const EMAIL_FETCH_TIMEOUT_MS = 8000;
+
 type ResendResponse = {
   id?: string;
   message?: string;
@@ -80,13 +82,13 @@ export async function sendEmailWithProvider({
   return sendWithResend({ apiKey, from, message, fetchImpl });
 }
 
-function resolveEmailProvider({
-  gmailClientId,
-  gmailClientSecret,
-  gmailRefreshToken,
-  gmailFrom,
-  apiKey,
-  from,
+export function resolveEmailProvider({
+  gmailClientId = process.env.GMAIL_CLIENT_ID,
+  gmailClientSecret = process.env.GMAIL_CLIENT_SECRET,
+  gmailRefreshToken = process.env.GMAIL_REFRESH_TOKEN,
+  gmailFrom = process.env.GMAIL_FROM ?? process.env.EMAIL_FROM,
+  apiKey = process.env.RESEND_API_KEY,
+  from = process.env.EMAIL_FROM,
 }: {
   gmailClientId?: string;
   gmailClientSecret?: string;
@@ -94,9 +96,10 @@ function resolveEmailProvider({
   gmailFrom?: string;
   apiKey?: string;
   from?: string;
-}): EmailProvider {
-  if (process.env.EMAIL_PROVIDER === "gmail" || process.env.EMAIL_PROVIDER === "resend") {
-    return process.env.EMAIL_PROVIDER;
+} = {}): EmailProvider {
+  const configured = process.env.EMAIL_PROVIDER?.trim().toLowerCase();
+  if (configured === "gmail" || configured === "resend") {
+    return configured;
   }
   if (gmailClientId && gmailClientSecret && gmailRefreshToken && gmailFrom) return "gmail";
   if (apiKey && from) return "resend";
@@ -136,6 +139,7 @@ async function sendWithResend({
         text: message.text,
         html: message.html,
       }),
+      signal: AbortSignal.timeout(EMAIL_FETCH_TIMEOUT_MS),
     });
 
     const payload = (await response.json().catch(() => ({}))) as ResendResponse;
@@ -210,6 +214,7 @@ async function sendWithGmail({
       body: JSON.stringify({
         raw: buildGmailRawMessage({ from, message }),
       }),
+      signal: AbortSignal.timeout(EMAIL_FETCH_TIMEOUT_MS),
     });
     const payload = (await response.json().catch(() => ({}))) as GmailSendResponse;
 
@@ -261,6 +266,7 @@ async function refreshGmailAccessToken({
         refresh_token: refreshToken,
         grant_type: "refresh_token",
       }),
+      signal: AbortSignal.timeout(EMAIL_FETCH_TIMEOUT_MS),
     });
     const payload = (await response.json().catch(() => ({}))) as GoogleTokenResponse;
 
@@ -288,7 +294,7 @@ export function buildGmailRawMessage({
   from: string;
   message: EmailMessage;
 }): string {
-  const boundary = "vsu-smartmap-notification";
+  const boundary = `vsu-smartmap-${crypto.randomUUID()}`;
   const mime = [
     `From: ${sanitizeHeader(from)}`,
     `To: ${sanitizeHeader(message.to)}`,

@@ -1,6 +1,7 @@
 import { Mail, Phone, Globe, Facebook, MapPin } from "lucide-react";
 import type { ContactInfo as ContactInfoType } from "@/lib/types/common";
 import { cn } from "@/lib/utils";
+import { sanitizeExternalHttpUrl } from "./facility-helpers";
 
 interface ContactInfoProps {
     contact?: ContactInfoType;
@@ -9,7 +10,13 @@ interface ContactInfoProps {
 }
 
 export function ContactInfo({ contact, address, className }: ContactInfoProps) {
-    if (!contact && !address) return null;
+    const safeWebsite = sanitizeExternalHttpUrl(contact?.website);
+    const safeFacebook = sanitizeExternalHttpUrl(contact?.facebook);
+    const hasContactEntries = Boolean(
+        address || contact?.email || contact?.phone || safeWebsite || safeFacebook
+    );
+
+    if (!hasContactEntries) return null;
 
     return (
         <div className={cn("space-y-3", className)}>
@@ -46,11 +53,11 @@ export function ContactInfo({ contact, address, className }: ContactInfoProps) {
                     </div>
                 )}
 
-                {contact?.website && (
+                {safeWebsite && (
                     <div className="flex items-center gap-2">
                         <Globe className="h-4 w-4 text-muted-foreground" />
                         <a
-                            href={contact.website}
+                            href={safeWebsite}
                             target="_blank"
                             rel="noopener noreferrer"
                             className="text-primary hover:underline"
@@ -60,11 +67,11 @@ export function ContactInfo({ contact, address, className }: ContactInfoProps) {
                     </div>
                 )}
 
-                {contact?.facebook && (
+                {safeFacebook && (
                     <div className="flex items-center gap-2">
                         <Facebook className="h-4 w-4 text-muted-foreground" />
                         <a
-                            href={contact.facebook}
+                            href={safeFacebook}
                             target="_blank"
                             rel="noopener noreferrer"
                             className="text-primary hover:underline"

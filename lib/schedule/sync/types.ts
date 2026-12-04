@@ -62,7 +62,7 @@ export type ReconciliationCandidate =
   | (ReconciliationVersion & { kind: "active" })
   | {
       kind: "tombstone";
-      source: "cloud";
+      source: "cloud" | "account-local";
       courseId: string;
       revision: number;
       deletedAt?: string;
@@ -201,6 +201,19 @@ export type ScheduleSyncEvent =
       conflicts: number;
       lastSyncedAt: string;
     } & ScopedSyncRunEvent)
-  | ({ type: "CONFLICT"; conflicts: number } & ScopedSyncRunEvent)
-  | ({ type: "AUTH_EXPIRED" } & ScopedSyncRunEvent)
-  | ({ type: "FAILED" } & ScopedSyncRunEvent);
+  | ({ type: "CONFLICT"; conflicts: number; pending?: number } & ScopedSyncRunEvent)
+  | {
+      type: "REVIEW_COUNTS_UPDATED";
+      accountId: string;
+      generation: number;
+      pending: number;
+      conflicts: number;
+    }
+  | {
+      type: "PENDING_COUNT_UPDATED";
+      accountId: string;
+      generation: number;
+      pending: number;
+    }
+  | ({ type: "AUTH_EXPIRED"; pending?: number } & ScopedSyncRunEvent)
+  | ({ type: "FAILED"; pending?: number } & ScopedSyncRunEvent);

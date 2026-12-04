@@ -130,6 +130,10 @@ test("getTrustedClientIp prefers Vercel's unambiguous forwarding header", () => 
   });
 
   assert.equal(getTrustedClientIp(headers), "203.0.113.12");
+  assert.equal(
+    getTrustedClientIp(new Headers({ "x-vercel-forwarded-for": "203.0.113.45, 10.0.0.1" })),
+    "203.0.113.45",
+  );
   assert.equal(getTrustedClientIp(new Headers({ "x-real-ip": "203.0.113.13" })), "203.0.113.13");
   assert.equal(getTrustedClientIp(new Headers()), "unknown");
 });

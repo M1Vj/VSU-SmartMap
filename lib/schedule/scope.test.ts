@@ -143,21 +143,33 @@ test("database v11 functionally migrates a valid v10 course and retains its key 
   assert.equal(await database.schedule_outbox.count(), 0);
 });
 
-test("malformed legacy data aborts v11 and remains readable under the retained v10 schema", async (t) => {
+test("malformed legacy rows are quarantined in schedule_courses without aborting v11 open", async (t) => {
   await deleteTestDatabase();
   t.after(deleteTestDatabase);
   const malformed = {
-    id: LEGACY_COURSE.id,
-    code: LEGACY_COURSE.code,
+    id: "33333333-3333-4333-8333-333333333333",
+    code: "BAD-101",
     updatedAt: LEGACY_COURSE.updatedAt,
   };
-  await seedLegacyDatabase(malformed);
+  const legacy = new Dexie(DATABASE_NAME);
+  legacy.version(10).stores({
+    schedule_courses: "id, code, updatedAt",
+  });
+  await legacy.open();
+  await legacy.table("schedule_courses").bulkPut([LEGACY_COURSE, malformed]);
+  legacy.close();
 
   const database = new VSUDatabase();
-  await assert.rejects(database.open());
-  database.close();
+  t.after(() => database.close());
+  await database.open();
 
-  assert.deepEqual(await readLegacyCourses(), [malformed]);
+  const scopedRows = await database.schedule_scoped_courses.toArray();
+  assert.equal(scopedRows.length, 1);
+  assert.equal(scopedRows[0]?.id, LEGACY_COURSE.id);
+  assert.equal(scopedRows[0]?.scope, GUEST_SCHEDULE_SCOPE);
+
+  const quarantinedRows = await database.schedule_courses.toArray();
+  assert.deepEqual(quarantinedRows, [malformed]);
 });
 
 test("a target write failure rolls back migrated rows and preserves the v10 legacy course", async (t) => {

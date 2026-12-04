@@ -5,7 +5,11 @@ import { headers } from "next/headers";
 import { z } from "zod";
 
 import { notifyAdmins } from "@/lib/notifications/service";
-import { consumeRateLimit, hashRateLimitSubject } from "@/lib/security/rate-limit";
+import {
+  consumeRateLimit,
+  getTrustedClientIp,
+  hashRateLimitSubject,
+} from "@/lib/security/rate-limit";
 import { getSupabaseServiceRoleClient } from "@/lib/supabase/server-client";
 import { verifyTurnstileToken } from "@/lib/turnstile";
 import { partialFacilitySchema, unifiedFacilitySchema } from "@/lib/validation/facility";
@@ -29,31 +33,28 @@ const suggestionSchema = z.object({
 
 const GENERIC_ERROR = "Unable to submit suggestion. Please try again.";
 
-function validateSuggestionPayload(
+function parseSuggestionPayload(
   type: (typeof SUGGESTION_TYPES)[number],
   payload: Record<string, unknown>,
 ) {
-  if (type === "ADD_FACILITY") return unifiedFacilitySchema.safeParse(payload).success;
-  if (type === "EDIT_FACILITY") return partialFacilitySchema.safeParse(payload).success;
-  return roomSchema.safeParse(payload).success;
-}
-
-function getClientIp(requestHeaders: Headers) {
-  return (
-    requestHeaders.get("x-forwarded-for")?.split(",", 1)[0]?.trim() ||
-    requestHeaders.get("x-real-ip")?.trim() ||
-    "127.0.0.1"
-  );
+  if (type === "ADD_FACILITY") return unifiedFacilitySchema.safeParse(payload);
+  if (type === "EDIT_FACILITY") return partialFacilitySchema.safeParse(payload);
+  return roomSchema.safeParse(payload);
 }
 
 export async function createSuggestionAction(input: unknown) {
   const parsed = suggestionSchema.safeParse(input);
-  if (!parsed.success || !validateSuggestionPayload(parsed.data.type, parsed.data.payload)) {
+  if (!parsed.success) {
     return { error: GENERIC_ERROR };
   }
 
   const suppliedImageUrl = parsed.data.payload.imageUrl;
   if (suppliedImageUrl !== undefined && suppliedImageUrl !== null && suppliedImageUrl !== "") {
+    return { error: GENERIC_ERROR };
+  }
+
+  const parsedPayload = parseSuggestionPayload(parsed.data.type, parsed.data.payload);
+  if (!parsedPayload.success) {
     return { error: GENERIC_ERROR };
   }
 
@@ -68,7 +69,8 @@ export async function createSuggestionAction(input: unknown) {
     }
 
     const requestHeaders = await headers();
-    const ip = getClientIp(requestHeaders);
+    const ip = getTrustedClientIp(requestHeaders);
+    if (!ip) return { error: GENERIC_ERROR };
     const ownerHash = hashRateLimitSubject(ip);
     if (!ownerHash) return { error: GENERIC_ERROR };
 
@@ -89,7 +91,7 @@ export async function createSuggestionAction(input: unknown) {
       p_upload_id: parsed.data.uploadId ?? null,
       p_type: parsed.data.type,
       p_target_id: parsed.data.targetId,
-      p_payload: parsed.data.payload,
+      p_payload: parsedPayload.data,
       p_public_storage_base_url: supabaseUrl,
     });
     if (error || !data) return { error: GENERIC_ERROR };

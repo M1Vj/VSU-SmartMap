@@ -109,11 +109,30 @@ export function validateGroundedLocationResponse(
     }
   }
 
+  const normalizedFollowUp =
+    typeof modelResponse.followUp === "string"
+      ? modelResponse.followUp.trim().slice(0, 120)
+      : undefined;
+  const normalizedFollowUps =
+    modelResponse.followUps === undefined
+      ? undefined
+      : Array.from(
+          new Set(
+            modelResponse.followUps
+              .map((item) => item.trim().slice(0, 120))
+              .filter((item) => item.length >= 2),
+          ),
+        ).slice(0, 3);
+
   const sanitizedResponse: LocationResponse = {
     response: responseText,
     facilities: facilities.slice(0, 6),
     ...(modelResponse.events === undefined ? {} : { events }),
     ...(modelResponse.boardingHouses === undefined ? {} : { boardingHouses }),
+    ...(normalizedFollowUp ? { followUp: normalizedFollowUp } : {}),
+    ...(normalizedFollowUps && normalizedFollowUps.length > 0
+      ? { followUps: normalizedFollowUps }
+      : {}),
   };
   const outcome = reasonCodes.some((reason) => FAILURE_REASONS.has(reason))
     ? "fail"

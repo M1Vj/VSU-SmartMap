@@ -1,8 +1,8 @@
 import type { Metadata } from "next";
 import { AdminBreadcrumbs } from "@/components/admin/admin-breadcrumbs";
 import { AiKnowledgeManager } from "@/components/admin/ai-knowledge-manager";
+import { requireAdminSession } from "@/lib/auth/server";
 import { getAiKnowledgeEntries } from "@/lib/supabase/queries/ai-knowledge";
-import { getSupabaseServiceRoleClient } from "@/lib/supabase/server-client";
 
 export const dynamic = "force-dynamic";
 
@@ -12,8 +12,9 @@ export const metadata: Metadata = {
 };
 
 export default async function AiKnowledgePage() {
+  const session = await requireAdminSession();
   const { data, error } = await getAiKnowledgeEntries({
-    client: getSupabaseServiceRoleClient(),
+    client: session.serviceClient,
   });
 
   if (error) {

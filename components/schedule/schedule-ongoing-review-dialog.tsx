@@ -28,7 +28,9 @@ export function ScheduleOngoingReviewDialog({
         description="This cloud item could not be validated and was not shown in your schedule. You can discard this review notice without exposing its contents."
         confirmLabel="Discard invalid cloud item"
         loading={busy}
-        onCancel={onCancel}
+        onCancel={() => {
+          if (!busy) onCancel();
+        }}
         onConfirm={() => onResolve("discard-quarantine")}
       />
     );
@@ -38,6 +40,11 @@ export function ScheduleOngoingReviewDialog({
       kind: "active" as const,
       source: "account-local" as const,
       course: review.local,
+      revision: review.serverRevision,
+    }] : review.localDeleted ? [{
+      kind: "tombstone" as const,
+      source: "account-local" as const,
+      courseId: review.courseId,
       revision: review.serverRevision,
     }] : []),
     ...(review.remote ? [{
@@ -54,7 +61,8 @@ export function ScheduleOngoingReviewDialog({
   ];
   return (
     <ScheduleConflictDialog
-      open={!busy}
+      open
+      busy={busy}
       scope={review.scope}
       activeScope={scope}
       courseId={review.courseId}

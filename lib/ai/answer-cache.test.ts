@@ -2,9 +2,13 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  computeChatAnswerCacheExpiresAt,
+  getCachedChatAnswer,
   getChatQuestionHash,
   isChatAnswerCacheEligible,
   normalizeChatQuestion,
+  upsertCachedChatAnswer,
+  type ChatAnswerCacheClient,
 } from "./answer-cache.ts";
 
 test("normalizeChatQuestion lowercases, trims, collapses spaces, and strips terminal punctuation", () => {
@@ -43,6 +47,323 @@ test("isChatAnswerCacheEligible rejects sensitive or control-bearing questions",
   }
 });
 
-test("isChatAnswerCacheEligible accepts ordinary campus questions", () => {
+test("isChatAnswerCacheEligible accepts ordinary campus questions and normalizes newlines while rejecting unsafe controls", () => {
   assert.equal(isChatAnswerCacheEligible("Where is the library?"), true);
+  assert.equal(isChatAnswerCacheEligible("Where is\nthe library?"), true);
+  assert.equal(isChatAnswerCacheEligible("Where is\r\nthe\tlibrary?"), true);
+  assert.equal(isChatAnswerCacheEligible("Where is the library?\u0007"), false);
+  assert.equal(isChatAnswerCacheEligible("Where is the library?\u001b"), false);
+  assert.equal(
+    getChatQuestionHash("Where is\r\nthe library?"),
+    getChatQuestionHash("Where is the library?"),
+  );
+  assert.equal(normalizeChatQuestion("Where is\r\n  the\tlibrary?"), "where is the library");
+});
+
+test("expanded RELATIVE_DAY phrases scope hashes to the Manila calendar day", () => {
+  const dayOne = new Date("2026-11-27T15:59:59.000Z"); // 2026-11-27 Manila
+  const dayTwo = new Date("2026-11-27T16:00:00.000Z"); // 2026-11-28 Manila
+
+  for (const phrase of [
+    "Any upcoming events?",
+    "What is happening this week?",
+    "Any activities this weekend?",
+    "Events next week?",
+    "May event ba ngayong araw?",
+    "Unsay kalihokan karong adlawa?",
+  ]) {
+    assert.notEqual(
+      getChatQuestionHash(phrase, "release-test", dayOne),
+      getChatQuestionHash(phrase, "release-test", dayTwo),
+      `expected Manila-day scoping for: ${phrase}`,
+    );
+  }
+});
+
+test("computeChatAnswerCacheExpiresAt caps event-bearing TTL to earliest endTime and skips ended or invalid events", () => {
+  const now = new Date("2026-11-27T10:00:00.000Z");
+
+  const defaultExpiry = computeChatAnswerCacheExpiresAt(undefined, now);
+  assert.equal(defaultExpiry?.toISOString(), "2026-11-28T10:00:00.000Z");
+
+  const capped = computeChatAnswerCacheExpiresAt(
+    [
+      {
+        eventId: "ev-1",
+        title: "Morning Talk",
+        startTime: "2026-11-27T11:00:00.000Z",
+        endTime: "2026-11-27T13:00:00.000Z",
+        category: "academic",
+      },
+      {
+        eventId: "ev-2",
+        title: "Evening Gala",
+        startTime: "2026-11-27T18:00:00.000Z",
+        endTime: "2026-11-27T21:00:00.000Z",
+        category: "cultural",
+      },
+    ],
+    now,
+  );
+  assert.equal(capped?.toISOString(), "2026-11-27T13:00:00.000Z");
+
+  const farFuture = computeChatAnswerCacheExpiresAt(
+    [
+      {
+        eventId: "ev-3",
+        title: "Next Week Fair",
+        startTime: "2026-12-01T08:00:00.000Z",
+        endTime: "2026-12-01T17:00:00.000Z",
+        category: "other",
+      },
+    ],
+    now,
+  );
+  assert.equal(farFuture?.toISOString(), "2026-11-28T10:00:00.000Z");
+
+  const ended = computeChatAnswerCacheExpiresAt(
+    [
+      {
+        eventId: "ev-ended",
+        title: "Past Event",
+        startTime: "2026-11-27T08:00:00.000Z",
+        endTime: "2026-11-27T10:00:00.000Z",
+        category: "academic",
+      },
+    ],
+    now,
+  );
+  assert.equal(ended, null);
+
+  const invalid = computeChatAnswerCacheExpiresAt(
+    [
+      {
+        eventId: "ev-invalid",
+        title: "Broken Date Event",
+        startTime: "2026-11-27T08:00:00.000Z",
+        endTime: "not-a-date",
+        category: "academic",
+      },
+    ],
+    now,
+  );
+  assert.equal(invalid, null);
+});
+
+function createMockCacheSupabase(options: {
+  row?: Record<string, unknown> | null;
+  readError?: { message: string } | null;
+  writeError?: { message: string } | null;
+  throwOnFrom?: boolean;
+}) {
+  const calls: {
+    tables: string[];
+    selectedColumns: string[];
+    eqArgs: Array<[string, string]>;
+    gtArgs: Array<[string, string]>;
+    upserts: Array<{ row: Record<string, unknown>; opts: unknown }>;
+  } = {
+    tables: [],
+    selectedColumns: [],
+    eqArgs: [],
+    gtArgs: [],
+    upserts: [],
+  };
+
+  const client = {
+    from(table: string) {
+      calls.tables.push(table);
+      if (options.throwOnFrom) {
+        throw new Error("Simulated network failure");
+      }
+      const query = {
+        select(columns: string) {
+          calls.selectedColumns.push(columns);
+          return query;
+        },
+        eq(column: string, value: string) {
+          calls.eqArgs.push([column, value]);
+          return query;
+        },
+        gt(column: string, value: string) {
+          calls.gtArgs.push([column, value]);
+          return query;
+        },
+        async maybeSingle() {
+          return {
+            data: options.row ?? null,
+            error: options.readError ?? null,
+          };
+        },
+        async upsert(row: Record<string, unknown>, opts: unknown) {
+          calls.upserts.push({ row, opts });
+          return { error: options.writeError ?? null };
+        },
+      };
+      return query;
+    },
+  } as unknown as ChatAnswerCacheClient;
+
+  return { client, calls };
+}
+
+test("getCachedChatAnswer queries non-expired rows and maps all persisted fields", async () => {
+  const { client, calls } = createMockCacheSupabase({
+    row: {
+      question_hash: "hash-123",
+      question: "Where is the library?",
+      content: "The Main Library is near the Upper Oval.",
+      facilities: [{ facilityId: "fac-lib", name: "Main Library" }],
+      events: [
+        {
+          eventId: "ev-1",
+          title: "Book Fair",
+          startTime: "2026-12-05T01:00:00.000Z",
+          endTime: "2026-12-05T04:00:00.000Z",
+          category: "academic",
+        },
+      ],
+      boarding_houses: [{ listingId: "bh-1", name: "Green Gate Residence" }],
+      model: "gemini-2.5-flash",
+    },
+  });
+
+  const hit = await getCachedChatAnswer("hash-123", client);
+  assert.deepEqual(calls.tables, ["chat_answer_cache"]);
+  assert.equal(
+    calls.selectedColumns[0],
+    "question_hash, question, content, facilities, events, boarding_houses, model",
+  );
+  assert.deepEqual(calls.eqArgs, [["question_hash", "hash-123"]]);
+  assert.equal(calls.gtArgs.length, 1);
+  assert.equal(calls.gtArgs[0]?.[0], "expires_at");
+  assert.ok(!Number.isNaN(Date.parse(calls.gtArgs[0]?.[1] ?? "")));
+
+  assert.deepEqual(hit, {
+    questionHash: "hash-123",
+    question: "Where is the library?",
+    content: "The Main Library is near the Upper Oval.",
+    facilities: [{ facilityId: "fac-lib", name: "Main Library" }],
+    events: [
+      {
+        eventId: "ev-1",
+        title: "Book Fair",
+        startTime: "2026-12-05T01:00:00.000Z",
+        endTime: "2026-12-05T04:00:00.000Z",
+        category: "academic",
+      },
+    ],
+    boardingHouses: [{ listingId: "bh-1", name: "Green Gate Residence" }],
+    model: "gemini-2.5-flash",
+  });
+});
+
+test("getCachedChatAnswer returns null on DB errors, thrown errors, missing rows, and blank content", async () => {
+  const errMock = createMockCacheSupabase({
+    readError: { message: "permission denied" },
+    row: { question_hash: "h", question: "q", content: "c" },
+  });
+  assert.equal(await getCachedChatAnswer("h", errMock.client), null);
+
+  const throwMock = createMockCacheSupabase({ throwOnFrom: true });
+  assert.equal(await getCachedChatAnswer("h", throwMock.client), null);
+
+  const missingMock = createMockCacheSupabase({ row: null });
+  assert.equal(await getCachedChatAnswer("h", missingMock.client), null);
+
+  const blankMock = createMockCacheSupabase({
+    row: {
+      question_hash: "h",
+      question: "q",
+      content: "   \n\t ",
+      facilities: null,
+      events: null,
+      boarding_houses: null,
+      model: null,
+    },
+  });
+  assert.equal(await getCachedChatAnswer("h", blankMock.client), null);
+});
+
+test("upsertCachedChatAnswer persists all fields with correct TTL and handles errors gracefully", async () => {
+  const now = new Date("2026-12-04T06:00:00.000Z");
+  const { client, calls } = createMockCacheSupabase({});
+
+  await upsertCachedChatAnswer(
+    "hash-full",
+    {
+      question: "Where is the library and book fair?",
+      content: "The Main Library hosts the Book Fair.",
+      facilities: [{ facilityId: "fac-lib", name: "Main Library" }],
+      events: [
+        {
+          eventId: "ev-soon",
+          title: "Book Fair",
+          startTime: "2026-12-04T07:00:00.000Z",
+          endTime: "2026-12-04T09:30:00.000Z",
+          category: "academic",
+        },
+      ],
+      boardingHouses: [{ listingId: "bh-1", name: "Green Gate Residence" }],
+      model: "gemini-2.5-flash",
+    },
+    now,
+    client,
+  );
+
+  assert.equal(calls.upserts.length, 1);
+  assert.deepEqual(calls.upserts[0], {
+    row: {
+      question_hash: "hash-full",
+      question: "Where is the library and book fair?",
+      content: "The Main Library hosts the Book Fair.",
+      facilities: [{ facilityId: "fac-lib", name: "Main Library" }],
+      events: [
+        {
+          eventId: "ev-soon",
+          title: "Book Fair",
+          startTime: "2026-12-04T07:00:00.000Z",
+          endTime: "2026-12-04T09:30:00.000Z",
+          category: "academic",
+        },
+      ],
+      boarding_houses: [{ listingId: "bh-1", name: "Green Gate Residence" }],
+      model: "gemini-2.5-flash",
+      expires_at: "2026-12-04T09:30:00.000Z",
+    },
+    opts: { onConflict: "question_hash" },
+  });
+
+  // Skips blank content and already-ended events without calling DB
+  const skipMock = createMockCacheSupabase({});
+  await upsertCachedChatAnswer("hash-blank", { question: "Q", content: "   " }, now, skipMock.client);
+  await upsertCachedChatAnswer(
+    "hash-ended",
+    {
+      question: "Q",
+      content: "Valid answer",
+      events: [
+        {
+          eventId: "ev-past",
+          title: "Ended",
+          startTime: "2026-12-04T04:00:00.000Z",
+          endTime: "2026-12-04T05:00:00.000Z",
+          category: "academic",
+        },
+      ],
+    },
+    now,
+    skipMock.client,
+  );
+  assert.equal(skipMock.calls.tables.length, 0);
+
+  // Fails open on DB error and thrown exception
+  const dbErrMock = createMockCacheSupabase({ writeError: { message: "rls violation" } });
+  await assert.doesNotReject(() =>
+    upsertCachedChatAnswer("hash-err", { question: "Q", content: "Answer" }, now, dbErrMock.client),
+  );
+  const throwMock = createMockCacheSupabase({ throwOnFrom: true });
+  await assert.doesNotReject(() =>
+    upsertCachedChatAnswer("hash-throw", { question: "Q", content: "Answer" }, now, throwMock.client),
+  );
 });

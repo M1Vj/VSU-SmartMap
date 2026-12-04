@@ -97,6 +97,7 @@ export function SuggestionRoomDiffView({
   targetFacility,
 }: SuggestionRoomDiffViewProps) {
   const [editedPayload, setEditedPayload] = useState<Partial<RoomFormValues>>(payload);
+  const [draftPayload, setDraftPayload] = useState<Partial<RoomFormValues>>(payload);
   const [isEditing, setIsEditing] = useState(false);
   const [pending, startTransition] = useTransition();
   const [message, setMessage] = useState<string | null>(null);
@@ -109,6 +110,22 @@ export function SuggestionRoomDiffView({
 
   const router = useRouter();
   const disabled = pending || suggestion.status !== "PENDING";
+  const isEditRoom = suggestion.type === "EDIT_ROOM";
+
+  const handleOpenEdit = () => {
+    setDraftPayload({ ...editedPayload });
+    setIsEditing(true);
+  };
+
+  const handleCancelEdit = () => {
+    setDraftPayload({ ...editedPayload });
+    setIsEditing(false);
+  };
+
+  const handleSaveEdit = () => {
+    setEditedPayload({ ...draftPayload });
+    setIsEditing(false);
+  };
 
   const handleApproveClick = () => {
     setError(null);
@@ -246,7 +263,7 @@ export function SuggestionRoomDiffView({
                 size="sm"
                 variant="ghost"
                 className="h-7 gap-1 px-2 text-xs"
-                onClick={() => setIsEditing(true)}
+                onClick={handleOpenEdit}
               >
                 <Pencil className="h-3 w-3" />
                 Edit
@@ -334,8 +351,12 @@ export function SuggestionRoomDiffView({
 
       <ConfirmDialog
         open={showApproveDialog}
-        title="Approve Room Suggestion"
-        description="Are you sure you want to approve this room suggestion? This will add the room to the facility immediately."
+        title={isEditRoom ? "Approve Room Edit" : "Approve Room Addition"}
+        description={
+          isEditRoom
+            ? "Are you sure you want to approve this room edit? This will update the room details immediately."
+            : "Are you sure you want to approve this room suggestion? This will add the room to the facility immediately."
+        }
         confirmLabel="Approve"
         confirmVariant="default"
         onConfirm={executeApprove}
@@ -373,7 +394,16 @@ export function SuggestionRoomDiffView({
         </DialogScaffoldContent>
       </Dialog>
 
-      <Dialog open={isEditing} onOpenChange={setIsEditing}>
+      <Dialog
+        open={isEditing}
+        onOpenChange={(open) => {
+          if (!open) {
+            handleCancelEdit();
+          } else {
+            handleOpenEdit();
+          }
+        }}
+      >
         <DialogScaffoldContent className="sm:max-w-md">
           <DialogScaffoldHeader>
             <DialogTitle>Edit Room Suggestion</DialogTitle>
@@ -390,9 +420,9 @@ export function SuggestionRoomDiffView({
                 </div>
                 <Input
                   id="edit-roomCode"
-                  value={editedPayload.roomCode ?? ""}
+                  value={draftPayload.roomCode ?? ""}
                   onChange={(e) =>
-                    setEditedPayload({ ...editedPayload, roomCode: e.target.value })
+                    setDraftPayload({ ...draftPayload, roomCode: e.target.value })
                   }
                 />
               </div>
@@ -404,10 +434,10 @@ export function SuggestionRoomDiffView({
                 <Input
                   id="edit-floor"
                   type="number"
-                  value={editedPayload.floor ?? ""}
+                  value={draftPayload.floor ?? ""}
                   onChange={(e) =>
-                    setEditedPayload({
-                      ...editedPayload,
+                    setDraftPayload({
+                      ...draftPayload,
                       floor: e.target.value === "" ? undefined : Number(e.target.value),
                     })
                   }
@@ -421,9 +451,9 @@ export function SuggestionRoomDiffView({
               </div>
               <Input
                 id="edit-name"
-                value={editedPayload.name ?? ""}
+                value={draftPayload.name ?? ""}
                 onChange={(e) =>
-                  setEditedPayload({ ...editedPayload, name: e.target.value })
+                  setDraftPayload({ ...draftPayload, name: e.target.value })
                 }
               />
             </div>
@@ -434,19 +464,19 @@ export function SuggestionRoomDiffView({
               </div>
               <Textarea
                 id="edit-description"
-                value={editedPayload.description ?? ""}
+                value={draftPayload.description ?? ""}
                 onChange={(e) =>
-                  setEditedPayload({ ...editedPayload, description: e.target.value })
+                  setDraftPayload({ ...draftPayload, description: e.target.value })
                 }
                 rows={3}
               />
             </div>
           </DialogScaffoldBody>
           <DialogScaffoldFooter>
-            <Button variant="ghost" onClick={() => setIsEditing(false)}>
+            <Button variant="ghost" onClick={handleCancelEdit}>
               Cancel
             </Button>
-            <Button onClick={() => setIsEditing(false)}>
+            <Button onClick={handleSaveEdit}>
               Update Proposal
             </Button>
           </DialogScaffoldFooter>

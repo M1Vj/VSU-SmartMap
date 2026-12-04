@@ -51,12 +51,12 @@ export class ChatRateLimiter {
     buckets.minute = pruneWindow(buckets.minute, now, MINUTE_WINDOW_MS);
     buckets.day = pruneWindow(buckets.day, now, DAY_WINDOW_MS);
 
-    if (buckets.minute.length >= this.minuteLimit) {
-      return { allowed: false, reason: "minute", message: MINUTE_MESSAGE };
-    }
-
     if (buckets.day.length >= this.dayLimit) {
       return { allowed: false, reason: "day", message: DAY_MESSAGE };
+    }
+
+    if (buckets.minute.length >= this.minuteLimit) {
+      return { allowed: false, reason: "minute", message: MINUTE_MESSAGE };
     }
 
     buckets.minute.push(now);
@@ -126,23 +126,7 @@ export async function consumeDurableChatRateLimit({
   costBytes: number;
   consume?: RateLimitConsumer;
 }): Promise<DurableChatRateLimitResult> {
-  const minute = await consume({
-    scope: "chat:minute",
-    subject,
-    requestLimit: 8,
-    byteLimit: 8 * CHAT_REQUEST_MAX_BYTES,
-    windowSeconds: 60,
-    costBytes,
-  });
-  if (!minute.allowed) {
-    return {
-      allowed: false,
-      reason: "minute",
-      message: MINUTE_MESSAGE,
-      retryAfterSeconds: minute.retryAfterSeconds,
-    };
-  }
-
+  // Check daily quota first so retries after hitting the daily cap do not burn minute quota.
   const day = await consume({
     scope: "chat:day",
     subject,
@@ -157,6 +141,23 @@ export async function consumeDurableChatRateLimit({
       reason: "day",
       message: DAY_MESSAGE,
       retryAfterSeconds: day.retryAfterSeconds,
+    };
+  }
+
+  const minute = await consume({
+    scope: "chat:minute",
+    subject,
+    requestLimit: 8,
+    byteLimit: 8 * CHAT_REQUEST_MAX_BYTES,
+    windowSeconds: 60,
+    costBytes,
+  });
+  if (!minute.allowed) {
+    return {
+      allowed: false,
+      reason: "minute",
+      message: MINUTE_MESSAGE,
+      retryAfterSeconds: minute.retryAfterSeconds,
     };
   }
 

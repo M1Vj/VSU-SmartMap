@@ -49,7 +49,7 @@ const toPostgrestError = (message: string): PostgrestError => ({
 const normalizeError = (error: PostgrestError | null) =>
   error ? { ...error, message: "Unable to complete room request" } : null;
 
-function escapeIlikePattern(value: string) {
+export function escapeIlikePattern(value: string) {
   return value.replace(/[\\%_]/g, (character) => `\\${character}`);
 }
 
@@ -58,7 +58,7 @@ function escapeIlikePattern(value: string) {
  * delimiters must be quoted; inside a quoted value, PostgREST uses backslash
  * escapes for both a literal quote and a literal backslash.
  */
-function quotePostgrestValue(value: string) {
+export function quotePostgrestValue(value: string) {
   return `"${value.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
 }
 

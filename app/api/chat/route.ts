@@ -32,9 +32,11 @@ import type { BoardingHouseMatch, FacilityMatch, EventMatch } from "@/lib/types/
 import {
   buildChatFallbackContent,
   getFallbackCampusNotice,
+  getGenerationErrorMetadata,
   getProviderErrorStatus,
   IncompleteChatGenerationError,
-  shouldUseChatFallback,
+  shouldFallbackForChatError,
+  type GenerationRunMetadata,
 } from "@/lib/ai/chat-fallback";
 
 type HistoryEntry = { role: "user" | "assistant"; content: string };
@@ -49,6 +51,8 @@ type FinalChatPayload = {
   facilities?: FacilityMatch[];
   events?: EventMatch[];
   boardingHouses?: BoardingHouseMatch[];
+  followUp?: string | null;
+  followUps?: string[];
   cacheRefs?: {
     facilities?: Array<{ facilityId: string; name: string }>;
     events?: EventMatch[];
@@ -56,6 +60,7 @@ type FinalChatPayload = {
   };
   operations?: FindLocationOperations;
   cachedModel?: string;
+  requestTime?: Date;
   turnId?: string;
   feedbackToken?: string;
   requestId?: string;
@@ -67,6 +72,31 @@ class GroundingValidationError extends Error {
     super("Grounding validation failed");
     this.name = "GroundingValidationError";
   }
+}
+
+function normalizeFollowUps(
+  followUp?: string | null,
+  followUps?: readonly string[],
+): { followUp?: string | null; followUps?: string[] } {
+  const normalized: string[] = [];
+  const seen = new Set<string>();
+  const add = (value: unknown) => {
+    if (typeof value !== "string") return;
+    const trimmed = value.trim().slice(0, 120);
+    if (trimmed.length < 2) return;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    normalized.push(trimmed);
+  };
+  for (const item of followUps ?? []) add(item);
+  add(followUp);
+  const bounded = normalized.slice(0, 3);
+  if (bounded.length === 0) return {};
+  return {
+    followUp: bounded[0],
+    followUps: bounded,
+  };
 }
 
 function attachTurnCredential(
@@ -87,6 +117,8 @@ function clientPayload(payload: FinalChatPayload) {
     facilities: payload.facilities,
     events: payload.events,
     boardingHouses: payload.boardingHouses,
+    ...(payload.followUp !== undefined ? { followUp: payload.followUp } : {}),
+    ...(payload.followUps !== undefined ? { followUps: payload.followUps } : {}),
     turnId: payload.turnId,
     feedbackToken: payload.feedbackToken,
     requestId: payload.requestId,
@@ -110,40 +142,112 @@ async function finalizeTurn(
     validationReasons?: string[];
     cacheState?: string;
     errorClass?: string;
+    generation?: GenerationRunMetadata;
   } = {},
 ) {
   const operations = payload?.operations;
+  const generation = operations?.generation ?? options.generation;
+  const usage = generation?.usageMetadata;
+  const metadata =
+    usage?.totalTokenCount !== undefined
+      ? { totalTokens: usage.totalTokenCount }
+      : undefined;
+
   await session.finalize({
     assistantMessage: payload?.content,
     outcome,
-    selectedModel: operations?.generation?.selectedModel ?? payload?.cachedModel,
-    attemptCount: operations?.generation?.attemptCount ?? 0,
+    selectedModel: generation?.selectedModel ?? payload?.cachedModel,
+    attemptCount: generation?.attemptCount ?? 0,
+    inputTokens: usage?.promptTokenCount,
+    outputTokens: usage?.candidatesTokenCount,
     validationStatus: options.validationStatus ?? operations?.grounding.outcome ?? "pass",
     validationReasons: options.validationReasons ?? operations?.grounding.reasonCodes ?? [],
     retrievedRecordIds: operations?.retrievedRecordIds ?? (payload ? payloadRecordIds(payload) : []),
     cacheState: options.cacheState,
     errorClass: options.errorClass,
+    ...(metadata ? { metadata } : {}),
   });
 }
 
 function classifyChatError(error: unknown) {
+  if (error instanceof GroundingValidationError) return "validation_error";
   if (error instanceof IncompleteChatGenerationError) return "provider_incomplete";
-  if (getProviderErrorStatus(error) === 429) return "provider_quota";
+  const status = getProviderErrorStatus(error);
+  if (status === 429) return "provider_quota";
+  if (status === 504 || status === 408) return "provider_timeout";
+  if (status === 502 || status === 503) return "provider_unavailable";
+  if (status === 500) return "provider_error";
   const message = error instanceof Error ? error.message.toLowerCase() : "";
   if (message.includes("grounding") || message.includes("validation")) return "validation_error";
-  if (message.includes("timeout") || message.includes("etimedout")) return "provider_timeout";
+  if (message.includes("timeout") || message.includes("timed out") || message.includes("etimedout")) {
+    return "provider_timeout";
+  }
   if (message.includes("429") || message.includes("quota")) return "provider_quota";
   if (message.includes("rate limit")) return "provider_rate_limit";
-  if (message.includes("network") || message.includes("unavailable") || message.includes("econnrefused")) {
+  if (
+    message.includes("network") ||
+    message.includes("unavailable") ||
+    message.includes("overloaded") ||
+    message.includes("bad gateway") ||
+    message.includes("econnrefused") ||
+    message.includes("econnreset") ||
+    message.includes("fetch failed")
+  ) {
     return "provider_unavailable";
   }
   return "provider_error";
 }
 
-function createSseResponse(start: (controller: ReadableStreamDefaultController<Uint8Array>) => Promise<void> | void) {
-  const readable = new ReadableStream({
+type ChatFailureDecision =
+  | { kind: "validation_failed"; errorClass: string }
+  | { kind: "static_fallback"; errorClass: string }
+  | { kind: "error"; errorClass: string; userMessage: string; statusCode: number };
+
+function classifyChatFailure(error: unknown): ChatFailureDecision {
+  const errorClass = classifyChatError(error);
+  if (error instanceof GroundingValidationError) {
+    return { kind: "validation_failed", errorClass: "validation_error" };
+  }
+  if (shouldFallbackForChatError(error)) {
+    return { kind: "static_fallback", errorClass };
+  }
+
+  const errorMessage = error instanceof Error ? error.message : "Unknown error";
+  let userMessage = "Sorry, I encountered an error. Please try again.";
+  let statusCode = 500;
+
+  if (errorMessage.includes("429") || errorMessage.includes("quota") || errorMessage.includes("Too Many Requests")) {
+    userMessage = "I'm currently experiencing high traffic. Please wait a moment and try again.";
+    statusCode = 429;
+  } else if (errorMessage.includes("rate limit") || errorMessage.includes("Max retries")) {
+    userMessage = "Too many requests right now. Please try again in a few seconds.";
+    statusCode = 429;
+  } else if (errorMessage.includes("timeout") || errorMessage.includes("ETIMEDOUT")) {
+    userMessage = "The request timed out. Please try again.";
+    statusCode = 504;
+  } else if (errorMessage.includes("network") || errorMessage.includes("ECONNREFUSED")) {
+    userMessage = "Network connection issue. Please check your connection and try again.";
+    statusCode = 503;
+  }
+
+  return { kind: "error", errorClass, userMessage, statusCode };
+}
+
+type SseStreamState = { closed: boolean; signal?: AbortSignal };
+const sseStreamStates = new WeakMap<ReadableStreamDefaultController<Uint8Array>, SseStreamState>();
+
+function createSseResponse(
+  start: (controller: ReadableStreamDefaultController<Uint8Array>) => Promise<void> | void,
+  signal?: AbortSignal,
+) {
+  const state: SseStreamState = { closed: false, signal };
+  const readable = new ReadableStream<Uint8Array>({
     async start(controller) {
+      sseStreamStates.set(controller, state);
       await start(controller);
+    },
+    cancel() {
+      state.closed = true;
     },
   });
 
@@ -157,16 +261,35 @@ function createSseResponse(start: (controller: ReadableStreamDefaultController<U
   });
 }
 
-function enqueueSse(controller: ReadableStreamDefaultController<Uint8Array>, data: unknown) {
-  controller.enqueue(encoder.encode(`data: ${JSON.stringify(data)}\n\n`));
+function enqueueSse(
+  controller: ReadableStreamDefaultController<Uint8Array>,
+  data: unknown,
+  signal?: AbortSignal,
+): boolean {
+  const state = sseStreamStates.get(controller);
+  if (state?.closed || state?.signal?.aborted || signal?.aborted) return false;
+  try {
+    controller.enqueue(encoder.encode(`data: ${JSON.stringify(data)}\n\n`));
+    return true;
+  } catch {
+    if (state) state.closed = true;
+    return false;
+  }
 }
 
 function closeSse(controller: ReadableStreamDefaultController<Uint8Array>) {
+  const state = sseStreamStates.get(controller);
+  if (state?.closed || state?.signal?.aborted) {
+    if (state) state.closed = true;
+    return;
+  }
   try {
     controller.enqueue(encoder.encode("data: [DONE]\n\n"));
     controller.close();
   } catch {
     // A disconnected client may already have canceled the stream.
+  } finally {
+    if (state) state.closed = true;
   }
 }
 
@@ -260,6 +383,7 @@ async function resolveEventMatches(
       title: current.title,
       startTime: current.startTime,
       endTime: current.endTime,
+      ...(current.locationId ? { locationId: current.locationId } : {}),
       locationText: current.locationText ?? undefined,
       category: current.category,
     }];
@@ -271,13 +395,19 @@ async function resolveBoardingHouseMatches(
 ): Promise<BoardingHouseMatch[]> {
   if (!boardingHouses?.length) return [];
 
-  const ids = new Set(boardingHouses.map((listing) => listing.listingId));
   const { data } = await getBoardingHousesForChatCached();
   if (!data) return [];
 
-  return data
-    .filter((listing) => ids.has(listing.id))
-    .map((listing) => ({
+  const byId = new Map(data.map((listing) => [listing.id, listing]));
+  const seen = new Set<string>();
+  const resolved: BoardingHouseMatch[] = [];
+
+  for (const ref of boardingHouses) {
+    if (seen.has(ref.listingId)) continue;
+    const listing = byId.get(ref.listingId);
+    if (!listing) continue;
+    seen.add(ref.listingId);
+    resolved.push({
       listingId: listing.id,
       name: listing.name,
       slug: listing.slug,
@@ -285,25 +415,85 @@ async function resolveBoardingHouseMatches(
       priceMax: listing.priceMax,
       availableSlots: listing.availableSlots,
       walkingMinutesToCampusGate: listing.walkingMinutesToCampusGate,
-    }));
+    });
+  }
+
+  return resolved;
+}
+
+function deriveContextualFollowUps(input: {
+  facilities?: readonly FacilityMatch[];
+  events?: readonly EventMatch[];
+  boardingHouses?: readonly BoardingHouseMatch[];
+}): string[] {
+  const suggestions: string[] = [];
+  const primaryFacility = input.facilities?.[0]?.facility;
+  const secondFacility = input.facilities?.[1]?.facility;
+  const primaryEvent = input.events?.[0];
+  const primaryBoarding = input.boardingHouses?.[0];
+  const secondBoarding = input.boardingHouses?.[1];
+
+  if (primaryFacility?.name) {
+    suggestions.push(`How do I walk to ${primaryFacility.name}?`);
+    if (secondFacility?.name && secondFacility.name !== primaryFacility.name) {
+      suggestions.push(`How do I get from ${primaryFacility.name} to ${secondFacility.name}?`);
+    } else {
+      suggestions.push(`Are there comfort rooms or food stalls near ${primaryFacility.name}?`);
+    }
+  }
+
+  if (primaryEvent) {
+    if (primaryEvent.locationText) {
+      suggestions.push(`Where is ${primaryEvent.locationText}?`);
+    }
+    suggestions.push("What other campus events are coming up this week?");
+  }
+
+  if (primaryBoarding?.name) {
+    suggestions.push(`How far is ${primaryBoarding.name} from the VSU Main Gate?`);
+    if (secondBoarding?.name && secondBoarding.name !== primaryBoarding.name) {
+      suggestions.push(`Compare ${primaryBoarding.name} and ${secondBoarding.name}`);
+    } else {
+      suggestions.push("Show more boarding houses near VSU campus");
+    }
+  }
+
+  if (suggestions.length === 0) {
+    suggestions.push(
+      "Where is the Registrar's Office?",
+      "What campus events are coming up this week?",
+      "Boarding houses under ₱3,000?",
+    );
+  }
+
+  return normalizeFollowUps(undefined, suggestions).followUps ?? [];
 }
 
 async function buildCachedFinalPayload(cacheHit: ChatAnswerCacheHit, requestTime: Date): Promise<FinalChatPayload> {
   const facilities = await resolveFacilityMatches(cacheHit.facilities);
   const boardingHouses = await resolveBoardingHouseMatches(cacheHit.boardingHouses);
   const events = await resolveEventMatches(cacheHit.events, requestTime);
+  const storedFollowUps = normalizeFollowUps(cacheHit.followUp, cacheHit.followUps);
+  const followUpFields = storedFollowUps.followUps?.length
+    ? storedFollowUps
+    : normalizeFollowUps(
+        undefined,
+        deriveContextualFollowUps({ facilities, events, boardingHouses }),
+      );
 
   return {
     content: cacheHit.content,
     facilities: facilities.length > 0 ? facilities : undefined,
     events: events.length > 0 ? events : undefined,
     boardingHouses: boardingHouses.length > 0 ? boardingHouses : undefined,
+    ...followUpFields,
     cacheRefs: {
       facilities: cacheHit.facilities,
       events: cacheHit.events,
       boardingHouses: cacheHit.boardingHouses,
     },
     cachedModel: cacheHit.model,
+    requestTime,
   };
 }
 
@@ -321,18 +511,21 @@ async function buildFinalChatPayload(
   const matches = await resolveFacilityMatches(result.facilities);
   const eventMatches = await resolveEventMatches(result.events, requestTime);
   const boardingHouseMatches = await resolveBoardingHouseMatches(result.boardingHouses);
+  const followUpFields = normalizeFollowUps(result.followUp, result.followUps);
 
   return {
     content: result.response,
     facilities: matches.length > 0 ? matches : undefined,
     events: eventMatches.length > 0 ? eventMatches : undefined,
     boardingHouses: boardingHouseMatches.length > 0 ? boardingHouseMatches : undefined,
+    ...followUpFields,
     cacheRefs: {
       facilities: result.facilities,
       events: result.events,
       boardingHouses: result.boardingHouses,
     },
     operations,
+    requestTime,
   };
 }
 
@@ -362,14 +555,21 @@ async function cacheSuccessfulFinalPayload(
   question: string,
   payload: FinalChatPayload
 ) {
-  await upsertCachedChatAnswer(questionHash, {
-    question,
-    content: payload.content,
-    facilities: payload.cacheRefs?.facilities,
-    events: payload.cacheRefs?.events,
-    boardingHouses: payload.cacheRefs?.boardingHouses,
-    model: payload.operations?.generation?.selectedModel ?? CHAT_MODEL_ID,
-  });
+  if (payload.operations && payload.operations.grounding.outcome !== "pass") {
+    return;
+  }
+  await upsertCachedChatAnswer(
+    questionHash,
+    {
+      question,
+      content: payload.content,
+      facilities: payload.cacheRefs?.facilities,
+      events: payload.cacheRefs?.events,
+      boardingHouses: payload.cacheRefs?.boardingHouses,
+      model: payload.operations?.generation?.selectedModel ?? CHAT_MODEL_ID,
+    },
+    payload.requestTime ?? new Date(),
+  );
 }
 
 export async function POST(request: Request) {
@@ -379,11 +579,12 @@ export async function POST(request: Request) {
 
   try {
     const parsed = await parseChatRequest(request);
+    const injectionSignals = detectPromptInjectionSignals(parsed.data.message);
     const session = createChatTurnSession({
       conversationId: parsed.data.conversationId,
       requestId: request.headers.get("x-request-id"),
       userMessage: parsed.data.message,
-      injectionSignals: detectPromptInjectionSignals(parsed.data.message),
+      injectionSignals,
     });
     turnSession = session;
     const rateLimit = await consumeDurableChatRateLimit({
@@ -424,20 +625,16 @@ export async function POST(request: Request) {
       if (streaming) {
         return createSseResponse((controller) => {
           enqueueSse(controller, { type: "chunk", content: payload.content });
-          enqueueSse(controller, {
-            type: "final",
-            content: payload.content,
-            facilities: payload.facilities,
-            turnId: payload.turnId,
-            feedbackToken: payload.feedbackToken,
-            requestId: payload.requestId,
-          });
+          enqueueSse(controller, { type: "final", ...clientPayload(payload) });
           closeSse(controller);
-        });
+        }, request.signal);
       }
       return NextResponse.json(clientPayload(payload), { headers: { "Cache-Control": "no-store" } });
     }
-    const contextFreeQuestion = isContextFreeQuestion(context) && isChatAnswerCacheEligible(message);
+    const contextFreeQuestion =
+      injectionSignals.length === 0 &&
+      isContextFreeQuestion(context) &&
+      isChatAnswerCacheEligible(message);
     const questionHash = contextFreeQuestion ? getChatQuestionHash(message, AI_RELEASE_ID, requestTime) : "";
     const cacheHit = contextFreeQuestion ? await getCachedChatAnswer(questionHash) : null;
 
@@ -449,18 +646,9 @@ export async function POST(request: Request) {
       if (streaming) {
         return createSseResponse((controller) => {
           enqueueSse(controller, { type: "chunk", content: payload.content });
-          enqueueSse(controller, {
-            type: "final",
-            content: payload.content,
-            facilities: payload.facilities,
-            events: payload.events,
-            boardingHouses: payload.boardingHouses,
-            turnId: payload.turnId,
-            feedbackToken: payload.feedbackToken,
-            requestId: payload.requestId,
-          });
+          enqueueSse(controller, { type: "final", ...clientPayload(payload) });
           closeSse(controller);
-        });
+        }, request.signal);
       }
 
       return NextResponse.json(clientPayload(payload), { headers: { "Cache-Control": "no-store" } });
@@ -478,16 +666,7 @@ export async function POST(request: Request) {
 
           session.markFirstToken();
           enqueueSse(controller, { type: "chunk", content: payload.content });
-          enqueueSse(controller, {
-            type: "final",
-            content: payload.content,
-            facilities: payload.facilities,
-            events: payload.events,
-            boardingHouses: payload.boardingHouses,
-            turnId: payload.turnId,
-            feedbackToken: payload.feedbackToken,
-            requestId: payload.requestId,
-          });
+          enqueueSse(controller, { type: "final", ...clientPayload(payload) });
           finalSent = true;
           await finalizeTurn(session, payload, "live", { cacheState: "miss" });
           if (contextFreeQuestion) {
@@ -495,46 +674,71 @@ export async function POST(request: Request) {
           }
         } catch (error) {
           if (finalSent) return;
+          const failedGeneration = getGenerationErrorMetadata(error);
           if (request.signal.aborted) {
             await finalizeTurn(session, undefined, "error", {
               validationStatus: "warn",
               validationReasons: ["request_aborted"],
               cacheState: "miss",
               errorClass: "request_aborted",
+              generation: failedGeneration,
             });
             return;
           }
 
-          const fallback = await buildStaticFallbackPayload(message);
-          const payload = attachTurnCredential(fallback, session);
-          if (error instanceof GroundingValidationError) {
-            payload.operations = error.operations;
+          const decision = classifyChatFailure(error);
+          if (decision.kind !== "error") {
+            const fallback = await buildStaticFallbackPayload(message);
+            const payload = attachTurnCredential(fallback, session);
+            if (error instanceof GroundingValidationError) {
+              payload.operations = error.operations;
+            }
+            session.markFirstToken();
+            enqueueSse(controller, { type: "chunk", content: payload.content });
+            enqueueSse(controller, { type: "final", ...clientPayload(payload) });
+            const isValidationFailed = decision.kind === "validation_failed";
+            if (isValidationFailed) {
+              await finalizeTurn(session, payload, "validation_failed", {
+                cacheState: "miss",
+                errorClass: decision.errorClass,
+                generation: failedGeneration,
+              });
+            } else {
+              await finalizeTurn(session, payload, "static_fallback", {
+                validationStatus: "warn",
+                validationReasons: ["provider_fallback"],
+                cacheState: "miss",
+                errorClass: decision.errorClass,
+                generation: failedGeneration,
+              });
+            }
+            await notifyChatOpsAlert({
+              outcome: isValidationFailed ? "validation_failed" : "static_fallback",
+              errorClass: decision.errorClass,
+              releaseId: AI_RELEASE_ID,
+              requestId: session.identity.requestId,
+            });
+            return;
           }
-          session.markFirstToken();
-          enqueueSse(controller, { type: "chunk", content: payload.content });
-          enqueueSse(controller, { type: "final", ...clientPayload(payload) });
-          const errorClass = classifyChatError(error);
-          const fallbackOutcome = error instanceof GroundingValidationError
-            ? "validation_failed"
-            : "static_fallback";
-          await finalizeTurn(session, payload, fallbackOutcome, {
-            validationStatus: error instanceof GroundingValidationError ? undefined : "warn",
-            validationReasons: error instanceof GroundingValidationError
-              ? undefined
-              : ["provider_fallback"],
+
+          enqueueSse(controller, { type: "error", error: decision.userMessage });
+          await finalizeTurn(session, undefined, "error", {
+            validationStatus: "fail",
+            validationReasons: ["request_failed"],
             cacheState: "miss",
-            errorClass,
+            errorClass: decision.errorClass,
+            generation: failedGeneration,
           });
           await notifyChatOpsAlert({
-            outcome: fallbackOutcome,
-            errorClass,
+            outcome: "error",
+            errorClass: decision.errorClass,
             releaseId: AI_RELEASE_ID,
             requestId: session.identity.requestId,
           });
         } finally {
           closeSse(controller);
         }
-      });
+      }, request.signal);
     }
 
     const generatedPayload = await buildFinalChatPayload(message, context, requestTime, request.signal);
@@ -577,29 +781,47 @@ export async function POST(request: Request) {
       );
     }
 
+    const failedGeneration = getGenerationErrorMetadata(error);
+    if (request.signal.aborted) {
+      if (turnSession) {
+        await finalizeTurn(turnSession, undefined, "error", {
+          validationStatus: "warn",
+          validationReasons: ["request_aborted"],
+          cacheState: "miss",
+          errorClass: "request_aborted",
+          generation: failedGeneration,
+        });
+      }
+      return new Response(null, { status: 499, headers: { "Cache-Control": "no-store" } });
+    }
+
     console.error("Chat API request failed");
 
-    const errorMessage = error instanceof Error ? error.message : "Unknown error";
-    if (
-      error instanceof IncompleteChatGenerationError ||
-      getProviderErrorStatus(error) === 429 ||
-      shouldUseChatFallback(errorMessage)
-    ) {
+    const decision = classifyChatFailure(error);
+    if (decision.kind === "static_fallback" || decision.kind === "validation_failed") {
       const fallbackPayload = turnSession
         ? attachTurnCredential(await buildStaticFallbackPayload(fallbackQuery), turnSession)
         : await buildStaticFallbackPayload(fallbackQuery);
+      if (error instanceof GroundingValidationError) {
+        fallbackPayload.operations = error.operations;
+      }
       if (turnSession) {
         turnSession.markFirstToken();
-        const errorClass = classifyChatError(error);
-        await finalizeTurn(turnSession, fallbackPayload, "static_fallback", {
-          validationStatus: "warn",
-          validationReasons: ["provider_fallback"],
+        const fallbackOutcome = decision.kind === "validation_failed"
+          ? "validation_failed"
+          : "static_fallback";
+        await finalizeTurn(turnSession, fallbackPayload, fallbackOutcome, {
+          validationStatus: decision.kind === "validation_failed" ? undefined : "warn",
+          validationReasons: decision.kind === "validation_failed"
+            ? undefined
+            : ["provider_fallback"],
           cacheState: "miss",
-          errorClass,
+          errorClass: decision.errorClass,
+          generation: failedGeneration,
         });
         await notifyChatOpsAlert({
-          outcome: "static_fallback",
-          errorClass,
+          outcome: fallbackOutcome,
+          errorClass: decision.errorClass,
           releaseId: AI_RELEASE_ID,
           requestId: turnSession.identity.requestId,
         });
@@ -607,42 +829,25 @@ export async function POST(request: Request) {
       return NextResponse.json(clientPayload(fallbackPayload), { headers: { "Cache-Control": "no-store" } });
     }
 
-    let userMessage = "Sorry, I encountered an error. Please try again.";
-    let statusCode = 500;
-
-    if (errorMessage.includes("429") || errorMessage.includes("quota") || errorMessage.includes("Too Many Requests")) {
-      userMessage = "I'm currently experiencing high traffic. Please wait a moment and try again.";
-      statusCode = 429;
-    } else if (errorMessage.includes("rate limit") || errorMessage.includes("Max retries")) {
-      userMessage = "Too many requests right now. Please try again in a few seconds.";
-      statusCode = 429;
-    } else if (errorMessage.includes("timeout") || errorMessage.includes("ETIMEDOUT")) {
-      userMessage = "The request timed out. Please try again.";
-      statusCode = 504;
-    } else if (errorMessage.includes("network") || errorMessage.includes("ECONNREFUSED")) {
-      userMessage = "Network connection issue. Please check your connection and try again.";
-      statusCode = 503;
-    }
-
     if (turnSession) {
-      const errorClass = classifyChatError(error);
       await finalizeTurn(turnSession, undefined, "error", {
         validationStatus: "fail",
         validationReasons: ["request_failed"],
         cacheState: "miss",
-        errorClass,
+        errorClass: decision.errorClass,
+        generation: failedGeneration,
       });
       await notifyChatOpsAlert({
         outcome: "error",
-        errorClass,
+        errorClass: decision.errorClass,
         releaseId: AI_RELEASE_ID,
         requestId: turnSession.identity.requestId,
       });
     }
 
     return NextResponse.json(
-      { error: userMessage },
-      { status: statusCode, headers: { "Cache-Control": "no-store" } }
+      { error: decision.userMessage },
+      { status: decision.statusCode, headers: { "Cache-Control": "no-store" } }
     );
   }
 }

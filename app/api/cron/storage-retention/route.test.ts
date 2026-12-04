@@ -18,6 +18,9 @@ let chatOpsDeleted = {
   turns_deleted: 3,
   alert_claims_deleted: 5,
 };
+let rateLimitCleanupCalls = 0;
+let rateLimitCleanupError: Error | null = null;
+let rateLimitBucketsDeleted: unknown = 14;
 
 mock.module("@/lib/storage/pending-uploads", {
   namedExports: {
@@ -53,13 +56,21 @@ mock.module("@/lib/supabase/server-client", {
   namedExports: {
     getSupabaseServiceRoleClient() {
       return {
-        async rpc(name: string, args: { p_batch_size: number }) {
-          assert.equal(name, "purge_ai_chat_ops");
-          assert.deepEqual(args, { p_batch_size: 5_000 });
-          chatOpsCalls += 1;
-          return chatOpsError
-            ? { data: null, error: chatOpsError }
-            : { data: [chatOpsDeleted], error: null };
+        async rpc(name: string, args?: { p_batch_size: number }) {
+          if (name === "purge_ai_chat_ops") {
+            assert.deepEqual(args, { p_batch_size: 5_000 });
+            chatOpsCalls += 1;
+            return chatOpsError
+              ? { data: null, error: chatOpsError }
+              : { data: [chatOpsDeleted], error: null };
+          }
+          if (name === "cleanup_security_rate_limit_buckets") {
+            rateLimitCleanupCalls += 1;
+            return rateLimitCleanupError
+              ? { data: null, error: rateLimitCleanupError }
+              : { data: rateLimitBucketsDeleted, error: null };
+          }
+          throw new Error(`Unexpected RPC ${name}`);
         },
       };
     },
@@ -92,6 +103,9 @@ function reset() {
     turns_deleted: 3,
     alert_claims_deleted: 5,
   };
+  rateLimitCleanupCalls = 0;
+  rateLimitCleanupError = null;
+  rateLimitBucketsDeleted = 14;
 }
 
 test.beforeEach(reset);
@@ -106,6 +120,7 @@ test("fails closed without CRON_SECRET", async () => {
   assert.equal(proofCleanupCalls, 0);
   assert.equal(verificationCleanupCalls, 0);
   assert.equal(chatOpsCalls, 0);
+  assert.equal(rateLimitCleanupCalls, 0);
 });
 
 test("requires the exact bearer authorization value", async () => {
@@ -118,6 +133,7 @@ test("requires the exact bearer authorization value", async () => {
   assert.equal(proofCleanupCalls, 0);
   assert.equal(verificationCleanupCalls, 0);
   assert.equal(chatOpsCalls, 0);
+  assert.equal(rateLimitCleanupCalls, 0);
 });
 
 test("runs bounded reclamation for an authorized cron request without caching", async () => {
@@ -134,11 +150,15 @@ test("runs bounded reclamation for an authorized cron request without caching", 
       turnsDeleted: 3,
       alertClaimsDeleted: 5,
     },
+    rateLimitBuckets: {
+      deleted: 14,
+    },
   });
   assert.equal(cleanupCalls, 1);
   assert.equal(proofCleanupCalls, 1);
   assert.equal(verificationCleanupCalls, 1);
   assert.equal(chatOpsCalls, 1);
+  assert.equal(rateLimitCleanupCalls, 1);
 });
 
 test("caps the reported chat-ops deletion count", async () => {
@@ -165,6 +185,18 @@ test("keeps chat-ops retention failures generic", async () => {
   const body = await response.json();
   assert.deepEqual(body, { error: "Unable to reclaim storage." });
   assert.equal(JSON.stringify(body).includes("private transcript"), false);
+});
+
+test("keeps rate-limit bucket retention failures generic", async () => {
+  rateLimitCleanupError = new Error("private rate-limit table detail");
+  const { GET } = await routeModule;
+  const response = await GET(request("Bearer test-cron-secret"));
+  assert.equal(response.status, 500);
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  const body = await response.json();
+  assert.deepEqual(body, { error: "Unable to reclaim storage." });
+  assert.equal(JSON.stringify(body).includes("rate-limit table"), false);
+  assert.equal(rateLimitCleanupCalls, 1);
 });
 
 test("returns a generic no-cache error when cleanup fails", async () => {

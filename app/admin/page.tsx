@@ -6,6 +6,7 @@ import { StatsCards } from '@/components/admin/stats-cards';
 import { getAdminStats, getRecentSubmissions } from '@/lib/admin/dashboard';
 import { EventsOverviewCard } from "@/components/admin/events-overview-card";
 import { getEvents } from "@/lib/actions/events";
+import { requireAdminSession } from "@/lib/auth/server";
 
 export const dynamic = 'force-dynamic';
 
@@ -15,14 +16,12 @@ export const metadata: Metadata = {
 };
 
 export default async function AdminDashboard() {
-  const now = new Date();
-  const inSevenDays = new Date(now);
-  inSevenDays.setDate(inSevenDays.getDate() + 7);
+  await requireAdminSession();
 
   const [stats, submissions, eventsResult] = await Promise.all([
     getAdminStats(),
     getRecentSubmissions(10),
-    getEvents({ startDate: now, endDate: inSevenDays }),
+    getEvents({ timeframe: "upcoming" }),
   ]);
 
   const events = eventsResult.data || [];
