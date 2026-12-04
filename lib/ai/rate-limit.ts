@@ -185,6 +185,7 @@ export async function consumeDurableChatFeedbackRateLimit({
 
 const RATE_LIMITED_AUDIT_MAX_ENTRIES = 512;
 const RATE_LIMITED_AUDIT_MIN_COOLDOWN_MS = 60 * 1000;
+const RATE_LIMITED_AUDIT_MAX_COOLDOWN_MS = DAY_WINDOW_MS;
 
 export class RateLimitedTurnAuditGate {
   private readonly now: () => number;
@@ -193,7 +194,10 @@ export class RateLimitedTurnAuditGate {
 
   constructor(options?: { now?: () => number; maxEntries?: number }) {
     this.now = options?.now ?? Date.now;
-    this.maxEntries = options?.maxEntries ?? RATE_LIMITED_AUDIT_MAX_ENTRIES;
+    this.maxEntries = Math.max(
+      1,
+      Math.floor(options?.maxEntries ?? RATE_LIMITED_AUDIT_MAX_ENTRIES),
+    );
   }
 
   shouldRecord(subject: string, retryAfterSeconds: number): boolean {
@@ -203,6 +207,10 @@ export class RateLimitedTurnAuditGate {
     if (allowedAt !== undefined && now < allowedAt) {
       return false;
     }
+    if (allowedAt !== undefined) {
+      // Delete before re-inserting so refreshed subjects move to the newest tail.
+      this.nextAllowedAt.delete(key);
+    }
 
     if (this.nextAllowedAt.size >= this.maxEntries) {
       for (const [entryKey, expiresAt] of this.nextAllowedAt) {
@@ -210,17 +218,19 @@ export class RateLimitedTurnAuditGate {
           this.nextAllowedAt.delete(entryKey);
         }
       }
-      if (this.nextAllowedAt.size >= this.maxEntries) {
+      while (this.nextAllowedAt.size >= this.maxEntries) {
         const oldestKey = this.nextAllowedAt.keys().next().value;
-        if (oldestKey !== undefined) {
-          this.nextAllowedAt.delete(oldestKey);
-        }
+        if (oldestKey === undefined) break;
+        this.nextAllowedAt.delete(oldestKey);
       }
     }
 
-    const cooldownMs = Math.max(
-      RATE_LIMITED_AUDIT_MIN_COOLDOWN_MS,
-      Math.max(0, Math.floor(retryAfterSeconds)) * 1000,
+    const safeRetrySeconds = Number.isFinite(retryAfterSeconds)
+      ? Math.max(0, Math.floor(retryAfterSeconds))
+      : 0;
+    const cooldownMs = Math.min(
+      RATE_LIMITED_AUDIT_MAX_COOLDOWN_MS,
+      Math.max(RATE_LIMITED_AUDIT_MIN_COOLDOWN_MS, safeRetrySeconds * 1000),
     );
     this.nextAllowedAt.set(key, now + cooldownMs);
     return true;

@@ -46,6 +46,7 @@ export function useScheduleSync(input: {
   const [initializationRetry, setInitializationRetry] = useState(0);
   const runtime = useRef<ScheduleSyncRuntimeController | undefined>(undefined);
   const generationRef = useRef(0);
+  const drainGenerationRef = useRef(0);
   const reviewGeneration = useRef(0);
   const scopeRef = useRef(input.scope);
   const stateRef = useRef(state);
@@ -81,6 +82,7 @@ export function useScheduleSync(input: {
     setInitializationError("");
     let alive = true;
     const generation = ++generationRef.current;
+    const initDrainGeneration = drainGenerationRef.current;
     const accountId =
       input.scope === GUEST_SCHEDULE_SCOPE ? undefined : input.scope.slice(5);
     void (async () => {
@@ -104,7 +106,7 @@ export function useScheduleSync(input: {
               })),
           ])
         : [{ ok: true as const, value: undefined }, 0, { conflicts: 0, quarantined: 0 }] as const;
-      if (!alive) return;
+      if (!alive || drainGenerationRef.current !== initDrainGeneration) return;
       const syncState = syncStateResult.ok ? syncStateResult.value : undefined;
       dispatch({
         type: "AUTH_CHANGED",
@@ -237,7 +239,7 @@ export function useScheduleSync(input: {
         eventTarget: window,
         documentTarget: document,
       });
-      if (!alive) {
+      if (!alive || drainGenerationRef.current !== initDrainGeneration) {
         next.dispose();
         return;
       }
@@ -265,6 +267,22 @@ export function useScheduleSync(input: {
     initializationRetry,
   ]);
 
+  const triggerRuntimeSync = useCallback((mode: "requestSync" | "syncNow") => {
+    const current = runtime.current;
+    if (current?.isDisposed()) {
+      if (current.hasActiveRuns()) return;
+      runtime.current = undefined;
+      setInitializationRetry((value) => value + 1);
+      return;
+    }
+    if (current) {
+      if (mode === "syncNow") current.syncNow();
+      else current.requestSync();
+    } else if (mode === "syncNow") {
+      setInitializationRetry((value) => value + 1);
+    }
+  }, []);
+
   const requestSync = useCallback((scope: ScheduleScope) => {
     if (scope === input.scope && scope !== GUEST_SCHEDULE_SCOPE) {
       const generation = generationRef.current;
@@ -290,44 +308,23 @@ export function useScheduleSync(input: {
         .catch(() => {
           // Keep the last visible pending count when local outbox read fails.
         });
-      const current = runtime.current;
-      if (current?.isDisposed() && !current.hasActiveRuns()) {
-        runtime.current = undefined;
-        setInitializationRetry((value) => value + 1);
-      } else {
-        current?.requestSync();
-      }
+      triggerRuntimeSync("requestSync");
     }
-  }, [input.scope]);
+  }, [input.scope, triggerRuntimeSync]);
   const stopAndDrain = useCallback(async (scope: ScheduleScope) => {
     if (scope !== input.scope || scope === GUEST_SCHEDULE_SCOPE) {
       throw new Error("Schedule sync scope changed.");
     }
+    drainGenerationRef.current += 1;
     const active = runtime.current;
     if (active) {
-      try {
-        await active.stopAndDrain();
-        if (runtime.current === active) runtime.current = undefined;
-      } catch (error) {
-        if (runtime.current === active && !active.hasActiveRuns()) {
-          runtime.current = undefined;
-          setInitializationRetry((value) => value + 1);
-        }
-        throw error;
-      }
+      await active.stopAndDrain();
+      if (runtime.current === active) runtime.current = undefined;
     }
   }, [input.scope]);
   const syncNow = useCallback(() => {
-    const current = runtime.current;
-    if (current && !(current.isDisposed() && !current.hasActiveRuns())) {
-      current.syncNow();
-    } else {
-      if (current && !current.hasActiveRuns()) {
-        runtime.current = undefined;
-      }
-      setInitializationRetry((value) => value + 1);
-    }
-  }, []);
+    triggerRuntimeSync("syncNow");
+  }, [triggerRuntimeSync]);
   const openReview = useCallback(() => {
     const generation = generationRef.current;
     const scope = input.scope;
@@ -427,7 +424,7 @@ export function useScheduleSync(input: {
         }
         if (isStale) return "stale-review";
       }
-      runtime.current?.requestSync();
+      triggerRuntimeSync("requestSync");
       return "resolved";
     } catch {
       if (
@@ -441,7 +438,7 @@ export function useScheduleSync(input: {
         scopeRef.current === scope
       ) setReviewBusy(false);
     }
-  }, [input.scope, review]);
+  }, [input.scope, review, triggerRuntimeSync]);
 
   const baseStatus = scheduleSyncStatus(state);
   const status =

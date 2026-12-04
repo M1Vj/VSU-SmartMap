@@ -165,9 +165,9 @@ test("consumeDurableChatFeedbackRateLimit uses one fixed bounded scope", async (
   }]);
 });
 
-test("RateLimitedTurnAuditGate throttles repeated 429 audit writes and stays bounded", () => {
+test("RateLimitedTurnAuditGate throttles repeated 429 audit writes, bounds cooldowns, and preserves LRU eviction order", () => {
   let now = 1_000_000;
-  const gate = new RateLimitedTurnAuditGate({ now: () => now, maxEntries: 2 });
+  const gate = new RateLimitedTurnAuditGate({ now: () => now, maxEntries: 3 });
 
   assert.equal(gate.shouldRecord("203.0.113.10", 30), true);
   assert.equal(gate.shouldRecord("203.0.113.10", 30), false);
@@ -178,7 +178,23 @@ test("RateLimitedTurnAuditGate throttles repeated 429 audit writes and stays bou
   now += 1;
   assert.equal(gate.shouldRecord("203.0.113.10", 30), true);
 
-  assert.equal(gate.shouldRecord("203.0.113.11", 120), true);
-  assert.equal(gate.shouldRecord("203.0.113.12", 120), true);
-  assert.equal(gate.shouldRecord("203.0.113.10", 120), true);
+  // Non-finite retryAfterSeconds falls back to the 60s minimum cooldown safely.
+  assert.equal(gate.shouldRecord("203.0.113.90", Number.NaN), true);
+  assert.equal(gate.shouldRecord("203.0.113.90", Number.NaN), false);
+  assert.equal(gate.shouldRecord("203.0.113.91", Number.POSITIVE_INFINITY), true);
+  assert.equal(gate.shouldRecord("203.0.113.91", Number.POSITIVE_INFINITY), false);
+  now += 60_000;
+  assert.equal(gate.shouldRecord("203.0.113.91", 60), true);
+
+  // Refreshing an expired key moves it to the tail so FIFO eviction drops older entries first.
+  const orderGate = new RateLimitedTurnAuditGate({ now: () => now, maxEntries: 3 });
+  assert.equal(orderGate.shouldRecord("A", 60), true);
+  now += 30_000;
+  assert.equal(orderGate.shouldRecord("B", 120), true);
+  now += 31_000;
+  assert.equal(orderGate.shouldRecord("A", 120), true); // refreshes A to tail
+  assert.equal(orderGate.shouldRecord("C", 120), true);
+  assert.equal(orderGate.shouldRecord("D", 120), true); // evicts oldest active (B), keeps A
+  assert.equal(orderGate.shouldRecord("A", 120), false);
+  assert.equal(orderGate.shouldRecord("B", 120), true);
 });
