@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import test, { mock } from "node:test";
-import { act, createContext, createElement, useContext, type ReactNode } from "react";
+import { act, createContext, createElement, startTransition, Suspense, useContext, type ReactNode } from "react";
 
 import { accountScheduleScope } from "@/lib/schedule/scope";
 import { ScheduleValidationError } from "@/lib/schedule/validation";
@@ -17,6 +17,7 @@ const facilityData = {
   loading: false, error: null,
 };
 let scope = A;
+let bRenders = 0;
 function fixtureCourse(id: string, code: string, title: string): ScheduleCourse {
   return {
     id, code, title, color: "blue",
@@ -115,7 +116,7 @@ for (const [name, namedExports] of Object.entries({
   "./schedule-reconciliation-dialog": { ScheduleReconciliationDialog: hidden },
   "./schedule-ongoing-review-dialog": { ScheduleOngoingReviewDialog: hidden },
   "./use-schedule-account": {
-    useScheduleAccount: () => ({ scope, account: { kind: "authenticated" } }),
+    useScheduleAccount: () => { if (scope === B) bRenders++; return { scope, account: { kind: "authenticated" } }; },
   },
   "./use-schedule-reconciliation": { useScheduleReconciliation: () => ({}) },
   "./use-schedule-sync": { useScheduleSync: () => ({ requestSync: noop }) },
@@ -224,4 +225,42 @@ test("schedule save settlement affects only the current form", async (t) => {
       }
     });
   }
+
+  await t.test("uncommitted B does not suppress a completed A save", async () => {
+    scope = A;
+    saves = [];
+    feedback = [];
+    bRenders = 0;
+    const mount = document.getElementById("app");
+    assert(mount);
+    const root = createRoot(mount);
+    let suspended = 0;
+    const never = new Promise<never>(() => {});
+    function Pending({ show }: { show: boolean }) {
+      if (show) { suspended++; throw never; }
+      return null;
+    }
+    const render = (show: boolean) => root.render(createElement(
+      Suspense, { fallback: createElement("p", null, "Pending account") },
+      createElement(SchedulePageClient), createElement(Pending, { show }),
+    ));
+    try {
+      await act(async () => render(false));
+      await act(async () => click("Edit fixture course"));
+      await act(async () => click("Save course"));
+      assert.equal(saves.length, 1);
+      assert.equal(saves[0].scope, A);
+      scope = B;
+      await act(async () => { startTransition(() => render(true)); });
+      assert(suspended > 0 && bRenders > 0, "The B render was actually attempted and suspended");
+      assert.equal(document.body.textContent?.includes("Pending account"), false);
+      assert.equal(document.querySelector<HTMLInputElement>("#course-code")?.value, "CS101");
+      scope = A;
+      await act(async () => { saves[0].resolve(); });
+      assert.deepEqual(feedback, ["success"]);
+      assert.equal(document.getElementById("course-code"), null);
+    } finally {
+      await act(async () => root.unmount());
+    }
+  });
 });
