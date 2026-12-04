@@ -33,7 +33,7 @@ export default function GlobalError({
           tabIndex={-1}
           className="flex min-h-dvh flex-col items-center justify-center gap-4 px-4 text-center outline-none"
         >
-          <h2 className="text-2xl font-bold">Something went wrong!</h2>
+          <h1 className="text-2xl font-bold">Something went wrong!</h1>
           <Button onClick={() => reset()}>Try again</Button>
         </main>
       </body>
