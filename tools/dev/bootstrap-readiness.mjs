@@ -92,9 +92,10 @@ function redactKeyValuePairs(text) {
 
 /**
  * @param {string} text
+ * @param {{ truncated?: boolean; extraSecrets?: string[] }} [options]
  * @returns {string}
  */
-function redactSecrets(text) {
+function redactSecrets(text, { truncated = false, extraSecrets = [] } = {}) {
   const withoutUrlsAndAuth = text
     .replace(URL_USERINFO_PATTERN, (_match, scheme, userinfo, at) => {
       const colonIndex = userinfo.indexOf(":");
@@ -105,9 +106,39 @@ function redactSecrets(text) {
     })
     .replace(AUTH_SCHEME_PATTERN, "$1 [REDACTED]");
 
-  return redactKeyValuePairs(withoutUrlsAndAuth)
+  let redacted = redactKeyValuePairs(withoutUrlsAndAuth)
     .replace(JWT_PATTERN, "[REDACTED_JWT]")
     .replace(SUPABASE_KEY_PATTERN, "[REDACTED_KEY]");
+
+  if (truncated) {
+    redacted = redacted
+      .replace(/(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]*){0,2}$/, "[REDACTED_JWT]")
+      .replace(/(?<![A-Za-z0-9_-])sb_(?:secret|publishable)_[A-Za-z0-9_-]*$/, "[REDACTED_KEY]");
+  }
+
+  for (const rawSecret of extraSecrets) {
+    if (typeof rawSecret !== "string") {
+      continue;
+    }
+    const secret = rawSecret.trim();
+    if (secret.length < 8) {
+      continue;
+    }
+    if (redacted.includes(secret)) {
+      redacted = redacted.split(secret).join("[REDACTED_KEY]");
+    }
+    if (truncated) {
+      const maxPrefix = Math.min(secret.length - 1, redacted.length);
+      for (let len = maxPrefix; len >= 8; len -= 1) {
+        if (redacted.endsWith(secret.slice(0, len))) {
+          redacted = `${redacted.slice(0, redacted.length - len)}[REDACTED_KEY]`;
+          break;
+        }
+      }
+    }
+  }
+
+  return redacted;
 }
 
 /**
@@ -230,7 +261,7 @@ export function isRetryableSupabaseError(error) {
   const record = /** @type {Record<string, unknown>} */ (error);
   const status = getNumericStatus(record);
 
-  if (status !== null && status >= 400 && status < 500) {
+  if (status !== null && ((status >= 300 && status < 500) || status === 500)) {
     return false;
   }
 
@@ -371,6 +402,74 @@ export const DEFAULT_BOOTSTRAP_RETRY_OPTIONS = Object.freeze({
 });
 
 export const DEFAULT_AUTH_HEALTH_TIMEOUT_MS = 5_000;
+const MAX_HEALTH_ERROR_BODY_BYTES = 8_192;
+const MAX_HEALTH_ERROR_MESSAGE_CHARS = 512;
+
+/**
+ * Safely cancels a Response body stream so keep-alive sockets are not leaked.
+ * @param {Response} response
+ * @returns {Promise<void>}
+ */
+async function cancelResponseBody(response) {
+  if (typeof response.body?.cancel === "function") {
+    await response.body.cancel().catch(() => {});
+  }
+}
+
+/**
+ * Reads at most `maxBytes` from a Response body without unbounded memory growth.
+ * Falls back to `response.text()` for minimal Response mocks lacking a stream reader.
+ * @param {Response} response
+ * @param {number} [maxBytes]
+ * @returns {Promise<{ text: string; truncated: boolean }>}
+ */
+async function readBoundedResponseText(response, maxBytes = MAX_HEALTH_ERROR_BODY_BYTES) {
+  if (response.body && typeof response.body.getReader === "function") {
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let text = "";
+    let totalBytes = 0;
+    let truncated = false;
+
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) {
+          break;
+        }
+        if (!value || value.byteLength === 0) {
+          continue;
+        }
+        const remaining = maxBytes - totalBytes;
+        if (value.byteLength > remaining) {
+          if (remaining > 0) {
+            text += decoder.decode(value.subarray(0, remaining), { stream: false });
+          }
+          truncated = true;
+          break;
+        }
+        totalBytes += value.byteLength;
+        text += decoder.decode(value, { stream: true });
+      }
+      if (!truncated) {
+        text += decoder.decode();
+      }
+    } catch {
+      return { text: text.trim(), truncated };
+    } finally {
+      await reader.cancel().catch(() => {});
+    }
+
+    return { text: text.trim(), truncated };
+  }
+
+  if (typeof response.text === "function") {
+    const raw = (await response.text().catch(() => "")).trim();
+    return { text: raw, truncated: false };
+  }
+
+  return { text: "", truncated: false };
+}
 
 /**
  * @param {number | undefined} value
@@ -449,13 +548,14 @@ function buildAuthHealthUrl(baseUrl) {
 /**
  * @template T
  * @param {string} label
- * @param {() => Promise<T>} operation
+ * @param {(context: { attempt: number; maxAttempts: number; remainingMs: number }) => Promise<T>} operation
  * @param {{
  *   maxAttempts?: number;
  *   delayMs?: number;
  *   maxDelayMs?: number;
  *   backoffFactor?: number;
  *   maxElapsedMs?: number;
+ *   minAttemptBudgetMs?: number;
  *   sleep?: (ms: number) => Promise<void>;
  *   now?: () => number;
  *   onRetry?: (
@@ -477,6 +577,7 @@ export async function retrySupabaseOperation(
     maxDelayMs = undefined,
     backoffFactor = DEFAULT_BOOTSTRAP_RETRY_OPTIONS.backoffFactor,
     maxElapsedMs = DEFAULT_BOOTSTRAP_RETRY_OPTIONS.maxElapsedMs,
+    minAttemptBudgetMs = 0,
     sleep = defaultSleep,
     now = defaultNow,
     onRetry = undefined,
@@ -506,12 +607,20 @@ export async function retrySupabaseOperation(
     DEFAULT_BOOTSTRAP_RETRY_OPTIONS.maxElapsedMs,
     0,
   );
+  const minHeadroomMs = sanitizeNonNegativeInt(minAttemptBudgetMs, 0, 0);
 
   const startedAt = now();
 
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    const elapsedBeforeAttempt = Math.max(0, now() - startedAt);
+    const remainingBeforeAttempt = Math.max(0, budgetMs - elapsedBeforeAttempt);
+
     try {
-      return await operation();
+      return await operation({
+        attempt,
+        maxAttempts: attempts,
+        remainingMs: remainingBeforeAttempt,
+      });
     } catch (error) {
       if (attempt >= attempts || !isRetryableSupabaseError(error)) {
         throw error;
@@ -519,16 +628,24 @@ export async function retrySupabaseOperation(
 
       const elapsedMs = Math.max(0, now() - startedAt);
       const remainingMs = budgetMs - elapsedMs;
-      if (remainingMs <= 0) {
+      const nextDelayMs = computeRetryDelayMs(attempt, baseDelayMs, capDelayMs, factor);
+      if (
+        remainingMs <= 0 ||
+        nextDelayMs >= remainingMs ||
+        remainingMs - nextDelayMs < minHeadroomMs
+      ) {
         throw error;
       }
 
-      const nextDelayMs = Math.min(
-        computeRetryDelayMs(attempt, baseDelayMs, capDelayMs, factor),
-        remainingMs,
-      );
       onRetry?.(label, attempt, attempts, error, nextDelayMs);
       await sleep(nextDelayMs);
+
+      if (budgetMs > 0) {
+        const postSleepRemainingMs = budgetMs - Math.max(0, now() - startedAt);
+        if (postSleepRemainingMs <= 0 || postSleepRemainingMs < minHeadroomMs) {
+          throw error;
+        }
+      }
     }
   }
 
@@ -538,8 +655,8 @@ export async function retrySupabaseOperation(
 /**
  * Probes Supabase Auth (`/auth/v1/health`) with bounded backoff until it
  * responds 2xx, preventing cold post-reset 502s from exhausting admin user
- * bootstrap steps. Fails fast on permanent 4xx errors and redacts any secrets
- * echoed in error bodies.
+ * bootstrap steps. Fails fast on permanent 3xx/4xx/500 errors, disables
+ * redirect following, and redacts any secrets echoed in error bodies.
  * @param {string} baseUrl
  * @param {{
  *   apiKey?: string;
@@ -594,22 +711,25 @@ export async function waitForSupabaseAuthReady(
     DEFAULT_BOOTSTRAP_RETRY_OPTIONS.maxElapsedMs,
     0,
   );
-  const startedAt = now();
+  const minAttemptBudgetMs =
+    budgetMs > 0
+      ? Math.min(perRequestTimeoutMs, 250, Math.max(1, Math.trunc(budgetMs / 4)))
+      : 0;
 
   /** @type {Record<string, string>} */
   const headers = { Accept: "application/json" };
-  if (typeof apiKey === "string" && apiKey.trim()) {
-    headers.apikey = apiKey.trim();
+  const trimmedApiKey = typeof apiKey === "string" ? apiKey.trim() : "";
+  if (trimmedApiKey) {
+    headers.apikey = trimmedApiKey;
   }
+  const extraSecrets = trimmedApiKey ? [trimmedApiKey] : [];
 
   await retrySupabaseOperation(
     "auth health (/auth/v1/health)",
-    async () => {
-      const elapsedMs = Math.max(0, now() - startedAt);
-      const remainingMs = budgetMs - elapsedMs;
+    async ({ remainingMs }) => {
       const effectiveTimeoutMs =
-        budgetMs > 0
-          ? Math.max(1, Math.min(perRequestTimeoutMs, remainingMs > 0 ? remainingMs : 1))
+        budgetMs > 0 && remainingMs > 0
+          ? Math.max(1, Math.min(perRequestTimeoutMs, remainingMs))
           : perRequestTimeoutMs;
 
       const controller = new AbortController();
@@ -623,21 +743,38 @@ export async function waitForSupabaseAuthReady(
         const response = await fetchImpl(healthUrl, {
           method: "GET",
           headers,
+          redirect: "manual",
           signal: controller.signal,
         });
 
+        if (
+          response.type === "opaqueredirect" ||
+          (response.status >= 300 && response.status < 400)
+        ) {
+          await cancelResponseBody(response);
+          throw Object.assign(
+            new Error(
+              `Auth health probe received unexpected redirect (HTTP ${response.status || "opaque"})`,
+            ),
+            {
+              name: "AuthHealthCheckError",
+              status: response.status || 302,
+            },
+          );
+        }
+
         if (response.ok) {
-          if (typeof response.body?.cancel === "function") {
-            await response.body.cancel().catch(() => {});
-          }
+          await cancelResponseBody(response);
           return;
         }
 
-        const rawBody =
-          typeof response.text === "function"
-            ? (await response.text().catch(() => "")).trim().slice(0, 4096)
-            : "";
-        const sanitizedBody = rawBody ? redactSecrets(rawBody).slice(0, 512) : "";
+        const { text: rawBody, truncated } = await readBoundedResponseText(response);
+        const sanitizedBody = rawBody
+          ? redactSecrets(rawBody, { truncated, extraSecrets }).slice(
+              0,
+              MAX_HEALTH_ERROR_MESSAGE_CHARS,
+            )
+          : "";
         const errorMessage = sanitizedBody || `HTTP ${response.status}`;
 
         throw Object.assign(new Error(errorMessage), {
@@ -645,7 +782,10 @@ export async function waitForSupabaseAuthReady(
           status: response.status,
         });
       } catch (error) {
-        if (timedOut) {
+        if (
+          timedOut &&
+          !(error && typeof error === "object" && "name" in error && error.name === "AuthHealthCheckError")
+        ) {
           throw Object.assign(
             new Error(`Auth health probe timed out after ${effectiveTimeoutMs}ms`),
             {
@@ -665,6 +805,7 @@ export async function waitForSupabaseAuthReady(
       maxDelayMs,
       backoffFactor,
       maxElapsedMs,
+      minAttemptBudgetMs,
       sleep,
       now,
       onRetry,
