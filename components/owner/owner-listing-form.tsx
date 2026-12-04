@@ -137,6 +137,7 @@ export function OwnerListingForm({ initial }: { initial?: OwnerListingFormInitia
   const [estimatingWalk, setEstimatingWalk] = useState(false);
   const walkManualOverrideRef = useRef(initial?.walkingMinutesToCampusGate != null);
   const walkAbortRef = useRef<AbortController | null>(null);
+  const walkingMinutesEditVersionRef = useRef(0);
 
   const [occupancyPolicies, setOccupancyPolicies] = useState<Set<string>>(
     () => new Set(initial?.occupancyPolicies ?? []),
@@ -211,7 +212,9 @@ export function OwnerListingForm({ initial }: { initial?: OwnerListingFormInitia
 
   useEffect(() => {
     return () => {
+      walkingMinutesEditVersionRef.current += 1;
       walkAbortRef.current?.abort();
+      walkAbortRef.current = null;
     };
   }, []);
 
@@ -240,6 +243,7 @@ export function OwnerListingForm({ initial }: { initial?: OwnerListingFormInitia
     walkAbortRef.current?.abort();
     const controller = new AbortController();
     walkAbortRef.current = controller;
+    const requestVersion = ++walkingMinutesEditVersionRef.current;
 
     const straightLineMinutes = approxWalkMinutes(
       haversineMeters(VSU_MAIN_GATE, point),
@@ -252,15 +256,28 @@ export function OwnerListingForm({ initial }: { initial?: OwnerListingFormInitia
     setEstimatingWalk(true);
     void getWalkEstimate(VSU_MAIN_GATE, point, controller.signal)
       .then((estimate) => {
-        if (controller.signal.aborted) return;
+        if (
+          controller.signal.aborted ||
+          walkingMinutesEditVersionRef.current !== requestVersion
+        ) {
+          return;
+        }
         const rounded = Math.max(1, Math.round(estimate.minutes));
         setAutoEstimatedWalk(rounded);
         if (forceApply || !walkManualOverrideRef.current) {
           setWalkingMinutes(String(rounded));
         }
       })
+      .catch(() => {
+        // Ignore unexpected routing failures; straight-line fallback is already shown.
+      })
       .finally(() => {
-        if (!controller.signal.aborted) setEstimatingWalk(false);
+        if (
+          !controller.signal.aborted &&
+          walkingMinutesEditVersionRef.current === requestVersion
+        ) {
+          setEstimatingWalk(false);
+        }
       });
   }
 
@@ -474,6 +491,10 @@ export function OwnerListingForm({ initial }: { initial?: OwnerListingFormInitia
               inputMode="numeric"
               value={walkingMinutes}
               onChange={(event) => {
+                walkingMinutesEditVersionRef.current += 1;
+                walkAbortRef.current?.abort();
+                walkAbortRef.current = null;
+                setEstimatingWalk(false);
                 walkManualOverrideRef.current = event.target.value.trim().length > 0;
                 setWalkingMinutes(event.target.value);
               }}

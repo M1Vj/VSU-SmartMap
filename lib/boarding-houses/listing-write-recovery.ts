@@ -1,10 +1,13 @@
+import { randomUUID } from "node:crypto";
+
 import { isValidListingPhotoNamespacePath } from "@/lib/boarding-houses/owner-security";
 import { getSupabaseServiceRoleClient } from "@/lib/supabase/server-client";
 
 const LISTING_PHOTO_BUCKET = "boarding-house-photos";
-const DEFAULT_BATCH_SIZE = 50;
+const DEFAULT_BATCH_SIZE = 25;
 const MAX_BATCH_SIZE = 100;
 const DEFAULT_MIN_AGE_MINUTES = 5;
+const DEFAULT_STAGED_MIN_AGE_MINUTES = 15;
 
 type ServiceClient = ReturnType<typeof getSupabaseServiceRoleClient>;
 
@@ -15,12 +18,11 @@ type StorageRemovalError = {
   code?: string;
 };
 
-type PendingWriteOperationStatus = "staged" | "committed" | "aborted";
-
-type PendingWriteOperationRow = {
+type ClaimedWriteOperationRow = {
   operation_id: string;
   listing_id: string;
-  status: PendingWriteOperationStatus;
+  actor_id?: string | null;
+  commit_outcome: "committed" | "aborted" | string;
   staged_paths: string[] | null;
   retired_paths: string[] | null;
   created_at: string;
@@ -162,18 +164,40 @@ export async function filterSafeRetiredListingPaths({
   }
 }
 
+async function releaseListingWriteOperationClaim(
+  client: ServiceClient,
+  operationId: string,
+  claimToken: string,
+): Promise<void> {
+  try {
+    await client.rpc("release_owner_listing_write_operation_cleanup", {
+      p_operation_id: operationId,
+      p_claim_token: claimToken,
+    });
+  } catch {
+    // Best-effort release; 15-minute lease expires safely if release fails.
+  }
+}
+
 /**
- * Durable recovery consumer for pending `owner_listing_write_operations`:
- * - `committed`: verifies `<listingId>/` namespace & live DB references, removes
- *   unreferenced `retired_paths`, and marks `'reconciled'`.
- * - `staged` / `aborted`: verifies `<listingId>/` namespace & live DB references
- *   for `staged_paths` (preserving any path that is live in DB), removes only
- *   confirmed-unreferenced staged objects, and marks `'reconciled'`.
+ * Durable recovery consumer for `owner_listing_write_operations`:
+ * 1. Acquires mutually exclusive cleanup claims FIRST via
+ *    `claim_owner_listing_write_operation_cleanup` (which atomically fences
+ *    abandoned `'pending'` operations to `'aborted'` under the exact same row
+ *    lock used by `update_owner_listing_atomic`) BEFORE any Storage side effect.
+ * 2. `committed`: validates `<listingId>/` namespace & live DB references and
+ *    removes unreferenced `retired_paths`.
+ * 3. `aborted`: validates `<listingId>/` namespace & live DB references and
+ *    removes unreferenced `staged_paths`.
+ * 4. Calls `complete_owner_listing_write_operation_cleanup` on clean removal or
+ *    `release_owner_listing_write_operation_cleanup` on any failure so another
+ *    worker can safely retry.
  */
 export async function reconcilePendingOwnerListingWriteOperations(options?: {
   client?: ServiceClient;
   now?: Date;
   minAgeMinutes?: number;
+  stagedMinAgeMinutes?: number;
   batchSize?: number;
 }) {
   const now = options?.now ?? new Date();
@@ -189,34 +213,45 @@ export async function reconcilePendingOwnerListingWriteOperations(options?: {
   }
 
   const client = options?.client ?? getSupabaseServiceRoleClient();
-  const minAgeMinutes =
+  const graceMinutes =
     typeof options?.minAgeMinutes === "number" && options.minAgeMinutes >= 0
       ? options.minAgeMinutes
       : DEFAULT_MIN_AGE_MINUTES;
-  const cutoffIso = new Date(now.getTime() - minAgeMinutes * 60_000).toISOString();
+  const stagedGraceMinutes =
+    typeof options?.stagedMinAgeMinutes === "number" && options.stagedMinAgeMinutes >= 0
+      ? options.stagedMinAgeMinutes
+      : DEFAULT_STAGED_MIN_AGE_MINUTES;
   const nowIso = now.toISOString();
   const limit = boundedBatchSize(options?.batchSize);
+  const claimToken = randomUUID();
 
-  const { data, error } = await client
-    .from("owner_listing_write_operations")
-    .select("operation_id, listing_id, status, staged_paths, retired_paths, created_at")
-    .in("status", ["committed", "staged", "aborted"])
-    .lt("created_at", cutoffIso)
-    .order("created_at", { ascending: true })
-    .limit(limit);
+  const { data, error } = await client.rpc(
+    "claim_owner_listing_write_operation_cleanup",
+    {
+      p_now: nowIso,
+      p_grace_interval: `${graceMinutes} minutes`,
+      p_staged_grace_interval: `${stagedGraceMinutes} minutes`,
+      p_claim_token: claimToken,
+      p_limit: limit,
+    },
+  );
 
   if (error) throw new ListingWriteRecoveryError();
 
-  const rows = ((data ?? []) as PendingWriteOperationRow[]).slice(0, MAX_BATCH_SIZE);
+  const rows = ((data ?? []) as ClaimedWriteOperationRow[]).slice(0, MAX_BATCH_SIZE);
   let reconciled = 0;
   let retry = 0;
   let quarantinedPaths = 0;
 
   for (const op of rows) {
-    const expectedStatus: PendingWriteOperationStatus =
-      op.status === "staged" || op.status === "aborted" ? op.status : "committed";
+    if (op.commit_outcome !== "committed" && op.commit_outcome !== "aborted") {
+      await releaseListingWriteOperationClaim(client, op.operation_id, claimToken);
+      retry += 1;
+      continue;
+    }
+
     const candidatePaths =
-      expectedStatus === "committed"
+      op.commit_outcome === "committed"
         ? (op.retired_paths ?? [])
         : (op.staged_paths ?? []);
 
@@ -228,6 +263,7 @@ export async function reconcilePendingOwnerListingWriteOperations(options?: {
     quarantinedPaths += filtered.quarantined.length;
 
     if (!filtered.ok) {
+      await releaseListingWriteOperationClaim(client, op.operation_id, claimToken);
       retry += 1;
       continue;
     }
@@ -244,21 +280,32 @@ export async function reconcilePendingOwnerListingWriteOperations(options?: {
       }
 
       if (removeError && !isMissingObjectError(removeError)) {
+        await releaseListingWriteOperationClaim(client, op.operation_id, claimToken);
         retry += 1;
         continue;
       }
     }
 
-    const { error: reconcileError } = await client
-      .from("owner_listing_write_operations")
-      .update({
-        status: "reconciled",
-        reconciled_at: nowIso,
-      })
-      .eq("operation_id", op.operation_id)
-      .eq("status", expectedStatus);
+    let completeError: unknown = null;
+    let completed = false;
+    try {
+      const completeResult = await client.rpc(
+        "complete_owner_listing_write_operation_cleanup",
+        {
+          p_operation_id: op.operation_id,
+          p_claim_token: claimToken,
+          p_now: nowIso,
+        },
+      );
+      completeError = completeResult.error;
+      completed = completeResult.data === true;
+    } catch (thrown) {
+      completeError = thrown;
+      completed = false;
+    }
 
-    if (reconcileError) {
+    if (completeError || !completed) {
+      await releaseListingWriteOperationClaim(client, op.operation_id, claimToken);
       retry += 1;
       continue;
     }

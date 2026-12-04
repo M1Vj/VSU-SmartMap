@@ -60,9 +60,17 @@ export type ChatAnswerCachePayload = {
   content: string;
   facilities?: CachedFacilityRef[];
   events?: CachedEventRef[];
+  eventSetHash?: string;
   boardingHouses?: CachedBoardingHouseRef[];
   model?: string;
 };
+
+type CachedEventSetMeta = {
+  __kind: "prompt_event_set";
+  eventSetHash: string;
+};
+
+type StoredCachedEventEntry = CachedEventRef | CachedEventSetMeta;
 
 export type ChatAnswerCacheHit = ChatAnswerCachePayload & {
   questionHash: string;
@@ -77,7 +85,7 @@ type ChatAnswerCacheRow = {
   question: string;
   content: string;
   facilities: CachedFacilityRef[] | null;
-  events: CachedEventRef[] | null;
+  events: StoredCachedEventEntry[] | null;
   boarding_houses: CachedBoardingHouseRef[] | null;
   model: string | null;
 };
@@ -97,7 +105,7 @@ export function normalizeChatQuestion(question: string): string {
 
 // Bump when prompt/behavior changes make previously cached answers wrong;
 // old rows simply stop matching and expire on their own TTL.
-export const CHAT_ANSWER_CACHE_BEHAVIOR_VERSION = "v6";
+export const CHAT_ANSWER_CACHE_BEHAVIOR_VERSION = "v7";
 
 function compareStrings(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
@@ -273,6 +281,58 @@ export function computeEventFactHash(event: EventFactHashInput): string {
   return createHash("sha256").update(JSON.stringify(canonical)).digest("hex");
 }
 
+export function computeEventSetHash(
+  events: readonly EventFactHashInput[] | null | undefined,
+): string {
+  const hashes = (events ?? [])
+    .map((event) => computeEventFactHash(event))
+    .sort(compareStrings);
+  return createHash("sha256").update(JSON.stringify(hashes)).digest("hex");
+}
+
+function isCachedEventSetMeta(value: unknown): value is CachedEventSetMeta {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    (value as { __kind?: unknown }).__kind === "prompt_event_set" &&
+    typeof (value as { eventSetHash?: unknown }).eventSetHash === "string"
+  );
+}
+
+function serializeCachedEventsColumn(
+  events: readonly CachedEventRef[] | undefined,
+  eventSetHash: string | undefined,
+): StoredCachedEventEntry[] | null {
+  const entries: StoredCachedEventEntry[] = [...(events ?? [])];
+  if (typeof eventSetHash === "string" && eventSetHash.length > 0) {
+    entries.push({ __kind: "prompt_event_set", eventSetHash });
+  }
+  return entries.length > 0 ? entries : null;
+}
+
+function deserializeCachedEventsColumn(
+  raw: readonly StoredCachedEventEntry[] | null | undefined,
+): { events?: CachedEventRef[]; eventSetHash?: string } {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    return {};
+  }
+  const events: CachedEventRef[] = [];
+  let eventSetHash: string | undefined;
+  for (const entry of raw) {
+    if (isCachedEventSetMeta(entry)) {
+      if (entry.eventSetHash.length > 0) {
+        eventSetHash = entry.eventSetHash;
+      }
+      continue;
+    }
+    events.push(entry);
+  }
+  return {
+    ...(events.length > 0 ? { events } : {}),
+    ...(eventSetHash ? { eventSetHash } : {}),
+  };
+}
+
 export function shouldBypassAnswerCacheForPayload(payload: {
   boardingHouses?: readonly unknown[] | null;
   retrievedRecordIds?: readonly string[] | null;
@@ -322,7 +382,7 @@ export function getChatQuestionHash(
 }
 
 export function computeChatAnswerCacheExpiresAt(
-  events: readonly EventMatch[] | undefined,
+  events: readonly (EventMatch | StoredCachedEventEntry)[] | undefined,
   now = new Date(),
 ): Date | null {
   const nowMs = now.getTime();
@@ -330,6 +390,7 @@ export function computeChatAnswerCacheExpiresAt(
 
   if (events && events.length > 0) {
     for (const event of events) {
+      if (isCachedEventSetMeta(event)) continue;
       const endMs = Date.parse(event.endTime);
       if (Number.isNaN(endMs) || endMs <= nowMs) {
         return null;
@@ -363,12 +424,14 @@ export async function getCachedChatAnswer(
     if (shouldBypassAnswerCacheForPayload({ boardingHouses: row.boarding_houses })) {
       return null;
     }
+    const { events, eventSetHash } = deserializeCachedEventsColumn(row.events);
     return {
       questionHash: row.question_hash,
       question: row.question,
       content: row.content,
       facilities: row.facilities ?? undefined,
-      events: row.events ?? undefined,
+      events,
+      ...(eventSetHash ? { eventSetHash } : {}),
       boardingHouses: row.boarding_houses ?? undefined,
       model: row.model ?? undefined,
     };
@@ -398,7 +461,7 @@ export async function upsertCachedChatAnswer(
         question: payload.question,
         content: payload.content,
         facilities: payload.facilities ?? null,
-        events: payload.events ?? null,
+        events: serializeCachedEventsColumn(payload.events, payload.eventSetHash),
         boarding_houses: payload.boardingHouses ?? null,
         model: payload.model ?? null,
         expires_at: expiresAt.toISOString(),

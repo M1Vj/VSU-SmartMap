@@ -5,10 +5,7 @@ import {
 } from "@/lib/storage/verification-document-path";
 
 const MAX_BATCH_SIZE = 100;
-
-const ONE_HOUR_MS = 60 * 60 * 1000;
-const TWENTY_FOUR_HOURS_MS = 24 * 60 * 60 * 1000;
-const MIN_UPLOAD_ABSENCE_CHECKS = 2;
+const TEN_MINUTES_MS = 10 * 60 * 1000;
 
 type ServiceClient = ReturnType<typeof getSupabaseServiceRoleClient>;
 type StorageRemovalError = {
@@ -18,7 +15,7 @@ type StorageRemovalError = {
   code?: string;
 };
 
-type VerificationDocumentClaim = {
+export type ClaimedVerificationDocument = {
   id: string;
   user_id?: string | null;
   application_id?: string | null;
@@ -29,6 +26,7 @@ type VerificationDocumentClaim = {
   cleanup_absence_checks?: number | null;
   cleanup_last_checked_at?: string | null;
   upload_started_at?: string | null;
+  created_at?: string | null;
 };
 
 export type SignableVerificationDocumentRow = {
@@ -84,26 +82,17 @@ function isMissingObjectError(error: unknown): boolean {
   );
 }
 
-function isUploadingAbsenceReadyToFinalize(row: VerificationDocumentClaim, nowMs: number): boolean {
-  const checks =
-    typeof row.cleanup_absence_checks === "number" && Number.isInteger(row.cleanup_absence_checks)
-      ? row.cleanup_absence_checks
-      : 0;
-  if (checks < MIN_UPLOAD_ABSENCE_CHECKS) return false;
+function resolveUploadStartedAt(row: ClaimedVerificationDocument): string | null {
+  return row.upload_started_at ?? row.created_at ?? null;
+}
 
-  const lastCheckedMs =
-    typeof row.cleanup_last_checked_at === "string"
-      ? Date.parse(row.cleanup_last_checked_at)
-      : Number.NaN;
-  if (!Number.isFinite(lastCheckedMs) || nowMs - lastCheckedMs < ONE_HOUR_MS) {
+function isWithinActiveUploadGrace(row: ClaimedVerificationDocument, nowMs: number): boolean {
+  const startedAt = resolveUploadStartedAt(row);
+  if (typeof startedAt !== "string" || startedAt.trim().length === 0) {
     return false;
   }
-
-  const uploadStartedMs =
-    typeof row.upload_started_at === "string"
-      ? Date.parse(row.upload_started_at)
-      : Number.NaN;
-  return Number.isFinite(uploadStartedMs) && nowMs - uploadStartedMs >= TWENTY_FOUR_HOURS_MS;
+  const startedMs = Date.parse(startedAt);
+  return Number.isFinite(startedMs) && nowMs - startedMs < TEN_MINUTES_MS;
 }
 
 export async function reclaimExpiredVerificationDocuments(options?: {
@@ -133,7 +122,7 @@ export async function reclaimExpiredVerificationDocuments(options?: {
   });
   if (error) throw new VerificationDocumentCleanupError();
 
-  const rows = (data ?? []) as VerificationDocumentClaim[];
+  const rows = (data ?? []) as ClaimedVerificationDocument[];
   let reclaimed = 0;
   let retry = 0;
   let quarantined = 0;
@@ -166,6 +155,15 @@ export async function reclaimExpiredVerificationDocuments(options?: {
       continue;
     }
 
+    if (row.upload_state === "uploading" && isWithinActiveUploadGrace(row, now.getTime())) {
+      await client.rpc("release_verification_document_deletion", {
+        p_document_id: row.id,
+        p_claim_token: row.claim_token,
+      });
+      retry += 1;
+      continue;
+    }
+
     let removedData: unknown = null;
     let storageError: unknown = null;
     try {
@@ -191,10 +189,10 @@ export async function reclaimExpiredVerificationDocuments(options?: {
       const confirmedObjectRemoved =
         !storageError && Array.isArray(removedData) && removedData.length > 0;
 
-      if (!confirmedObjectRemoved && !isUploadingAbsenceReadyToFinalize(row, now.getTime())) {
-        // Object not confirmed present/removed yet for an unresolved upload:
-        // preserve a durable retryable tombstone and defer delete_after so any
-        // late-landing Storage write is caught on spaced rechecks.
+      if (!confirmedObjectRemoved) {
+        // Never age out an unresolved upload on absence: preserve a durable
+        // retryable tombstone indefinitely until Storage confirms object
+        // removal or an explicit administrative resolution occurs.
         await client.rpc("record_verification_document_absence_check", {
           p_document_id: row.id,
           p_claim_token: row.claim_token,
@@ -209,8 +207,7 @@ export async function reclaimExpiredVerificationDocuments(options?: {
         {
           p_document_id: row.id,
           p_claim_token: row.claim_token,
-          p_object_confirmed_removed: confirmedObjectRemoved,
-          p_now: nowIso,
+          p_object_confirmed_removed: true,
         },
       );
       if (completeError || completed !== true) {

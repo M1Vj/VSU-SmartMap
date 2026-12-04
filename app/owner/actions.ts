@@ -90,6 +90,8 @@ const DEFINITIVE_LISTING_RPC_ERROR_TOKENS = [
   "listing_suspended",
   "listing_conflict",
   "listing_not_found",
+  "listing_operation_not_staged",
+  "missing_listing_operation_id",
   "invalid_listing_update_parameters",
   "invalid_photo_path",
 ] as const;
@@ -112,7 +114,8 @@ function isDefinitiveListingRpcRejection(error: RpcErrorLike | null): boolean {
 
 type ListingWriteOperationRow = {
   operation_id: string;
-  status: string;
+  commit_outcome: string;
+  cleanup_status: string;
   staged_paths?: string[] | null;
   retired_paths?: string[] | null;
 };
@@ -124,7 +127,7 @@ async function lookupListingWriteOperation(
   try {
     const { data, error } = await serviceClient
       .from("owner_listing_write_operations")
-      .select("operation_id, status, staged_paths, retired_paths")
+      .select("operation_id, commit_outcome, cleanup_status, staged_paths, retired_paths")
       .eq("operation_id", operationId)
       .maybeSingle();
     if (error) {
@@ -167,22 +170,105 @@ function isDeterministicStorageUploadRejection(error: unknown): boolean {
   return status !== null && DETERMINISTIC_STORAGE_REJECTION_STATUSES.has(status);
 }
 
+type ClaimedListingCleanupRow = {
+  operation_id: string;
+  listing_id: string;
+  commit_outcome: string;
+  staged_paths?: string[] | null;
+  retired_paths?: string[] | null;
+};
+
+async function claimSingleListingOperationCleanup(
+  serviceClient: ReturnType<typeof getSupabaseServiceRoleClient>,
+  operationId: string,
+  claimToken: string,
+  abortIfPending: boolean,
+): Promise<ClaimedListingCleanupRow | null> {
+  try {
+    const { data, error } = await serviceClient.rpc(
+      "claim_single_owner_listing_operation_cleanup",
+      {
+        p_operation_id: operationId,
+        p_claim_token: claimToken,
+        p_abort_if_pending: abortIfPending,
+        p_now: new Date().toISOString(),
+      },
+    );
+    if (error) {
+      console.error("claim_single_owner_listing_operation_cleanup failed", error);
+      return null;
+    }
+    const rows = Array.isArray(data)
+      ? (data as ClaimedListingCleanupRow[])
+      : data
+        ? [data as ClaimedListingCleanupRow]
+        : [];
+    return rows[0] ?? null;
+  } catch (claimThrown) {
+    console.error("claim_single_owner_listing_operation_cleanup threw", claimThrown);
+    return null;
+  }
+}
+
+async function releaseSingleListingOperationCleanup(
+  serviceClient: ReturnType<typeof getSupabaseServiceRoleClient>,
+  operationId: string,
+  claimToken: string,
+): Promise<void> {
+  try {
+    const { error } = await serviceClient.rpc(
+      "release_owner_listing_write_operation_cleanup",
+      {
+        p_operation_id: operationId,
+        p_claim_token: claimToken,
+      },
+    );
+    if (error) {
+      console.error("release_owner_listing_write_operation_cleanup failed", error);
+    }
+  } catch (releaseThrown) {
+    console.error("release_owner_listing_write_operation_cleanup threw", releaseThrown);
+  }
+}
+
+async function completeSingleListingOperationCleanup(
+  serviceClient: ReturnType<typeof getSupabaseServiceRoleClient>,
+  operationId: string,
+  claimToken: string,
+): Promise<void> {
+  try {
+    const { error } = await serviceClient.rpc(
+      "complete_owner_listing_write_operation_cleanup",
+      {
+        p_operation_id: operationId,
+        p_claim_token: claimToken,
+        p_now: new Date().toISOString(),
+      },
+    );
+    if (error) {
+      console.error("complete_owner_listing_write_operation_cleanup failed", error);
+    }
+  } catch (completeThrown) {
+    console.error("complete_owner_listing_write_operation_cleanup threw", completeThrown);
+  }
+}
+
 async function abortAndCleanupStagedListingOperation(
   serviceClient: ReturnType<typeof getSupabaseServiceRoleClient>,
   operationId: string,
   uploadedPaths: string[],
 ): Promise<void> {
-  try {
-    const { error: abortError } = await serviceClient
-      .from("owner_listing_write_operations")
-      .update({ status: "aborted" })
-      .eq("operation_id", operationId)
-      .eq("status", "staged");
-    if (abortError) {
-      console.error("updateOwnerListing operation abort update failed", abortError);
-    }
-  } catch (abortThrown) {
-    console.error("updateOwnerListing operation abort update threw", abortThrown);
+  const claimToken = randomUUID();
+  // Acquire the exclusive cleanup claim and fence commit_outcome -> 'aborted'
+  // under the operation row lock BEFORE deleting any staged Storage object.
+  const claimed = await claimSingleListingOperationCleanup(
+    serviceClient,
+    operationId,
+    claimToken,
+    true,
+  );
+  if (!claimed || claimed.commit_outcome !== "aborted") {
+    return;
   }
 
   let cleanupSucceeded = true;
@@ -202,27 +288,9 @@ async function abortAndCleanupStagedListingOperation(
   }
 
   if (cleanupSucceeded) {
-    try {
-      const { error: reconcileError } = await serviceClient
-        .from("owner_listing_write_operations")
-        .update({
-          status: "reconciled",
-          reconciled_at: new Date().toISOString(),
-        })
-        .eq("operation_id", operationId)
-        .eq("status", "aborted");
-      if (reconcileError) {
-        console.error(
-          "updateOwnerListing aborted operation reconcile failed",
-          reconcileError,
-        );
-      }
-    } catch (reconcileThrown) {
-      console.error(
-        "updateOwnerListing aborted operation reconcile threw",
-        reconcileThrown,
-      );
-    }
+    await completeSingleListingOperationCleanup(serviceClient, operationId, claimToken);
+  } else {
+    await releaseSingleListingOperationCleanup(serviceClient, operationId, claimToken);
   }
 }
 
@@ -232,6 +300,19 @@ async function finalizeCommittedListingMedia(
   operationId: string,
   retiredPaths: string[],
 ): Promise<void> {
+  const claimToken = randomUUID();
+  // Acquire the exclusive cleanup claim BEFORE removing retired Storage objects
+  // so inline cleanup and the background recovery worker can never race.
+  const claimed = await claimSingleListingOperationCleanup(
+    serviceClient,
+    operationId,
+    claimToken,
+    false,
+  );
+  if (!claimed || claimed.commit_outcome !== "committed") {
+    return;
+  }
+
   let retiredCleanupSucceeded = true;
   if (retiredPaths.length > 0) {
     const filtered = await filterSafeRetiredListingPaths({
@@ -267,26 +348,9 @@ async function finalizeCommittedListingMedia(
   }
 
   if (retiredCleanupSucceeded) {
-    try {
-      const { error: reconcileError } = await serviceClient
-        .from("owner_listing_write_operations")
-        .update({
-          status: "reconciled",
-          reconciled_at: new Date().toISOString(),
-        })
-        .eq("operation_id", operationId);
-      if (reconcileError) {
-        console.error(
-          "updateOwnerListing operation reconcile update failed",
-          reconcileError,
-        );
-      }
-    } catch (reconcileThrown) {
-      console.error(
-        "updateOwnerListing operation reconcile update threw",
-        reconcileThrown,
-      );
-    }
+    await completeSingleListingOperationCleanup(serviceClient, operationId, claimToken);
+  } else {
+    await releaseSingleListingOperationCleanup(serviceClient, operationId, claimToken);
   }
 }
 
@@ -796,10 +860,24 @@ export async function createOwnerListing(formData: FormData): Promise<ActionResu
     .from("boarding_house_offerings")
     .insert(offeringBuild.rows);
 
-  if (offeringError) {
-    console.error("createOwnerListing offering insert failed", offeringError);
-    if (offeringBuild.uploadedPaths.length > 0) {
-      await serviceClient.storage.from(PHOTO_BUCKET).remove(offeringBuild.uploadedPaths);
+  const rollbackCreatedListing = async (uploadedPaths: string[]) => {
+    if (uploadedPaths.length > 0) {
+      try {
+        const { error: storageCleanupError } = await serviceClient.storage
+          .from(PHOTO_BUCKET)
+          .remove(uploadedPaths);
+        if (storageCleanupError) {
+          console.error(
+            "createOwnerListing storage rollback failed",
+            storageCleanupError,
+          );
+        }
+      } catch (storageCleanupThrown) {
+        console.error(
+          "createOwnerListing storage rollback threw",
+          storageCleanupThrown,
+        );
+      }
     }
     const { error: cleanupError } = await serviceClient
       .from("boarding_house_listings")
@@ -808,6 +886,11 @@ export async function createOwnerListing(formData: FormData): Promise<ActionResu
     if (cleanupError) {
       console.error("createOwnerListing orphan cleanup failed", cleanupError);
     }
+  };
+
+  if (offeringError) {
+    console.error("createOwnerListing offering insert failed", offeringError);
+    await rollbackCreatedListing(offeringBuild.uploadedPaths);
     return { error: GENERIC_SAVE_ERROR };
   }
 
@@ -818,21 +901,34 @@ export async function createOwnerListing(formData: FormData): Promise<ActionResu
   );
   if ("error" in photoPlan) {
     console.error("createOwnerListing photo prepare failed", photoPlan.error);
-  } else {
-    const commitResult = await commitListingPhotoSync(
-      serviceClient,
-      listing.id,
-      parsed.data.name,
-      photoPlan,
-    );
-    if ("error" in commitResult) {
-      console.error("createOwnerListing photo commit failed", commitResult.error);
-    } else if (photoPlan.thumbnailPath) {
-      const { error: thumbError } = await serviceClient
-        .from("boarding_house_listings")
-        .update({ thumbnail_url: photoPlan.thumbnailPath })
-        .eq("id", listing.id);
-      if (thumbError) console.error("createOwnerListing thumbnail sync failed", thumbError);
+    await rollbackCreatedListing(offeringBuild.uploadedPaths);
+    return { error: photoPlan.error };
+  }
+
+  const commitResult = await commitListingPhotoSync(
+    serviceClient,
+    listing.id,
+    parsed.data.name,
+    photoPlan,
+  );
+  if ("error" in commitResult) {
+    console.error("createOwnerListing photo commit failed", commitResult.error);
+    await rollbackCreatedListing(offeringBuild.uploadedPaths);
+    return { error: commitResult.error };
+  }
+
+  if (photoPlan.thumbnailPath) {
+    const { error: thumbError } = await serviceClient
+      .from("boarding_house_listings")
+      .update({ thumbnail_url: photoPlan.thumbnailPath })
+      .eq("id", listing.id);
+    if (thumbError) {
+      console.error("createOwnerListing thumbnail sync failed", thumbError);
+      await rollbackCreatedListing([
+        ...offeringBuild.uploadedPaths,
+        ...photoPlan.uploadedPaths,
+      ]);
+      return { error: GENERIC_SAVE_ERROR };
     }
   }
 
@@ -1085,9 +1181,9 @@ export async function updateOwnerListing(
     new Set([...removedGalleryPaths, ...orphanOfferingImagePaths]),
   ).filter((path) => isValidListingPhotoNamespacePath(path, current.id));
 
-  // Durable pre-upload reservation: record the 'staged' operation row BEFORE
+  // Durable pre-upload reservation: record the pending operation row BEFORE
   // uploading a single byte to Storage so abandoned or uncertain stages can be
-  // reconciled safely by the background consumer.
+  // mutually exclusively claimed and reconciled by the background consumer.
   const operationId = randomUUID();
   let reserveError: unknown = null;
   try {
@@ -1097,7 +1193,8 @@ export async function updateOwnerListing(
         operation_id: operationId,
         listing_id: current.id,
         actor_id: owner.user.id,
-        status: "staged",
+        commit_outcome: "pending",
+        cleanup_status: "pending",
         staged_paths: plannedStagedPaths,
         retired_paths: pathsToDeleteAfterCommit,
       });
@@ -1286,23 +1383,42 @@ export async function updateOwnerListing(
 
     if (
       receiptLookup.ok &&
-      receiptLookup.operation &&
-      (receiptLookup.operation.status === "committed" ||
-        receiptLookup.operation.status === "reconciled")
+      receiptLookup.operation?.commit_outcome === "committed"
     ) {
-      // The durable receipt proves Postgres committed this exact operation.
-      // Preserve staged media and complete post-commit retirement/revalidation.
+      // The durable receipt proves Postgres committed this exact operation
+      // (independent of cleanup_status). Preserve staged media and complete
+      // post-commit retirement/revalidation.
       committedViaReceipt = true;
     } else if (
       receiptLookup.ok &&
-      (receiptLookup.operation === null ||
-        receiptLookup.operation.status === "staged") &&
+      receiptLookup.operation?.commit_outcome === "aborted"
+    ) {
+      // Operation was already fenced/aborted (e.g. claimed by recovery worker);
+      // NEVER treat cleanup_status = 'reconciled' as proof of commit.
+      if (rpcError?.message?.includes("listing_suspended")) {
+        return {
+          error:
+            "This listing was suspended by an admin and cannot be edited. Please resolve the issue with the administrators first.",
+        };
+      }
+      if (rpcError?.message?.includes("listing_conflict")) {
+        return {
+          error: "This listing was updated elsewhere. Please refresh and try again.",
+        };
+      }
+      return {
+        error:
+          "This listing save expired or was superseded before finishing. Please refresh and try again.",
+      };
+    } else if (
+      receiptLookup.ok &&
+      receiptLookup.operation?.commit_outcome === "pending" &&
       !rpcThrew &&
       isDefinitiveListingRpcRejection(rpcError)
     ) {
       // Postgres returned a definitive rollback rejection and the operation
-      // stayed 'staged' (not committed). Mark aborted, clean up only newly
-      // staged objects, and reconcile on clean removal.
+      // stayed 'pending' (not committed). Claim & abort under row lock BEFORE
+      // deleting staged objects, then complete or release the cleanup claim.
       await abortAndCleanupStagedListingOperation(
         serviceClient,
         operationId,
@@ -1319,11 +1435,17 @@ export async function updateOwnerListing(
           error: "This listing was updated elsewhere. Please refresh and try again.",
         };
       }
+      if (rpcError?.message?.includes("listing_operation_not_staged")) {
+        return {
+          error:
+            "This listing save expired or was superseded before finishing. Please refresh and try again.",
+        };
+      }
       return { error: GENERIC_SAVE_ERROR };
     } else {
       // Outcome is uncertain (in-flight commit, lost response, gateway timeout,
-      // or receipt lookup failure). Leave operation in 'staged' status and
-      // retain BOTH staged and retired objects so zero media can be lost.
+      // or receipt lookup failure). Leave operation in 'pending' commit_outcome
+      // and retain BOTH staged and retired objects so zero media can be lost.
       return { error: UNCERTAIN_SAVE_ERROR };
     }
   }

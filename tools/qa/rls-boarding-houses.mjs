@@ -364,11 +364,39 @@ async function main() {
     ],
     [
       "complete_verification_document_deletion",
-      "complete_verification_document_deletion(p_document_id uuid, p_claim_token uuid, p_object_confirmed_removed boolean, p_now timestamp with time zone)",
+      "complete_verification_document_deletion(p_document_id uuid, p_claim_token uuid, p_object_confirmed_removed boolean)",
     ],
     [
       "update_owner_listing_atomic",
       "update_owner_listing_atomic(p_listing_id uuid, p_owner_id uuid, p_actor_id uuid, p_expected_status text, p_expected_updated_at timestamp with time zone, p_requires_review boolean, p_listing_patch jsonb, p_offerings jsonb, p_photos jsonb, p_moderation_event_type text, p_operation_id uuid, p_staged_paths text[], p_retired_paths text[])",
+    ],
+    [
+      "claim_owner_listing_write_operation_cleanup",
+      "claim_owner_listing_write_operation_cleanup(p_now timestamp with time zone, p_grace_interval interval, p_staged_grace_interval interval, p_claim_token uuid, p_limit integer)",
+    ],
+    [
+      "claim_single_owner_listing_operation_cleanup",
+      "claim_single_owner_listing_operation_cleanup(p_operation_id uuid, p_claim_token uuid, p_abort_if_pending boolean, p_now timestamp with time zone)",
+    ],
+    [
+      "complete_owner_listing_write_operation_cleanup",
+      "complete_owner_listing_write_operation_cleanup(p_operation_id uuid, p_claim_token uuid, p_now timestamp with time zone)",
+    ],
+    [
+      "release_owner_listing_write_operation_cleanup",
+      "release_owner_listing_write_operation_cleanup(p_operation_id uuid, p_claim_token uuid)",
+    ],
+    [
+      "claim_bug_screenshot_migration",
+      "claim_bug_screenshot_migration(p_bug_id uuid, p_claim_token uuid, p_lease_seconds integer)",
+    ],
+    [
+      "release_bug_screenshot_migration",
+      "release_bug_screenshot_migration(p_bug_id uuid, p_claim_token uuid)",
+    ],
+    [
+      "claim_bug_report_for_admin_delete",
+      "claim_bug_report_for_admin_delete(p_bug_id uuid, p_claim_token uuid, p_lease_seconds integer)",
     ],
     [
       "moderate_boarding_house_listing",
@@ -482,7 +510,6 @@ async function main() {
         p_document_id: ZERO_UUID,
         p_claim_token: ZERO_UUID,
         p_object_confirmed_removed: false,
-        p_now: "2026-01-01T00:00:00Z",
       },
     ],
     [
@@ -501,6 +528,63 @@ async function main() {
         p_operation_id: ZERO_UUID,
         p_staged_paths: [],
         p_retired_paths: [],
+      },
+    ],
+    [
+      "claim_owner_listing_write_operation_cleanup",
+      {
+        p_now: "2026-01-01T00:00:00Z",
+        p_grace_interval: "5 minutes",
+        p_staged_grace_interval: "15 minutes",
+        p_claim_token: ZERO_UUID,
+        p_limit: 5,
+      },
+    ],
+    [
+      "claim_single_owner_listing_operation_cleanup",
+      {
+        p_operation_id: ZERO_UUID,
+        p_claim_token: ZERO_UUID,
+        p_abort_if_pending: false,
+        p_now: "2026-01-01T00:00:00Z",
+      },
+    ],
+    [
+      "complete_owner_listing_write_operation_cleanup",
+      {
+        p_operation_id: ZERO_UUID,
+        p_claim_token: ZERO_UUID,
+        p_now: "2026-01-01T00:00:00Z",
+      },
+    ],
+    [
+      "release_owner_listing_write_operation_cleanup",
+      {
+        p_operation_id: ZERO_UUID,
+        p_claim_token: ZERO_UUID,
+      },
+    ],
+    [
+      "claim_bug_screenshot_migration",
+      {
+        p_bug_id: ZERO_UUID,
+        p_claim_token: ZERO_UUID,
+        p_lease_seconds: 900,
+      },
+    ],
+    [
+      "release_bug_screenshot_migration",
+      {
+        p_bug_id: ZERO_UUID,
+        p_claim_token: ZERO_UUID,
+      },
+    ],
+    [
+      "claim_bug_report_for_admin_delete",
+      {
+        p_bug_id: ZERO_UUID,
+        p_claim_token: ZERO_UUID,
+        p_lease_seconds: 900,
       },
     ],
     [
@@ -801,14 +885,78 @@ async function main() {
           operation_id: operationId,
           listing_id: disposableListing.id,
           actor_id: approveUserId,
-          status: "staged",
+          commit_outcome: "pending",
+          cleanup_status: "pending",
           staged_paths: [],
           retired_paths: [],
         });
       check(
-        "positive flow: pre-upload listing reservation inserts staged operation row",
+        "positive flow: pre-upload listing reservation inserts pending operation row",
         !preReserve.error,
         preReserve.error?.message,
+      );
+
+      // Verify NULL operation_id is rejected (22023) and cleanup-claimed/aborted op cannot publish (40001).
+      const abortedOpId = randomUUID();
+      await service.from("owner_listing_write_operations").insert({
+        operation_id: abortedOpId,
+        listing_id: disposableListing.id,
+        actor_id: approveUserId,
+        commit_outcome: "pending",
+        cleanup_status: "pending",
+        staged_paths: [],
+        retired_paths: [],
+      });
+      const abortClaimToken = randomUUID();
+      await service.rpc("claim_single_owner_listing_operation_cleanup", {
+        p_operation_id: abortedOpId,
+        p_claim_token: abortClaimToken,
+        p_abort_if_pending: true,
+        p_now: new Date().toISOString(),
+      });
+      const publishAbortedOp = await service.rpc("update_owner_listing_atomic", {
+        p_listing_id: disposableListing.id,
+        p_owner_id: approvedOwnerProfile.id,
+        p_actor_id: approveUserId,
+        p_expected_status: disposableListing.status,
+        p_expected_updated_at: disposableListing.updated_at,
+        p_requires_review: false,
+        p_listing_patch: {
+          name: `Must Fail ${runId}`,
+          description: "Should fail",
+          address_line: "QA Lane, Baybay",
+          latitude: 10.7445,
+          longitude: 124.7921,
+          price_min: 1600,
+          price_max: 1600,
+          available_slots: 3,
+          room_types: ["bedspace"],
+          occupancy_policies: ["any_gender"],
+          safety_features: ["cctv"],
+          mobile_carriers: [],
+        },
+        p_offerings: [
+          {
+            room_type: "bedspace",
+            label: "Bedspace A",
+            monthly_price: 1600,
+            available_slots: 3,
+            occupancy_policy: "any_gender",
+            has_aircon: false,
+            private_bathroom: false,
+          },
+        ],
+        p_photos: { delete_ids: [], updates: [], inserts: [] },
+        p_moderation_event_type: "owner_edited",
+        p_operation_id: abortedOpId,
+        p_staged_paths: [],
+        p_retired_paths: [],
+      });
+      check(
+        "positive flow: update_owner_listing_atomic rejects cleanup-claimed/aborted operation with 40001",
+        publishAbortedOp.error?.code === "40001"
+          && /listing_operation_not_staged/i.test(publishAbortedOp.error?.message ?? ""),
+        publishAbortedOp.error?.message ?? "unexpectedly succeeded",
       );
 
       const updateResult = await service.rpc("update_owner_listing_atomic", {
@@ -852,15 +1000,41 @@ async function main() {
       const updatedRow = Array.isArray(updateResult.data) ? updateResult.data[0] : updateResult.data;
       const { data: receipt } = await service
         .from("owner_listing_write_operations")
-        .select("operation_id,status")
+        .select("operation_id,commit_outcome,cleanup_status")
+        .eq("operation_id", operationId)
+        .single();
+      const cleanupToken = randomUUID();
+      const cleanupClaim = await service.rpc("claim_single_owner_listing_operation_cleanup", {
+        p_operation_id: operationId,
+        p_claim_token: cleanupToken,
+        p_abort_if_pending: false,
+        p_now: new Date().toISOString(),
+      });
+      const cleanupComplete = await service.rpc("complete_owner_listing_write_operation_cleanup", {
+        p_operation_id: operationId,
+        p_claim_token: cleanupToken,
+        p_now: new Date().toISOString(),
+      });
+      const { data: reconciledReceipt } = await service
+        .from("owner_listing_write_operations")
+        .select("commit_outcome,cleanup_status")
         .eq("operation_id", operationId)
         .single();
       check(
-        "positive flow: update_owner_listing_atomic commits and persists durable operation receipt",
+        "positive flow: update_owner_listing_atomic commits and cleanup claim/complete keeps commit_outcome independent of cleanup_status",
         !updateResult.error
           && updatedRow?.status === "pending_review"
-          && receipt?.status === "committed",
-        updateResult.error?.message ?? JSON.stringify({ updatedRow, receipt }),
+          && receipt?.commit_outcome === "committed"
+          && receipt?.cleanup_status === "pending"
+          && !cleanupClaim.error
+          && Array.isArray(cleanupClaim.data)
+          && cleanupClaim.data.length === 1
+          && !cleanupComplete.error
+          && cleanupComplete.data === true
+          && reconciledReceipt?.commit_outcome === "committed"
+          && reconciledReceipt?.cleanup_status === "reconciled",
+        updateResult.error?.message
+          ?? JSON.stringify({ updatedRow, receipt, cleanupClaim, cleanupComplete, reconciledReceipt }),
       );
 
       const nullRevMod = await service.rpc("moderate_boarding_house_listing", {

@@ -27,7 +27,10 @@ type OperationRecord = {
   operation_id: string;
   listing_id?: string;
   actor_id?: string;
-  status: "staged" | "committed" | "aborted" | "reconciled";
+  commit_outcome: "pending" | "committed" | "aborted";
+  cleanup_status: "pending" | "claimed" | "reconciled";
+  cleanup_claim_token?: string | null;
+  cleanup_claimed_at?: string | null;
   staged_paths: string[];
   retired_paths: string[];
   reconciled_at?: string | null;
@@ -66,6 +69,9 @@ type MockState = {
   cancelRpcOverrideReturn: Array<Record<string, unknown>> | null;
   storageRemoveError: { message: string } | null;
   storageRemoveThrows: Error | null;
+  // Create-listing controls
+  photoInsertError: { message: string } | null;
+  thumbnailUpdateError: { message: string } | null;
   // State tracking
   docs: DocRecord[];
   events: string[];
@@ -73,6 +79,8 @@ type MockState = {
   uploadedPaths: string[];
   removedPaths: string[];
   deletedDocIds: string[];
+  deletedListingIds: string[];
+  redirectCalls: string[];
   notifications: number;
   revalidatedPaths: string[];
 };
@@ -113,12 +121,16 @@ const state: MockState = {
   cancelRpcOverrideReturn: null,
   storageRemoveError: null,
   storageRemoveThrows: null,
+  photoInsertError: null,
+  thumbnailUpdateError: null,
   docs: [],
   events: [],
   rpcCalls: [],
   uploadedPaths: [],
   removedPaths: [],
   deletedDocIds: [],
+  deletedListingIds: [],
+  redirectCalls: [],
   notifications: 0,
   revalidatedPaths: [],
 };
@@ -159,12 +171,16 @@ function resetState(overrides?: Partial<MockState>) {
   state.cancelRpcOverrideReturn = null;
   state.storageRemoveError = null;
   state.storageRemoveThrows = null;
+  state.photoInsertError = null;
+  state.thumbnailUpdateError = null;
   state.docs = [];
   state.events = [];
   state.rpcCalls = [];
   state.uploadedPaths = [];
   state.removedPaths = [];
   state.deletedDocIds = [];
+  state.deletedListingIds = [];
+  state.redirectCalls = [];
   state.notifications = 0;
   state.revalidatedPaths = [];
   if (overrides) Object.assign(state, overrides);
@@ -207,16 +223,22 @@ function createMockServiceClient() {
         if (state.onListingRpcCall) state.onListingRpcCall(args);
         if (state.listingRpcThrows) throw state.listingRpcThrows;
         if (state.listingRpcError) return { data: null, error: state.listingRpcError };
-        applyCommittedListingUpdateToMockDb(args);
         const opId = typeof args.p_operation_id === "string" ? args.p_operation_id : "";
-        if (opId) {
-          state.operations.set(opId, {
-            operation_id: opId,
-            status: "committed",
-            staged_paths: (args.p_staged_paths as string[]) ?? [],
-            retired_paths: (args.p_retired_paths as string[]) ?? [],
-          });
+        if (!opId) {
+          return { data: null, error: { code: "22023", message: "missing_listing_operation_id" } };
         }
+        const existingOp = state.operations.get(opId);
+        if (
+          !existingOp
+          || existingOp.commit_outcome !== "pending"
+          || existingOp.cleanup_status !== "pending"
+        ) {
+          return { data: null, error: { code: "40001", message: "listing_operation_not_staged" } };
+        }
+        applyCommittedListingUpdateToMockDb(args);
+        existingOp.commit_outcome = "committed";
+        existingOp.staged_paths = (args.p_staged_paths as string[]) ?? [];
+        existingOp.retired_paths = (args.p_retired_paths as string[]) ?? [];
         return {
           data: [
             {
@@ -227,6 +249,75 @@ function createMockServiceClient() {
           ],
           error: null,
         };
+      }
+
+      if (name === "claim_single_owner_listing_operation_cleanup") {
+        const opId = String(args.p_operation_id ?? "");
+        const claimToken = String(args.p_claim_token ?? "");
+        const abortIfPending = args.p_abort_if_pending === true;
+        const opRow = state.operations.get(opId);
+        if (!opRow || opRow.cleanup_status !== "pending") {
+          return { data: [], error: null };
+        }
+        if (abortIfPending) {
+          if (opRow.commit_outcome === "committed") return { data: [], error: null };
+          opRow.commit_outcome = "aborted";
+        } else if (opRow.commit_outcome !== "committed") {
+          return { data: [], error: null };
+        }
+        opRow.cleanup_status = "claimed";
+        opRow.cleanup_claim_token = claimToken;
+        opRow.cleanup_claimed_at = String(args.p_now ?? new Date().toISOString());
+        state.events.push(`db:op:claimed:${opId}`);
+        return {
+          data: [
+            {
+              operation_id: opRow.operation_id,
+              listing_id: opRow.listing_id ?? LISTING_UUID,
+              commit_outcome: opRow.commit_outcome,
+              staged_paths: opRow.staged_paths,
+              retired_paths: opRow.retired_paths,
+            },
+          ],
+          error: null,
+        };
+      }
+
+      if (name === "complete_owner_listing_write_operation_cleanup") {
+        const opId = String(args.p_operation_id ?? "");
+        const claimToken = String(args.p_claim_token ?? "");
+        const opRow = state.operations.get(opId);
+        if (
+          !opRow
+          || opRow.cleanup_status !== "claimed"
+          || opRow.cleanup_claim_token !== claimToken
+        ) {
+          return { data: false, error: null };
+        }
+        opRow.cleanup_status = "reconciled";
+        opRow.cleanup_claim_token = null;
+        opRow.cleanup_claimed_at = null;
+        opRow.reconciled_at = String(args.p_now ?? new Date().toISOString());
+        state.events.push(`db:op:reconciled:${opId}`);
+        return { data: true, error: null };
+      }
+
+      if (name === "release_owner_listing_write_operation_cleanup") {
+        const opId = String(args.p_operation_id ?? "");
+        const claimToken = String(args.p_claim_token ?? "");
+        const opRow = state.operations.get(opId);
+        if (
+          !opRow
+          || opRow.cleanup_status !== "claimed"
+          || opRow.cleanup_claim_token !== claimToken
+        ) {
+          return { data: false, error: null };
+        }
+        opRow.cleanup_status = "pending";
+        opRow.cleanup_claim_token = null;
+        opRow.cleanup_claimed_at = null;
+        state.events.push(`db:op:released:${opId}`);
+        return { data: true, error: null };
       }
 
       if (name === "begin_owner_verification_document_upload_atomic") {
@@ -410,7 +501,12 @@ function createMockServiceClient() {
               operation_id: opId,
               listing_id: String(payload.listing_id ?? ""),
               actor_id: String(payload.actor_id ?? ""),
-              status: (payload.status as OperationRecord["status"]) ?? "staged",
+              commit_outcome:
+                (payload.commit_outcome as OperationRecord["commit_outcome"]) ?? "pending",
+              cleanup_status:
+                (payload.cleanup_status as OperationRecord["cleanup_status"]) ?? "pending",
+              cleanup_claim_token: null,
+              cleanup_claimed_at: null,
               staged_paths: (payload.staged_paths as string[]) ?? [],
               retired_paths: (payload.retired_paths as string[]) ?? [],
               reconciled_at: null,
@@ -425,22 +521,23 @@ function createMockServiceClient() {
             const opId = String(eqFilters.operation_id ?? "");
             return { data: state.operations.get(opId) ?? null, error: null };
           }
-          if (op === "update" && payload) {
-            const opId = String(eqFilters.operation_id ?? "");
-            const existing = state.operations.get(opId);
-            const matchesStatus =
-              eqFilters.status === undefined || existing?.status === eqFilters.status;
-            if (existing && matchesStatus) {
-              existing.status = payload.status as OperationRecord["status"];
-              if ("reconciled_at" in payload) {
-                existing.reconciled_at = (payload.reconciled_at as string | null) ?? null;
-              }
-              state.events.push(`db:op:${existing.status}:${opId}`);
-            }
-            return { data: null, error: null };
-          }
+          return { data: null, error: null };
         }
         if (table === "boarding_house_listings") {
+          if (op === "insert") {
+            return { data: { id: LISTING_UUID }, error: null };
+          }
+          if (op === "delete") {
+            state.deletedListingIds.push(String(eqFilters.id ?? ""));
+            state.events.push(`db:listings:delete:${String(eqFilters.id ?? "")}`);
+            return { data: null, error: null };
+          }
+          if (op === "update") {
+            if (state.thumbnailUpdateError && payload && "thumbnail_url" in payload) {
+              return { data: null, error: state.thumbnailUpdateError };
+            }
+            return { data: { id: LISTING_UUID }, error: null };
+          }
           if (inFilters.thumbnail_url) {
             const candidates = inFilters.thumbnail_url as string[];
             return {
@@ -474,6 +571,9 @@ function createMockServiceClient() {
           };
         }
         if (table === "boarding_house_offerings") {
+          if (op === "insert") {
+            return { data: null, error: null };
+          }
           if (inFilters.image_path) {
             const candidates = inFilters.image_path as string[];
             return {
@@ -489,6 +589,12 @@ function createMockServiceClient() {
           };
         }
         if (table === "boarding_house_photos") {
+          if (op === "insert") {
+            if (state.photoInsertError) {
+              return { data: null, error: state.photoInsertError };
+            }
+            return { data: null, error: null };
+          }
           if (inFilters.storage_path) {
             const candidates = inFilters.storage_path as string[];
             return {
@@ -567,7 +673,9 @@ mock.module("next/cache", {
 
 mock.module("next/navigation", {
   namedExports: {
-    redirect() {},
+    redirect(url: string) {
+      state.redirectCalls.push(url);
+    },
   },
 });
 
@@ -879,7 +987,9 @@ test("updateOwnerListing reconciles committed write via durable operation receip
       const opId = String(args.p_operation_id);
       state.operations.set(opId, {
         operation_id: opId,
-        status: "committed",
+        listing_id: LISTING_UUID,
+        commit_outcome: "committed",
+        cleanup_status: "pending",
         staged_paths: (args.p_staged_paths as string[]) ?? [],
         retired_paths: (args.p_retired_paths as string[]) ?? [],
       });
@@ -902,7 +1012,34 @@ test("updateOwnerListing reconciles committed write via durable operation receip
   );
 
   const opId = String(state.rpcCalls[0]?.args.p_operation_id);
-  assert.equal(state.operations.get(opId)?.status, "reconciled");
+  assert.equal(state.operations.get(opId)?.commit_outcome, "committed");
+  assert.equal(state.operations.get(opId)?.cleanup_status, "reconciled");
+});
+
+test("updateOwnerListing NEVER treats a reconciled aborted operation as proof of commit", async () => {
+  resetState({
+    listingRpcError: { code: "40001", message: "listing_operation_not_staged" },
+    onListingRpcCall: (args) => {
+      // Simulate background recovery worker having ALREADY fenced & reconciled this abandoned op as aborted!
+      const opId = String(args.p_operation_id);
+      state.operations.set(opId, {
+        operation_id: opId,
+        listing_id: LISTING_UUID,
+        commit_outcome: "aborted",
+        cleanup_status: "reconciled",
+        staged_paths: (args.p_staged_paths as string[]) ?? [],
+        retired_paths: (args.p_retired_paths as string[]) ?? [],
+        reconciled_at: "2026-12-04T07:05:00.000Z",
+      });
+    },
+  });
+  const { updateOwnerListing } = await ownerActions;
+
+  const result = await updateOwnerListing(LISTING_UUID, makeListingUpdateFormData());
+  assert.ok(result.error, "reconciled aborted op MUST return an error, never success");
+  assert.match(result.error ?? "", /expired|superseded/i);
+  assert.equal(result.message, undefined);
+  assert.deepEqual(state.removedPaths, [], "must not re-run cleanup on already reconciled op");
 });
 
 test("updateOwnerListing cleans up ONLY staged media on definitive DB rollback rejection (SQLSTATE 40001 / listing_conflict)", async () => {
@@ -917,6 +1054,13 @@ test("updateOwnerListing cleans up ONLY staged media on definitive DB rollback r
   assert.deepEqual([...state.removedPaths].sort(), [...state.uploadedPaths].sort());
   assert.equal(state.removedPaths.includes(APPROVED_PHOTO_2), false);
   assert.equal(state.removedPaths.includes(VALID_ROOM_PATH), false);
+  const opId = String(state.rpcCalls[0]?.args.p_operation_id);
+  const claimIdx = state.events.indexOf(`db:op:claimed:${opId}`);
+  const removeIdx = state.events.findIndex((e) => e.startsWith("storage:remove:"));
+  const reconcileIdx = state.events.indexOf(`db:op:reconciled:${opId}`);
+  assert.ok(claimIdx >= 0 && removeIdx > claimIdx && reconcileIdx > removeIdx);
+  assert.equal(state.operations.get(opId)?.commit_outcome, "aborted");
+  assert.equal(state.operations.get(opId)?.cleanup_status, "reconciled");
 });
 
 test("updateOwnerListing passes operation_id, staged_paths, retired_paths and reconciles receipt after clean commit", async () => {
@@ -925,9 +1069,10 @@ test("updateOwnerListing passes operation_id, staged_paths, retired_paths and re
 
   const result = await updateOwnerListing(LISTING_UUID, makeListingUpdateFormData());
   assert.equal(result.error, undefined);
-  assert.equal(state.rpcCalls.length, 1);
+  const updateRpc = state.rpcCalls.find((c) => c.name === "update_owner_listing_atomic");
+  assert.ok(updateRpc);
 
-  const rpcArgs = state.rpcCalls[0]!.args;
+  const rpcArgs = updateRpc.args;
   const opId = String(rpcArgs.p_operation_id);
   assert.match(opId, /^[0-9a-f-]{36}$/i);
   assert.deepEqual(rpcArgs.p_staged_paths, state.uploadedPaths);
@@ -936,15 +1081,17 @@ test("updateOwnerListing passes operation_id, staged_paths, retired_paths and re
     [APPROVED_PHOTO_2, VALID_ROOM_PATH].sort(),
   );
 
-  // Retired media deleted strictly after RPC commit and operation marked reconciled.
+  // Retired media deleted strictly after RPC commit + cleanup claim, then completed.
   const rpcIdx = state.events.indexOf("rpc:update_owner_listing_atomic");
+  const claimIdx = state.events.indexOf(`db:op:claimed:${opId}`);
   const removeIdx = state.events.findIndex((e) => e.startsWith("storage:remove:"));
   const reconcileIdx = state.events.indexOf(`db:op:reconciled:${opId}`);
-  assert.ok(rpcIdx >= 0 && removeIdx > rpcIdx && reconcileIdx > removeIdx);
-  assert.equal(state.operations.get(opId)?.status, "reconciled");
+  assert.ok(rpcIdx >= 0 && claimIdx > rpcIdx && removeIdx > claimIdx && reconcileIdx > removeIdx);
+  assert.equal(state.operations.get(opId)?.commit_outcome, "committed");
+  assert.equal(state.operations.get(opId)?.cleanup_status, "reconciled");
 });
 
-test("updateOwnerListing leaves receipt in committed status when retired storage cleanup fails", async () => {
+test("updateOwnerListing releases cleanup claim (leaving commit_outcome='committed', cleanup_status='pending') when retired storage cleanup fails", async () => {
   resetState({
     storageRemoveError: { message: "transient storage failure" },
   });
@@ -954,10 +1101,16 @@ test("updateOwnerListing leaves receipt in committed status when retired storage
   assert.equal(result.error, undefined);
   const opId = String(state.rpcCalls[0]?.args.p_operation_id);
   assert.equal(
-    state.operations.get(opId)?.status,
+    state.operations.get(opId)?.commit_outcome,
     "committed",
     "receipt must remain committed when retired cleanup failed",
   );
+  assert.equal(
+    state.operations.get(opId)?.cleanup_status,
+    "pending",
+    "cleanup claim must be released back to pending so worker can retry",
+  );
+  assert.ok(state.events.includes(`db:op:released:${opId}`));
 });
 
 test("updateOwnerListing quarantines out-of-namespace historical listing photo paths without deleting them", async () => {
@@ -1028,18 +1181,102 @@ test("updateOwnerListing reserves staged operation BEFORE any Storage upload and
   const firstUploadIdx = state.events.findIndex((e) => e.startsWith("storage:upload:"));
   assert.ok(reserveIdx >= 0 && firstUploadIdx > reserveIdx, `Expected reservation before upload, got: ${state.events.join(" -> ")}`);
 
-  // Definitive DB rollback -> transitions staged -> aborted -> reconciled!
+  // Definitive DB rollback -> claims & fences pending -> aborted, cleans staged paths, completes cleanup!
   resetState({ listingRpcError: { code: "40001", message: "listing_conflict" } });
   const rollbackRes = await updateOwnerListing(LISTING_UUID, makeListingUpdateFormData());
   assert.match(rollbackRes.error ?? "", /updated elsewhere/i);
   const opId = String(state.rpcCalls[0]?.args.p_operation_id);
-  assert.equal(state.operations.get(opId)?.status, "reconciled");
+  assert.equal(state.operations.get(opId)?.commit_outcome, "aborted");
+  assert.equal(state.operations.get(opId)?.cleanup_status, "reconciled");
 
-  // Uncertain RPC throw -> leaves reservation in 'staged' and deletes ZERO files!
+  // Uncertain RPC throw -> leaves reservation in 'pending' and deletes ZERO files!
   resetState({ listingRpcThrows: new Error("socket hang up") });
   const uncertainRes = await updateOwnerListing(LISTING_UUID, makeListingUpdateFormData());
   assert.match(uncertainRes.error ?? "", /could not confirm/i);
   const uncertainOpId = String(state.rpcCalls[0]?.args.p_operation_id);
-  assert.equal(state.operations.get(uncertainOpId)?.status, "staged");
+  assert.equal(state.operations.get(uncertainOpId)?.commit_outcome, "pending");
+  assert.equal(state.operations.get(uncertainOpId)?.cleanup_status, "pending");
   assert.deepEqual(state.removedPaths, []);
+});
+
+// ============================================================================
+// Dot 4 UX: createOwnerListing failed gallery save must NOT redirect as saved
+// ============================================================================
+
+function makeCreateListingFormData(): FormData {
+  const fd = new FormData();
+  fd.set("name", "Sunset Dormitory");
+  fd.set("description", "Cozy student rooms near upper campus.");
+  fd.set("addressLine", "Pangasugan Highway");
+  fd.set("latitude", "10.7445");
+  fd.set("longitude", "124.7921");
+  fd.set("contactPhone", "09171234567");
+  fd.append("occupancyPolicies", "any_gender");
+  fd.append("safetyFeatures", "cctv");
+  fd.set(
+    "offerings",
+    JSON.stringify([
+      {
+        label: "Single Room",
+        roomType: "private_room",
+        monthlyPrice: 3000,
+        availableSlots: 2,
+        hasAircon: false,
+        privateBathroom: true,
+        image: { t: "new" },
+        imagePath: null,
+      },
+    ]),
+  );
+  fd.append(
+    "offeringImages",
+    new File([new Uint8Array([1, 2, 3, 4])], "room-1.png", { type: "image/png" }),
+  );
+  fd.set("photoManifest", JSON.stringify([{ t: "n" }]));
+  fd.append(
+    "photos",
+    new File([new Uint8Array([5, 6, 7, 8])], "gallery-1.png", { type: "image/png" }),
+  );
+  return fd;
+}
+
+test("createOwnerListing returns { error }, cleans up uploads & draft, and does NOT redirect when gallery upload fails", async () => {
+  // Attempt 0 = offering image succeeds; attempt 1 = gallery photo upload fails.
+  resetState({
+    existingPhotos: [],
+    uploadBehaviorByAttempt: ["ok", "error"],
+  });
+  const { createOwnerListing } = await ownerActions;
+
+  const result = await createOwnerListing(makeCreateListingFormData());
+  assert.match(result.error ?? "", /could not upload your photos/i);
+  assert.deepEqual(state.redirectCalls, [], "must NOT redirect when gallery upload fails");
+  assert.deepEqual(state.deletedListingIds, [LISTING_UUID], "must roll back draft listing on gallery failure");
+  assert.equal(state.uploadedPaths.length, 1);
+  assert.deepEqual(state.removedPaths, state.uploadedPaths, "must clean up uploaded offering image");
+});
+
+test("createOwnerListing returns { error }, cleans up uploads & draft, and does NOT redirect when gallery photo DB commit fails", async () => {
+  resetState({
+    existingPhotos: [],
+    photoInsertError: { message: "db constraint failure" },
+  });
+  const { createOwnerListing } = await ownerActions;
+
+  const result = await createOwnerListing(makeCreateListingFormData());
+  assert.ok(result.error, "must return an error when gallery photo DB insert fails");
+  assert.deepEqual(state.redirectCalls, [], "must NOT redirect when gallery photo DB insert fails");
+  assert.deepEqual(state.deletedListingIds, [LISTING_UUID], "must roll back draft listing");
+  assert.equal(state.uploadedPaths.length, 2);
+  assert.deepEqual([...state.removedPaths].sort(), [...state.uploadedPaths].sort());
+});
+
+test("createOwnerListing redirects to /owner when listing, offerings, and gallery photos all succeed", async () => {
+  resetState({ existingPhotos: [] });
+  const { createOwnerListing } = await ownerActions;
+
+  await createOwnerListing(makeCreateListingFormData());
+  assert.deepEqual(state.redirectCalls, ["/owner"]);
+  assert.deepEqual(state.deletedListingIds, []);
+  assert.equal(state.uploadedPaths.length, 2);
 });

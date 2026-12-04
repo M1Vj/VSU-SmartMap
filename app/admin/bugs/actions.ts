@@ -1,5 +1,7 @@
 "use server";
 
+import { randomUUID } from "node:crypto";
+
 import { revalidatePath } from "next/cache";
 import { z } from "zod";
 
@@ -34,6 +36,72 @@ const SAFE_LEGACY_WEBP_FILENAME = /^[a-z0-9][a-z0-9._-]*\.webp$/i;
 const STORAGE_OBJECT_URL_PREFIX =
   /^\/storage\/v1\/object\/(?:public|authenticated|sign)\/([^/]+)\/(.+)$/;
 const REFERENCE_PAGE_SIZE = 200;
+const BUG_MIGRATION_CLAIM_LEASE_SECONDS = 900;
+const MIGRATION_IN_PROGRESS_ERROR =
+  "This bug report has an active screenshot migration in progress. Wait for migration to finish and retry.";
+
+type ClaimedBugReportRow = {
+  id: string;
+  screenshot_url: string | null;
+  screenshot_object_path: string | null;
+};
+
+function getRpcErrorInfo(error: unknown): { code: string; message: string } {
+  if (!error || typeof error !== "object") {
+    return { code: "", message: "" };
+  }
+  const record = error as { code?: unknown; message?: unknown };
+  return {
+    code: typeof record.code === "string" ? record.code : "",
+    message: typeof record.message === "string" ? record.message : "",
+  };
+}
+
+function extractClaimedBugReportRow(
+  data: unknown,
+  expectedBugId: string,
+): ClaimedBugReportRow | null {
+  const candidate = Array.isArray(data) ? data[0] : data;
+  if (!candidate || typeof candidate !== "object") return null;
+  const record = candidate as Record<string, unknown>;
+  if (
+    typeof record.id !== "string" ||
+    record.id.toLowerCase() !== expectedBugId.toLowerCase()
+  ) {
+    return null;
+  }
+  return {
+    id: record.id,
+    screenshot_url:
+      typeof record.screenshot_url === "string" ? record.screenshot_url : null,
+    screenshot_object_path:
+      typeof record.screenshot_object_path === "string"
+        ? record.screenshot_object_path
+        : null,
+  };
+}
+
+async function releaseBugScreenshotMigrationClaim(
+  adminClient: ReturnType<typeof getSupabaseServiceRoleClient>,
+  bugId: string,
+  claimToken: string,
+): Promise<void> {
+  try {
+    await adminClient.rpc("release_bug_screenshot_migration", {
+      p_bug_id: bugId,
+      p_claim_token: claimToken,
+    });
+  } catch (releaseError) {
+    console.warn(
+      "Failed to release bug report deletion claim; lease will expire automatically.",
+      {
+        bugId,
+        message:
+          releaseError instanceof Error ? releaseError.message : "unknown_error",
+      },
+    );
+  }
+}
 
 function isAllowedProjectProtocol(value: URL, project: URL): boolean {
   if (value.protocol === "https:" && project.protocol === "https:") return true;
@@ -285,7 +353,6 @@ export async function updateBugReportStatusAction(
 }
 
 export async function deleteBugReportAction(id: string): Promise<ActionResult> {
-  // Phase A (100% read-only validation & planning — ZERO mutations):
   // 1) Admin auth & input validation
   await requireAdminSession();
 
@@ -294,130 +361,171 @@ export async function deleteBugReportAction(id: string): Promise<ActionResult> {
     return { error: "Invalid bug report ID." };
   }
 
-  // 2) Load target row
+  // 2) Acquire shared Postgres row-scoped claim (coordinated with cross-host
+  // screenshot migration workers via a 15-minute lease) before any reads/mutations.
   const adminClient = getSupabaseServiceRoleClient();
-  const { data: report, error: fetchError } = await adminClient
-    .from("bug_reports")
-    .select("id, screenshot_object_path, screenshot_url")
-    .eq("id", parsedId.data)
-    .maybeSingle();
-
-  if (fetchError) {
-    return { error: "Failed to load bug report." };
-  }
-
-  if (!report) {
-    return { error: "Bug report not found." };
-  }
-
-  // 3) Validate private screenshot_object_path strict <bugId>/<uuid>.webp ownership
-  const privateObjectPath = getOwnedPrivateBugScreenshotPath(
-    report.screenshot_object_path,
-    parsedId.data,
-  );
-  if (report.screenshot_object_path && !privateObjectPath) {
-    console.warn(
-      "Skipping unowned or malformed private bug screenshot path during deletion.",
-      { bugId: parsedId.data },
-    );
-  }
-
-  // 4) Validate legacy screenshot_url strict bug-reports/<bugId>/<safe>.webp ownership
-  const legacyScreenshotPath = getOwnedLegacyBugScreenshotPath(
-    report.screenshot_url,
-    parsedId.data,
-  );
-  if (report.screenshot_url && !legacyScreenshotPath) {
-    console.warn(
-      "Skipping unowned or malformed legacy bug screenshot URL during deletion.",
-      { bugId: parsedId.data },
-    );
-  }
-
-  // 5) Migration fence coordination: refuse destructive deletion while a row
-  // has BOTH a valid private screenshot_object_path AND a non-null screenshot_url
-  // (the in-progress migration transition state) so admin deletion never races
-  // an active or interrupted migration.
-  const hasNonNullLegacyUrl =
-    typeof report.screenshot_url === "string" && report.screenshot_url.length > 0;
-  if (privateObjectPath && hasNonNullLegacyUrl) {
+  const claimToken = randomUUID();
+  let claimData: unknown;
+  let claimError: unknown;
+  try {
+    const rpcResult = await adminClient.rpc("claim_bug_report_for_admin_delete", {
+      p_bug_id: parsedId.data,
+      p_claim_token: claimToken,
+      p_lease_seconds: BUG_MIGRATION_CLAIM_LEASE_SECONDS,
+    });
+    claimData = rpcResult.data;
+    claimError = rpcResult.error;
+  } catch {
     return {
-      error:
-        "This bug report has an active screenshot migration in progress. Wait for migration to finish and retry.",
+      error: "Failed to lock bug report for deletion. Please retry.",
     };
   }
 
-  // 6) Run live paginated cross-row legacy reference check BEFORE any Storage
-  // mutation so a reference-check error aborts with zero Storage or DB writes.
-  const plannedRemovals: Array<{
-    bucket: string;
-    path: string;
-    failureMessage: string;
-  }> = [];
-
-  if (privateObjectPath) {
-    plannedRemovals.push({
-      bucket: BUG_SCREENSHOT_BUCKET,
-      path: privateObjectPath,
-      failureMessage:
-        "Failed to remove bug report screenshot from storage. The report was preserved so you can retry deletion.",
-    });
+  if (claimError) {
+    const { code, message } = getRpcErrorInfo(claimError);
+    if (
+      code === "40001" ||
+      message.includes("bug_screenshot_migration_in_progress")
+    ) {
+      return { error: MIGRATION_IN_PROGRESS_ERROR };
+    }
+    if (code === "P0002" || message.includes("bug_report_not_found")) {
+      return { error: "Bug report not found." };
+    }
+    return {
+      error: "Failed to lock bug report for deletion. Please retry.",
+    };
   }
 
-  if (legacyScreenshotPath) {
-    const refCheck = await hasOtherLegacyScreenshotReference(
-      adminClient,
-      parsedId.data,
-      legacyScreenshotPath,
-    );
-    if (!refCheck.ok) {
-      return {
-        error:
-          "Failed to verify bug screenshot references before deletion. The report was preserved so you can retry deletion.",
-      };
-    }
+  if (
+    claimData === null ||
+    claimData === undefined ||
+    (Array.isArray(claimData) && claimData.length === 0)
+  ) {
+    return { error: "Bug report not found." };
+  }
 
-    if (refCheck.referenced) {
+  const report = extractClaimedBugReportRow(claimData, parsedId.data);
+  if (!report) {
+    await releaseBugScreenshotMigrationClaim(adminClient, parsedId.data, claimToken);
+    return {
+      error: "Failed to lock bug report for deletion. Please retry.",
+    };
+  }
+
+  let deleted = false;
+  try {
+    // Phase A (100% read-only validation & planning under the shared row claim):
+    // 3) Validate private screenshot_object_path strict <bugId>/<uuid>.webp ownership
+    const privateObjectPath = getOwnedPrivateBugScreenshotPath(
+      report.screenshot_object_path,
+      parsedId.data,
+    );
+    if (report.screenshot_object_path && !privateObjectPath) {
       console.warn(
-        "Skipping legacy bug screenshot removal because another report references the same object.",
+        "Skipping unowned or malformed private bug screenshot path during deletion.",
         { bugId: parsedId.data },
       );
-    } else {
+    }
+
+    // 4) Validate legacy screenshot_url strict bug-reports/<bugId>/<safe>.webp ownership
+    const legacyScreenshotPath = getOwnedLegacyBugScreenshotPath(
+      report.screenshot_url,
+      parsedId.data,
+    );
+    if (report.screenshot_url && !legacyScreenshotPath) {
+      console.warn(
+        "Skipping unowned or malformed legacy bug screenshot URL during deletion.",
+        { bugId: parsedId.data },
+      );
+    }
+
+    // 5) Defense-in-depth mid-migration guard (also enforced in claim_bug_report_for_admin_delete)
+    const hasNonNullLegacyUrl =
+      typeof report.screenshot_url === "string" && report.screenshot_url.length > 0;
+    if (privateObjectPath && hasNonNullLegacyUrl) {
+      return { error: MIGRATION_IN_PROGRESS_ERROR };
+    }
+
+    // 6) Run live paginated cross-row legacy reference check BEFORE any Storage
+    // mutation so a reference-check error aborts with zero Storage or DB writes.
+    const plannedRemovals: Array<{
+      bucket: string;
+      path: string;
+      failureMessage: string;
+    }> = [];
+
+    if (privateObjectPath) {
       plannedRemovals.push({
-        bucket: STORAGE_BUCKETS.facilityImages,
-        path: legacyScreenshotPath,
+        bucket: BUG_SCREENSHOT_BUCKET,
+        path: privateObjectPath,
         failureMessage:
-          "Failed to remove legacy bug report screenshot from storage. The report was preserved so you can retry deletion.",
+          "Failed to remove bug report screenshot from storage. The report was preserved so you can retry deletion.",
       });
     }
-  }
 
-  // Phase B (Mutations — only after ALL Phase A read-only checks succeed):
-  // 1) Delete planned owned Storage object(s) strictly BEFORE deleting the DB row
-  // so any non-404 removal failure preserves the row and remaining pointers for retry.
-  for (const removal of plannedRemovals) {
-    try {
-      const { error: removeError } = await adminClient.storage
-        .from(removal.bucket)
-        .remove([removal.path]);
-      if (removeError && !isMissingStorageObjectError(removeError)) {
-        return { error: removal.failureMessage };
+    if (legacyScreenshotPath) {
+      const refCheck = await hasOtherLegacyScreenshotReference(
+        adminClient,
+        parsedId.data,
+        legacyScreenshotPath,
+      );
+      if (!refCheck.ok) {
+        return {
+          error:
+            "Failed to verify bug screenshot references before deletion. The report was preserved so you can retry deletion.",
+        };
       }
-    } catch (error) {
-      if (!isMissingStorageObjectError(error)) {
-        return { error: removal.failureMessage };
+
+      if (refCheck.referenced) {
+        console.warn(
+          "Skipping legacy bug screenshot removal because another report references the same object.",
+          { bugId: parsedId.data },
+        );
+      } else {
+        plannedRemovals.push({
+          bucket: STORAGE_BUCKETS.facilityImages,
+          path: legacyScreenshotPath,
+          failureMessage:
+            "Failed to remove legacy bug report screenshot from storage. The report was preserved so you can retry deletion.",
+        });
       }
     }
-  }
 
-  // 2) Delete bug_reports row strictly AFTER Storage cleanup succeeds.
-  const { error: deleteError } = await adminClient
-    .from("bug_reports")
-    .delete()
-    .eq("id", parsedId.data);
+    // Phase B (Mutations — only after ALL Phase A read-only checks succeed):
+    // 1) Delete planned owned Storage object(s) strictly BEFORE deleting the DB row
+    // so any non-404 removal failure preserves the row and releases the claim for retry.
+    for (const removal of plannedRemovals) {
+      try {
+        const { error: removeError } = await adminClient.storage
+          .from(removal.bucket)
+          .remove([removal.path]);
+        if (removeError && !isMissingStorageObjectError(removeError)) {
+          return { error: removal.failureMessage };
+        }
+      } catch (error) {
+        if (!isMissingStorageObjectError(error)) {
+          return { error: removal.failureMessage };
+        }
+      }
+    }
 
-  if (deleteError) {
-    return { error: "Failed to delete bug report." };
+    // 2) Delete bug_reports row strictly AFTER Storage cleanup succeeds, bound to our claimToken.
+    const { error: deleteError, count: deletedCount } = await adminClient
+      .from("bug_reports")
+      .delete({ count: "exact" })
+      .eq("id", parsedId.data)
+      .eq("screenshot_migration_claim_token", claimToken);
+
+    if (deleteError || deletedCount === 0) {
+      return { error: "Failed to delete bug report." };
+    }
+
+    deleted = true;
+  } finally {
+    if (!deleted) {
+      await releaseBugScreenshotMigrationClaim(adminClient, parsedId.data, claimToken);
+    }
   }
 
   revalidatePath("/admin/bugs");

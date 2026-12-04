@@ -30,7 +30,14 @@ let fetchReportResult: {
 };
 let otherLegacyRows: Array<{ id: string; screenshot_url: string | null }> = [];
 let refCheckError: { message: string } | null = null;
+let claimRpcError: { code?: string; message: string } | null = null;
+let claimReturnAsObject = false;
+let claimCalls: Array<{ p_bug_id: string; p_claim_token: string; p_lease_seconds: number }> = [];
+let releaseCalls: Array<{ p_bug_id: string; p_claim_token: string }> = [];
+let activeClaimToken: string | null = null;
 let deleteError: { message: string } | null = null;
+let deleteCountOverride: number | null = null;
+let deleteCalls: Array<Record<string, unknown>> = [];
 let deletedIds: string[] = [];
 let removedPaths: Array<{ bucket: string; paths: string[] }> = [];
 let removeErrorsByBucket: Record<
@@ -66,6 +73,64 @@ mock.module("@/lib/supabase/server-client", {
     getSupabaseServiceRoleClient() {
       serviceClientCreations += 1;
       return {
+        async rpc(fnName: string, args: Record<string, unknown>) {
+          if (fnName === "claim_bug_report_for_admin_delete") {
+            events.push("rpc:claim-delete");
+            const p_bug_id = String(args.p_bug_id ?? "");
+            const p_claim_token = String(args.p_claim_token ?? "");
+            const p_lease_seconds = Number(args.p_lease_seconds ?? 0);
+            claimCalls.push({ p_bug_id, p_claim_token, p_lease_seconds });
+
+            if (claimRpcError) {
+              return { data: null, error: claimRpcError };
+            }
+            if (fetchReportResult.error) {
+              return { data: null, error: fetchReportResult.error };
+            }
+            if (!fetchReportResult.data) {
+              return {
+                data: null,
+                error: { code: "P0002", message: "bug_report_not_found" },
+              };
+            }
+            if (
+              fetchReportResult.data.screenshot_object_path != null &&
+              fetchReportResult.data.screenshot_url != null
+            ) {
+              return {
+                data: null,
+                error: {
+                  code: "40001",
+                  message: "bug_screenshot_migration_in_progress",
+                },
+              };
+            }
+            activeClaimToken = p_claim_token;
+            const row = {
+              id: fetchReportResult.data.id,
+              screenshot_url: fetchReportResult.data.screenshot_url,
+              screenshot_object_path:
+                fetchReportResult.data.screenshot_object_path ?? null,
+            };
+            return {
+              data: claimReturnAsObject ? row : [row],
+              error: null,
+            };
+          }
+
+          if (fnName === "release_bug_screenshot_migration") {
+            events.push("rpc:release-claim");
+            const p_bug_id = String(args.p_bug_id ?? "");
+            const p_claim_token = String(args.p_claim_token ?? "");
+            releaseCalls.push({ p_bug_id, p_claim_token });
+            if (activeClaimToken === p_claim_token) {
+              activeClaimToken = null;
+            }
+            return { data: true, error: null };
+          }
+
+          throw new Error(`Unexpected RPC call: ${fnName}`);
+        },
         from(table: string) {
           assert.equal(table, "bug_reports");
           return {
@@ -123,14 +188,41 @@ mock.module("@/lib/supabase/server-client", {
                 },
               };
             },
-            delete() {
-              return {
-                async eq(_column: string, id: string) {
-                  events.push(`db:delete:${id}`);
+            delete(_opts?: { count?: string }) {
+              const filters: Record<string, unknown> = {};
+              const executeDelete = () => {
+                const id = String(filters.id ?? "");
+                events.push(`db:delete:${id}`);
+                deleteCalls.push({ ...filters });
+                if (deleteError) {
+                  return { error: deleteError, count: 0 };
+                }
+                const count =
+                  deleteCountOverride !== null
+                    ? deleteCountOverride
+                    : activeClaimToken &&
+                        filters.screenshot_migration_claim_token === activeClaimToken
+                      ? 1
+                      : 0;
+                if (count === 1) {
                   deletedIds.push(id);
-                  return { error: deleteError };
+                  activeClaimToken = null;
+                }
+                return { error: null, count };
+              };
+              const builder = {
+                eq(column: string, value: unknown) {
+                  filters[column] = value;
+                  return builder;
+                },
+                then<TResult1 = unknown, TResult2 = never>(
+                  onFulfilled?: ((value: unknown) => TResult1 | PromiseLike<TResult1>) | null,
+                  onRejected?: ((reason: unknown) => TResult2 | PromiseLike<TResult2>) | null,
+                ) {
+                  return Promise.resolve(executeDelete()).then(onFulfilled, onRejected);
                 },
               };
+              return builder;
             },
           };
         },
@@ -177,7 +269,14 @@ function reset() {
   };
   otherLegacyRows = [];
   refCheckError = null;
+  claimRpcError = null;
+  claimReturnAsObject = false;
+  claimCalls = [];
+  releaseCalls = [];
+  activeClaimToken = null;
   deleteError = null;
+  deleteCountOverride = null;
+  deleteCalls = [];
   deletedIds = [];
   removedPaths = [];
   removeErrorsByBucket = {};
@@ -510,28 +609,28 @@ test("deleteBugReportAction deletes DB row cleanly when Storage removal returns 
 test("deleteBugReportAction finishes ALL read-only checks (including legacy reference check) strictly BEFORE the first storage.remove", async () => {
   const { deleteBugReportAction } = await actionsModule;
 
-  // Case 1: Normal legacy deletion executes db:fetch -> db:ref-check -> storage:remove -> db:delete.
+  // Case 1: Normal legacy deletion executes rpc:claim-delete -> db:ref-check -> storage:remove -> db:delete.
   reset();
   const okResult = await deleteBugReportAction(VALID_BUG_ID);
   assert.deepEqual(okResult, { success: true });
-  const fetchIdx = events.indexOf("db:fetch");
+  const claimIdx = events.indexOf("rpc:claim-delete");
   const refCheckIdx = events.indexOf("db:ref-check");
   const firstStorageRemoveIdx = events.findIndex((e) => e.startsWith("storage:remove:"));
   const dbDeleteIdx = events.indexOf(`db:delete:${VALID_BUG_ID}`);
-  assert.ok(fetchIdx >= 0, "Expected db:fetch event");
-  assert.ok(refCheckIdx > fetchIdx, "Expected db:ref-check after db:fetch");
+  assert.ok(claimIdx >= 0, "Expected rpc:claim-delete event");
+  assert.ok(refCheckIdx > claimIdx, "Expected db:ref-check after rpc:claim-delete");
   assert.ok(
     firstStorageRemoveIdx > refCheckIdx,
     "Expected all read-only checks (db:ref-check) strictly before the first storage.remove",
   );
   assert.ok(dbDeleteIdx > firstStorageRemoveIdx, "Expected db:delete strictly after storage.remove");
 
-  // Case 2: Unowned private path + valid legacy URL when ref check fails -> ZERO storage.remove and ZERO db:delete.
+  // Case 2: Unowned private path + valid legacy URL when ref check fails -> ZERO storage.remove and ZERO db:delete, AND claim released!
   reset();
   fetchReportResult = {
     data: {
       id: VALID_BUG_ID,
-      screenshot_object_path: `${OTHER_BUG_ID}/${VALID_UPLOAD_ID}.webp`,
+      screenshot_object_path: null,
       screenshot_url: `https://project.supabase.co/storage/v1/object/public/smartmap-bucket/bug-reports/${VALID_BUG_ID}/${VALID_UPLOAD_ID}.webp`,
     },
     error: null,
@@ -543,6 +642,9 @@ test("deleteBugReportAction finishes ALL read-only checks (including legacy refe
   assert.equal(removedPaths.length, 0);
   assert.equal(deletedIds.length, 0);
   assert.equal(revalidatedPaths.length, 0);
+  assert.equal(releaseCalls.length, 1);
+  assert.equal(releaseCalls[0]?.p_bug_id, VALID_BUG_ID);
+  assert.equal(releaseCalls[0]?.p_claim_token, claimCalls[0]?.p_claim_token);
 });
 
 test("deleteBugReportAction blocks deletion with retryable error and ZERO mutations when row is mid-migration (both valid screenshot_object_path and non-null screenshot_url)", async () => {
@@ -584,6 +686,103 @@ test("deleteBugReportAction blocks deletion with retryable error and ZERO mutati
     assert.equal(removedPaths.length, 0, `Must perform ZERO storage removals for: ${tc.label}`);
     assert.equal(deletedIds.length, 0, `Must perform ZERO DB deletions for: ${tc.label}`);
     assert.equal(revalidatedPaths.length, 0, `Must not revalidate paths for: ${tc.label}`);
-    assert.deepEqual(events, ["db:fetch"], `Must abort before ref-check/storage/delete for: ${tc.label}`);
+    assert.equal(releaseCalls.length, 0, `Must not release an unacquired claim for: ${tc.label}`);
+    assert.deepEqual(events, ["rpc:claim-delete"], `Must abort at claim RPC for: ${tc.label}`);
+  }
+});
+
+test("deleteBugReportAction blocks deletion with ZERO Storage/DB mutations when another host holds an active migration claim (40001)", async () => {
+  const { deleteBugReportAction } = await actionsModule;
+
+  reset();
+  claimRpcError = {
+    code: "40001",
+    message: "bug_screenshot_migration_in_progress",
+  };
+
+  const result = await deleteBugReportAction(VALID_BUG_ID);
+  assert.deepEqual(result, {
+    error:
+      "This bug report has an active screenshot migration in progress. Wait for migration to finish and retry.",
+  });
+  assert.equal(removedPaths.length, 0);
+  assert.equal(deletedIds.length, 0);
+  assert.equal(revalidatedPaths.length, 0);
+  assert.equal(releaseCalls.length, 0);
+  assert.deepEqual(events, ["rpc:claim-delete"]);
+  assert.equal(claimCalls[0]?.p_bug_id, VALID_BUG_ID);
+  assert.equal(claimCalls[0]?.p_lease_seconds, 900);
+});
+
+test("deleteBugReportAction handles bug_report_not_found (P0002) and unexpected claim RPC failures safely", async () => {
+  const { deleteBugReportAction } = await actionsModule;
+
+  reset();
+  fetchReportResult = { data: null, error: null };
+  assert.deepEqual(await deleteBugReportAction(VALID_BUG_ID), {
+    error: "Bug report not found.",
+  });
+  assert.equal(removedPaths.length, 0);
+  assert.equal(deletedIds.length, 0);
+  assert.equal(releaseCalls.length, 0);
+
+  reset();
+  claimRpcError = { code: "XX000", message: "pg pool exhausted" };
+  const errResult = await deleteBugReportAction(VALID_BUG_ID);
+  assert.ok(errResult.error);
+  assert.match(errResult.error, /retry/i);
+  assert.equal(removedPaths.length, 0);
+  assert.equal(deletedIds.length, 0);
+  assert.equal(releaseCalls.length, 0);
+});
+
+test("deleteBugReportAction releases the shared Postgres claim in finally when Storage removal fails while preserving the DB row", async () => {
+  const { deleteBugReportAction } = await actionsModule;
+
+  reset();
+  fetchReportResult = {
+    data: {
+      id: VALID_BUG_ID,
+      screenshot_object_path: `${VALID_BUG_ID}/${VALID_UPLOAD_ID}.webp`,
+      screenshot_url: null,
+    },
+    error: null,
+  };
+  removeErrorsByBucket["bug-report-screenshots"] = {
+    status: 500,
+    message: "Transient storage outage",
+  };
+
+  const result = await deleteBugReportAction(VALID_BUG_ID);
+  assert.ok(result.error);
+  assert.match(result.error, /retry/i);
+  assert.equal(deletedIds.length, 0);
+  assert.equal(revalidatedPaths.length, 0);
+  assert.equal(claimCalls.length, 1);
+  assert.equal(releaseCalls.length, 1);
+  assert.equal(releaseCalls[0]?.p_bug_id, VALID_BUG_ID);
+  assert.equal(releaseCalls[0]?.p_claim_token, claimCalls[0]?.p_claim_token);
+  assert.equal(activeClaimToken, null);
+});
+
+test("deleteBugReportAction binds final DB delete to screenshot_migration_claim_token and handles both array and object RPC return shapes", async () => {
+  const { deleteBugReportAction } = await actionsModule;
+
+  for (const returnAsObject of [false, true]) {
+    reset();
+    claimReturnAsObject = returnAsObject;
+    const result = await deleteBugReportAction(VALID_BUG_ID);
+    assert.deepEqual(result, { success: true });
+    assert.equal(claimCalls.length, 1);
+    assert.equal(deleteCalls.length, 1);
+    assert.deepEqual(deleteCalls[0], {
+      id: VALID_BUG_ID,
+      screenshot_migration_claim_token: claimCalls[0]?.p_claim_token,
+    });
+    assert.equal(
+      releaseCalls.length,
+      0,
+      "Must not call release_bug_screenshot_migration when row delete succeeded",
+    );
   }
 });

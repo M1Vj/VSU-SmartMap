@@ -6,6 +6,7 @@ import {
   CHAT_ANSWER_CACHE_BEHAVIOR_VERSION,
   computeChatAnswerCacheExpiresAt,
   computeEventFactHash,
+  computeEventSetHash,
   computeFacilityFactHash,
   computeFacilityPromptFactHash,
   createPromptFacilitySnapshot,
@@ -34,13 +35,13 @@ test("getChatQuestionHash produces stable hashes for equivalent questions", () =
 });
 
 test("getChatQuestionHash invalidates entries when release behavior changes", () => {
-  assert.equal(CHAT_ANSWER_CACHE_BEHAVIOR_VERSION, "v6");
-  const legacyV5Hash = createHash("sha256")
-    .update("v5|release-a|where is the library")
+  assert.equal(CHAT_ANSWER_CACHE_BEHAVIOR_VERSION, "v7");
+  const legacyV6Hash = createHash("sha256")
+    .update("v6|release-a|where is the library")
     .digest("hex");
   assert.notEqual(
     getChatQuestionHash("Where is the library?", "release-a"),
-    legacyV5Hash,
+    legacyV6Hash,
   );
   assert.notEqual(
     getChatQuestionHash("Where is the library?", "release-a"),
@@ -124,6 +125,46 @@ test("computeEventFactHash is deterministic, id/eventId normalized, and sensitiv
       `expected event factHash change for mutation: ${JSON.stringify(mutated)}`,
     );
   }
+});
+
+test("computeEventSetHash is order-invariant and detects additions, removals, empty sets, and field edits", () => {
+  const ev1 = {
+    id: "ev-1",
+    title: "Campus Orientation",
+    description: "Bring your student ID.",
+    startTime: "2026-12-06T01:00:00.000Z",
+    endTime: "2026-12-06T03:00:00.000Z",
+    locationId: "fac-gym",
+    locationText: "VSU Gymnasium",
+    category: "academic",
+  };
+  const ev2 = {
+    id: "ev-2",
+    title: "Job Fair",
+    description: "Open to graduating students.",
+    startTime: "2026-12-07T01:00:00.000Z",
+    endTime: "2026-12-07T06:00:00.000Z",
+    locationId: "fac-aud",
+    locationText: "VSU Auditorium",
+    category: "other",
+  };
+
+  const emptyHash = computeEventSetHash([]);
+  assert.equal(emptyHash.length, 64);
+  assert.equal(computeEventSetHash(null), emptyHash);
+  assert.equal(computeEventSetHash(undefined), emptyHash);
+
+  const singleHash = computeEventSetHash([ev1]);
+  const pairHash = computeEventSetHash([ev1, ev2]);
+  assert.notEqual(emptyHash, singleHash);
+  assert.notEqual(singleHash, pairHash);
+  assert.equal(computeEventSetHash([ev2, ev1]), pairHash);
+
+  // Editing any field on an uncarded second event changes the set hash
+  assert.notEqual(
+    computeEventSetHash([ev1, { ...ev2, description: "Moved to Student Pavilion." }]),
+    pairHash,
+  );
 });
 
 test("computeFacilityFactHash is deterministic, room-order invariant, and sensitive to every grounding field", () => {
@@ -666,4 +707,87 @@ test("upsertCachedChatAnswer persists facility/event fields with TTL, bypasses b
   await assert.doesNotReject(() =>
     upsertCachedChatAnswer("hash-throw", { question: "Q", content: "Answer" }, now, throwMock.client),
   );
+});
+
+test("eventSetHash round-trips through events JSONB sentinel without leaking into hit.events or breaking TTL", async () => {
+  const now = new Date("2026-12-04T06:00:00.000Z");
+  const evCard = {
+    eventId: "ev-soon",
+    title: "Book Fair",
+    startTime: "2026-12-04T07:00:00.000Z",
+    endTime: "2026-12-04T09:30:00.000Z",
+    locationId: "fac-lib",
+    category: "academic",
+    factHash: "ev-hash-soon",
+  };
+
+  // 1. With real event cards + eventSetHash: sentinel persisted in DB column, TTL still capped to evCard.endTime
+  const withCardsMock = createMockCacheSupabase({});
+  await upsertCachedChatAnswer(
+    "hash-with-set",
+    {
+      question: "Events today?",
+      content: "Book Fair is at Main Library.",
+      events: [evCard],
+      eventSetHash: "set-hash-two-events",
+      model: "gemini-2.5-flash",
+    },
+    now,
+    withCardsMock.client,
+  );
+  assert.equal(withCardsMock.calls.upserts.length, 1);
+  assert.equal(withCardsMock.calls.upserts[0]?.row.expires_at, "2026-12-04T09:30:00.000Z");
+  assert.deepEqual(withCardsMock.calls.upserts[0]?.row.events, [
+    evCard,
+    { __kind: "prompt_event_set", eventSetHash: "set-hash-two-events" },
+  ]);
+
+  const readWithCardsMock = createMockCacheSupabase({
+    row: {
+      question_hash: "hash-with-set",
+      question: "Events today?",
+      content: "Book Fair is at Main Library.",
+      facilities: null,
+      events: withCardsMock.calls.upserts[0]?.row.events,
+      boarding_houses: null,
+      model: "gemini-2.5-flash",
+    },
+  });
+  const hitWithCards = await getCachedChatAnswer("hash-with-set", readWithCardsMock.client);
+  assert.deepEqual(hitWithCards?.events, [evCard]);
+  assert.equal(hitWithCards?.eventSetHash, "set-hash-two-events");
+
+  // 2. With 0 event cards + eventSetHash: sentinel persisted, default 24h TTL preserved, hit.events stays undefined
+  const emptyCardsMock = createMockCacheSupabase({});
+  await upsertCachedChatAnswer(
+    "hash-empty-set",
+    {
+      question: "What campus events are coming up?",
+      content: "There are no upcoming campus events this week.",
+      eventSetHash: "set-hash-empty",
+      model: "gemini-2.5-flash",
+    },
+    now,
+    emptyCardsMock.client,
+  );
+  assert.equal(emptyCardsMock.calls.upserts.length, 1);
+  assert.equal(emptyCardsMock.calls.upserts[0]?.row.expires_at, "2026-12-05T06:00:00.000Z");
+  assert.deepEqual(emptyCardsMock.calls.upserts[0]?.row.events, [
+    { __kind: "prompt_event_set", eventSetHash: "set-hash-empty" },
+  ]);
+
+  const readEmptyCardsMock = createMockCacheSupabase({
+    row: {
+      question_hash: "hash-empty-set",
+      question: "What campus events are coming up?",
+      content: "There are no upcoming campus events this week.",
+      facilities: null,
+      events: emptyCardsMock.calls.upserts[0]?.row.events,
+      boarding_houses: null,
+      model: "gemini-2.5-flash",
+    },
+  });
+  const hitEmptyCards = await getCachedChatAnswer("hash-empty-set", readEmptyCardsMock.client);
+  assert.equal(hitEmptyCards?.events, undefined);
+  assert.equal(hitEmptyCards?.eventSetHash, "set-hash-empty");
 });

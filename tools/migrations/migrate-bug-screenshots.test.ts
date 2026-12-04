@@ -29,6 +29,7 @@ type BugRow = {
   id: string;
   screenshot_url: string | null;
   screenshot_object_path: string | null;
+  screenshot_migration_claim_token?: string | null;
 };
 
 type ListOptions = {
@@ -56,20 +57,53 @@ function createMockClient(
   initialRows: BugRow[],
   initialBuckets: Record<string, Map<string, Buffer>>,
 ) {
-  const rows = initialRows.map((row) => ({ ...row }));
+  const rows: BugRow[] = initialRows.map((row) => ({
+    screenshot_migration_claim_token: null,
+    ...row,
+  }));
   const buckets = new Map<string, Map<string, Buffer>>(
     Object.entries(initialBuckets).map(([name, files]) => [name, new Map(files)]),
   );
   const events: string[] = [];
+  const blockedClaimBugIds = new Set<string>();
   let corruptPrivateDownload = false;
   let failRemove = false;
   let silentNoopRemove = false;
   let failClearUrl = false;
   let failListBucket: string | null = null;
   let onBeforeLiveRefCheck: (() => void) | null = null;
+  let onBeforePostRunRescan: (() => void) | null = null;
   let selectCallCount = 0;
 
   const client = {
+    async rpc(fnName: string, params: Record<string, unknown>) {
+      if (fnName === "claim_bug_screenshot_migration") {
+        const bugId = String(params.p_bug_id ?? "");
+        const claimToken = String(params.p_claim_token ?? "");
+        events.push(`rpc:claim:${bugId}`);
+        if (blockedClaimBugIds.has(bugId) || blockedClaimBugIds.has(bugId.toLowerCase())) {
+          return { data: false, error: null };
+        }
+        const row = rows.find((r) => r.id.toLowerCase() === bugId.toLowerCase());
+        if (!row || row.screenshot_migration_claim_token !== null) {
+          return { data: false, error: null };
+        }
+        row.screenshot_migration_claim_token = claimToken;
+        return { data: true, error: null };
+      }
+      if (fnName === "release_bug_screenshot_migration") {
+        const bugId = String(params.p_bug_id ?? "");
+        const claimToken = String(params.p_claim_token ?? "");
+        events.push(`rpc:release:${bugId}`);
+        const row = rows.find((r) => r.id.toLowerCase() === bugId.toLowerCase());
+        if (!row || row.screenshot_migration_claim_token !== claimToken) {
+          return { data: false, error: null };
+        }
+        row.screenshot_migration_claim_token = null;
+        return { data: true, error: null };
+      }
+      throw new Error(`Unexpected RPC call: ${fnName}`);
+    },
     storage: {
       from(bucket: string) {
         const store = buckets.get(bucket) ?? new Map<string, Buffer>();
@@ -168,6 +202,10 @@ function createMockClient(
                     const hook = onBeforeLiveRefCheck;
                     onBeforeLiveRefCheck = null;
                     hook();
+                  } else if (selectCallCount > 2 && onBeforePostRunRescan) {
+                    const hook = onBeforePostRunRescan;
+                    onBeforePostRunRescan = null;
+                    hook();
                   }
                   events.push(`select:${from}-${to}`);
                   return {
@@ -240,6 +278,16 @@ function createMockClient(
     },
     setOnBeforeLiveRefCheck(fn: (() => void) | null) {
       onBeforeLiveRefCheck = fn;
+    },
+    setOnBeforePostRunRescan(fn: (() => void) | null) {
+      onBeforePostRunRescan = fn;
+    },
+    setClaimBlocked(bugId: string, blocked = true) {
+      if (blocked) {
+        blockedClaimBugIds.add(bugId);
+      } else {
+        blockedClaimBugIds.delete(bugId);
+      }
     },
   };
 }
@@ -517,6 +565,8 @@ test("runBugScreenshotMigration defaults to dry-run, performs zero writes/delete
     publicPrefixEmpty: false,
     verifiedPrivateRows: 1,
     unverifiedPrivateRows: 0,
+    contention: 0,
+    liveUnresolvedRows: 2,
     retry: 0,
     inventory: {
       totalRows: 3,
@@ -541,8 +591,10 @@ test("runBugScreenshotMigration defaults to dry-run, performs zero writes/delete
       ambiguousReferences: 0,
       unreconciledLegacyObjects: 1,
       unverifiedResume: 0,
+      contention: 0,
       retry: 0,
-      total: 2,
+      liveUnresolvedRows: 2,
+      total: 4,
     },
   });
   assert.equal(mock.events.some((e) => e.startsWith("upload:") || e.startsWith("remove:") || e.startsWith("update:")), false);
@@ -608,17 +660,23 @@ test("runBugScreenshotMigration --execute runs crash-safe order (copy, set path,
     assert.equal(mock.buckets.get("smartmap-bucket")?.size, 0);
 
     // Verify strict crash-safe ordering for report 1:
-    // upload -> verify readback -> set screenshot_object_path -> remove public -> clear screenshot_url -> final re-list
+    // claim -> upload -> verify readback -> set screenshot_object_path -> remove public -> clear screenshot_url -> release -> final re-list
+    const claim1Idx = mock.events.indexOf(`rpc:claim:${REPORT_ID}`);
     const upload1Idx = mock.events.indexOf(`upload:bug-report-screenshots/${privatePath1}`);
     const setPath1Idx = mock.events.findIndex((e) => e.includes(`"screenshot_object_path":"${privatePath1}"`));
     const remove1Idx = mock.events.indexOf(`remove:smartmap-bucket/${legacyPath1}`);
     const firstClearUrlIdx = mock.events.findIndex((e) => e.includes('"screenshot_url":null'));
+    const release1Idx = mock.events.indexOf(`rpc:release:${REPORT_ID}`);
     const finalRelistIdx = mock.events.lastIndexOf("list:smartmap-bucket/bug-reports");
-    assert.ok(upload1Idx >= 0);
+    assert.ok(claim1Idx >= 0);
+    assert.ok(upload1Idx > claim1Idx, "must acquire shared Postgres row claim before upload");
     assert.ok(setPath1Idx > upload1Idx);
     assert.ok(remove1Idx > setPath1Idx);
     assert.ok(firstClearUrlIdx > remove1Idx, "screenshot_url must NEVER be cleared before public delete");
-    assert.ok(finalRelistIdx > firstClearUrlIdx, "must re-list public source prefix after retirement");
+    assert.ok(release1Idx > firstClearUrlIdx, "must release shared Postgres row claim after clear");
+    assert.ok(finalRelistIdx > release1Idx, "must re-list public source prefix after retirement");
+    assert.equal(mock.rows[0]?.screenshot_migration_claim_token, null);
+    assert.equal(mock.rows[1]?.screenshot_migration_claim_token, null);
 
     // Durable project-bound receipt recorded on disk with projectOrigin, sha256, byteLength, verifiedAt, retiredAt.
     const rawLines = (await readFile(receiptFile, "utf8")).trim().split("\n");
@@ -1666,5 +1724,251 @@ test("full interrupted, resumed, and idempotent repeat run rehearsal with real f
       false,
     );
     await assert.rejects(() => access(lockPath), { code: "ENOENT" });
+  });
+});
+
+test("shared Postgres row-scoped claim contention skips candidate and leftover rows with ZERO Storage/DB mutations and marks complete: false", async () => {
+  // Case 1: Candidate row held by another host/operator or in-flight admin delete.
+  await withTempReceiptFile(async (receiptFile) => {
+    const legacyPath = `bug-reports/${REPORT_ID}/${UPLOAD_ID}.webp`;
+    const legacyUrl = `${PROJECT_URL}/storage/v1/object/public/smartmap-bucket/${legacyPath}`;
+    const payload = Buffer.from("RIFFxxxxWEBPVP8 contended-candidate-bytes");
+
+    const mock = createMockClient(
+      [{ id: REPORT_ID, screenshot_url: legacyUrl, screenshot_object_path: null }],
+      {
+        "smartmap-bucket": new Map([[legacyPath, payload]]),
+        "bug-report-screenshots": new Map(),
+      },
+    );
+    mock.setClaimBlocked(REPORT_ID, true);
+
+    const result = await runBugScreenshotMigration({
+      client: mock.client,
+      projectUrl: PROJECT_URL,
+      execute: true,
+      logger: silentLogger,
+      receiptStore: createFileReceiptStore(receiptFile),
+    });
+
+    assert.equal(result.complete, false);
+    assert.equal(result.migrated, 0);
+    assert.equal(result.retiredSources, 0);
+    assert.equal(result.contention, 1);
+    assert.equal(result.unresolved.contention, 1);
+    assert.ok(result.unresolved.total >= 1);
+    assert.equal(result.liveUnresolvedRows, 1);
+    assert.equal(mock.rows[0]?.screenshot_url, legacyUrl);
+    assert.equal(mock.rows[0]?.screenshot_object_path, null);
+    assert.equal(mock.buckets.get("smartmap-bucket")?.has(legacyPath), true);
+    assert.equal(mock.buckets.get("bug-report-screenshots")?.size, 0);
+    assert.equal(
+      mock.events.some(
+        (e) =>
+          e.startsWith("upload:") ||
+          e.startsWith("remove:") ||
+          e.startsWith("update:") ||
+          e.startsWith("rpc:release:"),
+      ),
+      false,
+      "Must perform ZERO Storage/DB mutations or releases when claim is held elsewhere",
+    );
+  });
+
+  // Case 2: Resumed leftover orphan row held by another worker or admin delete.
+  await withTempReceiptFile(async (receiptFile) => {
+    const legacyPath = `bug-reports/${REPORT_ID}/${UPLOAD_ID}.webp`;
+    const privatePath = `${REPORT_ID}/${UPLOAD_ID}.webp`;
+    const payload = Buffer.from("RIFFxxxxWEBPVP8 contended-leftover-bytes");
+
+    const receipt = {
+      projectOrigin: PROJECT_URL,
+      reportId: REPORT_ID,
+      sourceBucket: "smartmap-bucket",
+      sourcePath: legacyPath,
+      destinationPath: privatePath,
+      sha256: sha256(payload),
+      byteLength: payload.length,
+      verifiedAt: "2026-12-04T08:00:00.000Z",
+    };
+    await writeFile(receiptFile, `${JSON.stringify(receipt)}\n`, "utf8");
+
+    const mock = createMockClient(
+      [{ id: REPORT_ID, screenshot_url: null, screenshot_object_path: privatePath }],
+      {
+        "smartmap-bucket": new Map([[legacyPath, payload]]),
+        "bug-report-screenshots": new Map([[privatePath, payload]]),
+      },
+    );
+    mock.setClaimBlocked(REPORT_ID, true);
+
+    const result = await runBugScreenshotMigration({
+      client: mock.client,
+      projectUrl: PROJECT_URL,
+      execute: true,
+      logger: silentLogger,
+      receiptStore: createFileReceiptStore(receiptFile),
+    });
+
+    assert.equal(result.complete, false);
+    assert.equal(result.retiredSources, 0);
+    assert.equal(result.contention, 1);
+    assert.equal(result.unresolved.contention, 1);
+    assert.equal(result.remainingLegacyObjects, 1);
+    assert.equal(mock.buckets.get("smartmap-bucket")?.has(legacyPath), true);
+    assert.equal(
+      mock.events.some((e) => e.startsWith("remove:") || e.startsWith("rpc:release:")),
+      false,
+    );
+  });
+});
+
+test("verifyAndRetireLegacySource refuses deletion when live row claim token no longer matches", async () => {
+  await withTempReceiptFile(async (receiptFile) => {
+    const legacyPath = `bug-reports/${REPORT_ID}/${UPLOAD_ID}.webp`;
+    const legacyUrl = `${PROJECT_URL}/storage/v1/object/public/smartmap-bucket/${legacyPath}`;
+    const privatePath = `${REPORT_ID}/${UPLOAD_ID}.webp`;
+    const payload = Buffer.from("RIFFxxxxWEBPVP8 claim-lost-bytes");
+    const ourToken = "44444444-4444-4444-8444-444444444444";
+    const otherToken = "55555555-5555-4555-8555-555555555555";
+
+    const receiptStore = createFileReceiptStore(receiptFile);
+    const receipt = {
+      projectOrigin: PROJECT_URL,
+      reportId: REPORT_ID,
+      sourceBucket: "smartmap-bucket",
+      sourcePath: legacyPath,
+      destinationPath: privatePath,
+      sha256: sha256(payload),
+      byteLength: payload.length,
+      verifiedAt: "2026-12-04T08:00:00.000Z",
+    };
+    await receiptStore.set(receipt);
+
+    const mock = createMockClient(
+      [
+        {
+          id: REPORT_ID,
+          screenshot_url: legacyUrl,
+          screenshot_object_path: privatePath,
+          screenshot_migration_claim_token: otherToken,
+        },
+      ],
+      {
+        "smartmap-bucket": new Map([[legacyPath, payload]]),
+        "bug-report-screenshots": new Map([[privatePath, payload]]),
+      },
+    );
+
+    const outcome = await verifyAndRetireLegacySource({
+      client: mock.client,
+      projectOrigin: PROJECT_URL,
+      receipt,
+      sourceBucket: "smartmap-bucket",
+      sourcePath: legacyPath,
+      destinationPath: privatePath,
+      reportId: REPORT_ID,
+      claimToken: ourToken,
+      expectedRowState: {
+        screenshotObjectPath: privatePath,
+        screenshotUrl: legacyUrl,
+      },
+      receiptStore,
+    });
+
+    assert.equal(outcome.outcome, "contention");
+    assert.equal(outcome.reason, "claim_lost");
+    assert.equal(mock.events.some((e) => e.startsWith("remove:")), false);
+    assert.equal(mock.buckets.get("smartmap-bucket")?.has(legacyPath), true);
+  });
+});
+
+test("rerun live private-retention verification detects private object byte drift against persisted receipt and marks complete: false", async () => {
+  await withTempReceiptFile(async (receiptFile) => {
+    const legacyPath = `bug-reports/${REPORT_ID}/${UPLOAD_ID}.webp`;
+    const legacyUrl = `${PROJECT_URL}/storage/v1/object/public/smartmap-bucket/${legacyPath}`;
+    const privatePath = `${REPORT_ID}/${UPLOAD_ID}.webp`;
+    const originalPayload = Buffer.from("RIFFxxxxWEBPVP8 original-verified-bytes");
+    const driftedPrivatePayload = Buffer.from("RIFFxxxxWEBPVP8 DRIFTED-PRIVATE-BYTES");
+
+    const mock = createMockClient(
+      [{ id: REPORT_ID, screenshot_url: legacyUrl, screenshot_object_path: null }],
+      {
+        "smartmap-bucket": new Map([[legacyPath, originalPayload]]),
+        "bug-report-screenshots": new Map(),
+      },
+    );
+
+    // Run 1: Clean migration persists project-bound receipt on disk.
+    const run1 = await runBugScreenshotMigration({
+      client: mock.client,
+      projectUrl: PROJECT_URL,
+      execute: true,
+      logger: silentLogger,
+      receiptStore: createFileReceiptStore(receiptFile),
+    });
+    assert.equal(run1.complete, true);
+    assert.equal(run1.retentionVerification.unverifiedRows, 0);
+
+    // Mutate private destination bytes before rerun!
+    mock.buckets.get("bug-report-screenshots")?.set(privatePath, driftedPrivatePayload);
+
+    // Run 2 (rerun): Public prefix is empty and candidates === 0, yet persisted receipt
+    // verification detects the drifted private object bytes and fails completion!
+    const run2 = await runBugScreenshotMigration({
+      client: mock.client,
+      projectUrl: PROJECT_URL,
+      execute: true,
+      logger: silentLogger,
+      receiptStore: createFileReceiptStore(receiptFile),
+    });
+    assert.equal(run2.candidates, 0);
+    assert.equal(run2.remainingLegacyObjects, 0);
+    assert.equal(run2.inventoryEvidence.publicPrefixEmpty, true);
+    assert.equal(run2.retentionVerification.unverifiedRows, 1);
+    assert.equal(run2.unverifiedPrivateRows, 1);
+    assert.equal(run2.complete, false);
+  });
+});
+
+test("live post-run rescan catches a newly inserted or remaining row with non-null screenshot_url and marks complete: false", async () => {
+  await withTempReceiptFile(async (receiptFile) => {
+    const legacyPath1 = `bug-reports/${REPORT_ID}/${UPLOAD_ID}.webp`;
+    const legacyUrl1 = `${PROJECT_URL}/storage/v1/object/public/smartmap-bucket/${legacyPath1}`;
+    const payload1 = Buffer.from("RIFFxxxxWEBPVP8 first-row-bytes");
+
+    const mock = createMockClient(
+      [{ id: REPORT_ID, screenshot_url: legacyUrl1, screenshot_object_path: null }],
+      {
+        "smartmap-bucket": new Map([[legacyPath1, payload1]]),
+        "bug-report-screenshots": new Map(),
+      },
+    );
+
+    // Right before post-run live rescan, a new row with non-null screenshot_url appears!
+    mock.setOnBeforePostRunRescan(() => {
+      mock.rows.push({
+        id: REPORT_ID_2,
+        screenshot_url: `${PROJECT_URL}/storage/v1/object/public/smartmap-bucket/bug-reports/${REPORT_ID_2}/${UPLOAD_ID_2}.webp`,
+        screenshot_object_path: null,
+        screenshot_migration_claim_token: null,
+      });
+    });
+
+    const result = await runBugScreenshotMigration({
+      client: mock.client,
+      projectUrl: PROJECT_URL,
+      execute: true,
+      logger: silentLogger,
+      receiptStore: createFileReceiptStore(receiptFile),
+    });
+
+    assert.equal(result.migrated, 1);
+    assert.equal(result.remainingLegacyObjects, 0);
+    assert.equal(result.retentionVerification.unverifiedRows, 0);
+    assert.equal(result.liveUnresolvedRows, 1);
+    assert.equal(result.unresolved.liveUnresolvedRows, 1);
+    assert.equal(result.unresolved.total, 1);
+    assert.equal(result.complete, false);
   });
 });

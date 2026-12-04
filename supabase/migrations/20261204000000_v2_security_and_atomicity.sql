@@ -25,16 +25,169 @@ DROP POLICY IF EXISTS "Authenticated update bug-report-screenshots" ON storage.o
 DROP POLICY IF EXISTS "Authenticated delete bug-report-screenshots" ON storage.objects;
 
 ALTER TABLE public.bug_reports
-  ADD COLUMN IF NOT EXISTS screenshot_object_path TEXT;
+  ADD COLUMN IF NOT EXISTS screenshot_object_path TEXT,
+  ADD COLUMN IF NOT EXISTS screenshot_migration_claim_token UUID,
+  ADD COLUMN IF NOT EXISTS screenshot_migration_claimed_at TIMESTAMPTZ;
 
 ALTER TABLE public.bug_reports
-  DROP CONSTRAINT IF EXISTS bug_reports_screenshot_object_path_check;
+  DROP CONSTRAINT IF EXISTS bug_reports_screenshot_object_path_check,
+  DROP CONSTRAINT IF EXISTS bug_reports_screenshot_migration_claim_pair_check;
 
 ALTER TABLE public.bug_reports
   ADD CONSTRAINT bug_reports_screenshot_object_path_check CHECK (
     screenshot_object_path IS NULL
     OR screenshot_object_path ~ '^[0-9a-f-]{36}/[0-9a-f-]{36}\.webp$'
+  ),
+  ADD CONSTRAINT bug_reports_screenshot_migration_claim_pair_check CHECK (
+    (screenshot_migration_claim_token IS NULL) = (screenshot_migration_claimed_at IS NULL)
   );
+
+DROP FUNCTION IF EXISTS public.claim_bug_screenshot_migration(UUID, UUID, INTEGER);
+
+CREATE OR REPLACE FUNCTION public.claim_bug_screenshot_migration(
+  p_bug_id UUID,
+  p_claim_token UUID,
+  p_lease_seconds INTEGER DEFAULT 900
+)
+RETURNS BOOLEAN
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+  v_row public.bug_reports%ROWTYPE;
+BEGIN
+  IF p_bug_id IS NULL
+     OR p_claim_token IS NULL
+     OR p_lease_seconds IS NULL
+     OR p_lease_seconds < 30
+     OR p_lease_seconds > 3600
+  THEN
+    RAISE EXCEPTION 'invalid_bug_screenshot_claim_parameters' USING ERRCODE = '22023';
+  END IF;
+
+  SELECT * INTO v_row
+  FROM public.bug_reports AS br
+  WHERE br.id = p_bug_id
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RETURN false;
+  END IF;
+
+  IF v_row.screenshot_migration_claim_token IS NOT NULL
+     AND v_row.screenshot_migration_claimed_at >=
+       pg_catalog.now() - pg_catalog.make_interval(secs => p_lease_seconds)
+  THEN
+    RETURN false;
+  END IF;
+
+  UPDATE public.bug_reports AS br
+  SET screenshot_migration_claim_token = p_claim_token,
+      screenshot_migration_claimed_at = pg_catalog.now()
+  WHERE br.id = p_bug_id;
+
+  RETURN true;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.claim_bug_screenshot_migration(UUID, UUID, INTEGER)
+  FROM PUBLIC, anon, authenticated, service_role;
+GRANT EXECUTE ON FUNCTION public.claim_bug_screenshot_migration(UUID, UUID, INTEGER)
+  TO service_role;
+
+DROP FUNCTION IF EXISTS public.release_bug_screenshot_migration(UUID, UUID);
+
+CREATE OR REPLACE FUNCTION public.release_bug_screenshot_migration(
+  p_bug_id UUID,
+  p_claim_token UUID
+)
+RETURNS BOOLEAN
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+BEGIN
+  IF p_bug_id IS NULL OR p_claim_token IS NULL THEN
+    RETURN false;
+  END IF;
+
+  UPDATE public.bug_reports AS br
+  SET screenshot_migration_claim_token = NULL,
+      screenshot_migration_claimed_at = NULL
+  WHERE br.id = p_bug_id
+    AND br.screenshot_migration_claim_token = p_claim_token;
+
+  RETURN FOUND;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.release_bug_screenshot_migration(UUID, UUID)
+  FROM PUBLIC, anon, authenticated, service_role;
+GRANT EXECUTE ON FUNCTION public.release_bug_screenshot_migration(UUID, UUID)
+  TO service_role;
+
+DROP FUNCTION IF EXISTS public.claim_bug_report_for_admin_delete(UUID, UUID, INTEGER);
+
+CREATE OR REPLACE FUNCTION public.claim_bug_report_for_admin_delete(
+  p_bug_id UUID,
+  p_claim_token UUID,
+  p_lease_seconds INTEGER DEFAULT 900
+)
+RETURNS TABLE (
+  id UUID,
+  screenshot_url TEXT,
+  screenshot_object_path TEXT
+)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+  v_row public.bug_reports%ROWTYPE;
+BEGIN
+  IF p_bug_id IS NULL
+     OR p_claim_token IS NULL
+     OR p_lease_seconds IS NULL
+     OR p_lease_seconds < 30
+     OR p_lease_seconds > 3600
+  THEN
+    RAISE EXCEPTION 'invalid_bug_screenshot_claim_parameters' USING ERRCODE = '22023';
+  END IF;
+
+  SELECT * INTO v_row
+  FROM public.bug_reports AS br
+  WHERE br.id = p_bug_id
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'bug_report_not_found' USING ERRCODE = 'P0002';
+  END IF;
+
+  IF (
+    v_row.screenshot_migration_claim_token IS NOT NULL
+    AND v_row.screenshot_migration_claimed_at >=
+      pg_catalog.now() - pg_catalog.make_interval(secs => p_lease_seconds)
+  ) OR (
+    v_row.screenshot_object_path IS NOT NULL
+    AND v_row.screenshot_url IS NOT NULL
+  ) THEN
+    RAISE EXCEPTION 'bug_screenshot_migration_in_progress' USING ERRCODE = '40001';
+  END IF;
+
+  UPDATE public.bug_reports AS br
+  SET screenshot_migration_claim_token = p_claim_token,
+      screenshot_migration_claimed_at = pg_catalog.now()
+  WHERE br.id = p_bug_id;
+
+  RETURN QUERY SELECT v_row.id, v_row.screenshot_url, v_row.screenshot_object_path;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.claim_bug_report_for_admin_delete(UUID, UUID, INTEGER)
+  FROM PUBLIC, anon, authenticated, service_role;
+GRANT EXECUTE ON FUNCTION public.claim_bug_report_for_admin_delete(UUID, UUID, INTEGER)
+  TO service_role;
 
 -- ============================================================================
 -- 2. Harden owner application approval: single strict path contract, upload fence,
@@ -539,7 +692,8 @@ RETURNS TABLE (
   upload_state TEXT,
   cleanup_absence_checks INTEGER,
   cleanup_last_checked_at TIMESTAMPTZ,
-  upload_started_at TIMESTAMPTZ
+  upload_started_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ
 )
 LANGUAGE plpgsql
 SECURITY DEFINER
@@ -583,7 +737,7 @@ BEGIN
         document.upload_state IN ('confirmed', 'upload_failed')
         OR (
           document.upload_state = 'uploading'
-          AND COALESCE(document.upload_started_at, document.delete_after)
+          AND COALESCE(document.upload_started_at, document.created_at, document.delete_after)
             < p_now - INTERVAL '10 minutes'
         )
       )
@@ -610,7 +764,8 @@ BEGIN
             document.upload_state,
             document.cleanup_absence_checks,
             document.cleanup_last_checked_at,
-            document.upload_started_at;
+            document.upload_started_at,
+            document.created_at;
 END;
 $$;
 
@@ -620,14 +775,16 @@ GRANT EXECUTE ON FUNCTION public.claim_expired_verification_documents(TIMESTAMPT
   TO service_role;
 
 -- Record an absence probe for an unresolved `upload_state = 'uploading'` row:
--- preserve a durable retryable tombstone, release the claim, increment the
--- absence counter, and defer delete_after for a spaced recheck so any late
--- external Storage write is still caught and deleted.
+-- preserve a durable retryable tombstone indefinitely, release the claim,
+-- increment the absence counter, and defer delete_after for a spaced recheck
+-- until Storage confirms object removal or an explicit admin resolution occurs.
+DROP FUNCTION IF EXISTS public.record_verification_document_absence_check(UUID, UUID, TIMESTAMPTZ, INTERVAL);
+
 CREATE OR REPLACE FUNCTION public.record_verification_document_absence_check(
   p_document_id UUID,
   p_claim_token UUID,
   p_now TIMESTAMPTZ DEFAULT pg_catalog.now(),
-  p_recheck_delay INTERVAL DEFAULT INTERVAL '1 hour'
+  p_recheck_delay INTERVAL DEFAULT INTERVAL '24 hours'
 )
 RETURNS BOOLEAN
 LANGUAGE plpgsql
@@ -652,7 +809,7 @@ BEGIN
       cleanup_last_checked_at = p_now,
       deletion_started_at = NULL,
       deletion_claim_token = NULL,
-      delete_after = GREATEST(COALESCE(delete_after, p_now), p_now) + p_recheck_delay
+      delete_after = p_now + p_recheck_delay
   WHERE id = p_document_id
     AND deletion_claim_token = p_claim_token
     AND upload_state = 'uploading';
@@ -667,19 +824,18 @@ REVOKE ALL ON FUNCTION public.record_verification_document_absence_check(UUID, U
 GRANT EXECUTE ON FUNCTION public.record_verification_document_absence_check(UUID, UUID, TIMESTAMPTZ, INTERVAL)
   TO service_role;
 
--- Harden deletion completion so unresolved `upload_state = 'uploading'` rows
--- can NEVER be finalized on a single absence check: either Storage confirmed an
--- object was actually deleted (p_object_confirmed_removed = true), OR the row
--- passed >= 2 spaced absence checks with at least 1 hour since the last check
--- and at least 24 hours since upload_started_at/created_at.
+-- Never age out unresolved `upload_state = 'uploading'` rows on absence:
+-- an unresolved upload can ONLY complete deletion when Storage explicitly
+-- confirms an object was removed (p_object_confirmed_removed = true).
+-- Only terminal states ('confirmed', 'upload_failed') may complete on absence.
 DROP FUNCTION IF EXISTS public.complete_verification_document_deletion(UUID, UUID);
+DROP FUNCTION IF EXISTS public.complete_verification_document_deletion(UUID, UUID, BOOLEAN);
 DROP FUNCTION IF EXISTS public.complete_verification_document_deletion(UUID, UUID, BOOLEAN, TIMESTAMPTZ);
 
 CREATE OR REPLACE FUNCTION public.complete_verification_document_deletion(
   p_document_id UUID,
   p_claim_token UUID,
-  p_object_confirmed_removed BOOLEAN DEFAULT false,
-  p_now TIMESTAMPTZ DEFAULT pg_catalog.now()
+  p_object_confirmed_removed BOOLEAN DEFAULT false
 )
 RETURNS BOOLEAN
 LANGUAGE plpgsql
@@ -687,9 +843,31 @@ SECURITY DEFINER
 SET search_path = ''
 AS $$
 DECLARE
+  v_doc public.owner_verification_documents%ROWTYPE;
   v_count INTEGER;
 BEGIN
-  IF p_document_id IS NULL OR p_claim_token IS NULL OR p_now IS NULL THEN
+  IF p_document_id IS NULL OR p_claim_token IS NULL THEN
+    RETURN false;
+  END IF;
+
+  SELECT * INTO v_doc
+  FROM public.owner_verification_documents
+  WHERE id = p_document_id
+    AND deletion_claim_token = p_claim_token
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RETURN false;
+  END IF;
+
+  IF v_doc.upload_state = 'uploading'
+     AND NOT COALESCE(p_object_confirmed_removed, false)
+  THEN
+    RAISE EXCEPTION 'unresolved_upload_requires_confirmed_object_removal'
+      USING ERRCODE = '40001';
+  END IF;
+
+  IF v_doc.upload_state NOT IN ('confirmed', 'upload_failed', 'uploading') THEN
     RETURN false;
   END IF;
 
@@ -697,14 +875,8 @@ BEGIN
   WHERE id = p_document_id
     AND deletion_claim_token = p_claim_token
     AND (
-      upload_state <> 'uploading'
-      OR p_object_confirmed_removed IS TRUE
-      OR (
-        cleanup_absence_checks >= 2
-        AND cleanup_last_checked_at IS NOT NULL
-        AND cleanup_last_checked_at <= p_now - INTERVAL '1 hour'
-        AND COALESCE(upload_started_at, created_at) <= p_now - INTERVAL '24 hours'
-      )
+      upload_state IN ('confirmed', 'upload_failed')
+      OR (upload_state = 'uploading' AND COALESCE(p_object_confirmed_removed, false))
     );
 
   GET DIAGNOSTICS v_count = ROW_COUNT;
@@ -712,9 +884,9 @@ BEGIN
 END;
 $$;
 
-REVOKE ALL ON FUNCTION public.complete_verification_document_deletion(UUID, UUID, BOOLEAN, TIMESTAMPTZ)
+REVOKE ALL ON FUNCTION public.complete_verification_document_deletion(UUID, UUID, BOOLEAN)
   FROM PUBLIC, anon, authenticated, service_role;
-GRANT EXECUTE ON FUNCTION public.complete_verification_document_deletion(UUID, UUID, BOOLEAN, TIMESTAMPTZ)
+GRANT EXECUTE ON FUNCTION public.complete_verification_document_deletion(UUID, UUID, BOOLEAN)
   TO service_role;
 
 -- ============================================================================
@@ -787,23 +959,84 @@ CREATE TABLE IF NOT EXISTS public.owner_listing_write_operations (
   operation_id UUID PRIMARY KEY,
   listing_id UUID NOT NULL REFERENCES public.boarding_house_listings(id) ON DELETE CASCADE,
   actor_id UUID NOT NULL,
-  status TEXT NOT NULL CHECK (status IN ('staged', 'committed', 'aborted', 'reconciled')),
+  commit_outcome TEXT NOT NULL DEFAULT 'pending'
+    CHECK (commit_outcome IN ('pending', 'committed', 'aborted')),
+  cleanup_status TEXT NOT NULL DEFAULT 'pending'
+    CHECK (cleanup_status IN ('pending', 'claimed', 'reconciled')),
+  cleanup_claim_token UUID,
+  cleanup_claimed_at TIMESTAMPTZ,
   staged_paths TEXT[] NOT NULL DEFAULT '{}'::TEXT[],
   retired_paths TEXT[] NOT NULL DEFAULT '{}'::TEXT[],
   created_at TIMESTAMPTZ NOT NULL DEFAULT pg_catalog.now(),
-  reconciled_at TIMESTAMPTZ
+  reconciled_at TIMESTAMPTZ,
+  CONSTRAINT owner_listing_write_operations_claim_pair_check CHECK (
+    (cleanup_claim_token IS NULL) = (cleanup_claimed_at IS NULL)
+  ),
+  CONSTRAINT owner_listing_write_operations_claimed_state_check CHECK (
+    (cleanup_status = 'claimed') = (cleanup_claim_token IS NOT NULL)
+  )
 );
 
 ALTER TABLE public.owner_listing_write_operations
-  DROP CONSTRAINT IF EXISTS owner_listing_write_operations_status_check;
+  ADD COLUMN IF NOT EXISTS commit_outcome TEXT NOT NULL DEFAULT 'pending',
+  ADD COLUMN IF NOT EXISTS cleanup_status TEXT NOT NULL DEFAULT 'pending',
+  ADD COLUMN IF NOT EXISTS cleanup_claim_token UUID,
+  ADD COLUMN IF NOT EXISTS cleanup_claimed_at TIMESTAMPTZ;
+
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1
+    FROM information_schema.columns
+    WHERE table_schema = 'public'
+      AND table_name = 'owner_listing_write_operations'
+      AND column_name = 'status'
+  ) THEN
+    EXECUTE $sql$
+      UPDATE public.owner_listing_write_operations
+      SET commit_outcome = CASE
+            WHEN status = 'committed' THEN 'committed'
+            WHEN status = 'aborted' THEN 'aborted'
+            WHEN status = 'reconciled' AND retired_paths <> '{}'::TEXT[] THEN 'committed'
+            WHEN status = 'reconciled' THEN 'aborted'
+            ELSE 'pending'
+          END,
+          cleanup_status = CASE
+            WHEN status = 'reconciled' THEN 'reconciled'
+            ELSE 'pending'
+          END
+    $sql$;
+    EXECUTE 'ALTER TABLE public.owner_listing_write_operations DROP CONSTRAINT IF EXISTS owner_listing_write_operations_status_check';
+    EXECUTE 'ALTER TABLE public.owner_listing_write_operations DROP COLUMN IF EXISTS status';
+  END IF;
+END $$;
 
 ALTER TABLE public.owner_listing_write_operations
-  ADD CONSTRAINT owner_listing_write_operations_status_check CHECK (
-    status IN ('staged', 'committed', 'aborted', 'reconciled')
+  DROP CONSTRAINT IF EXISTS owner_listing_write_operations_commit_outcome_check,
+  DROP CONSTRAINT IF EXISTS owner_listing_write_operations_cleanup_status_check,
+  DROP CONSTRAINT IF EXISTS owner_listing_write_operations_claim_pair_check,
+  DROP CONSTRAINT IF EXISTS owner_listing_write_operations_claimed_state_check;
+
+ALTER TABLE public.owner_listing_write_operations
+  ADD CONSTRAINT owner_listing_write_operations_commit_outcome_check CHECK (
+    commit_outcome IN ('pending', 'committed', 'aborted')
+  ),
+  ADD CONSTRAINT owner_listing_write_operations_cleanup_status_check CHECK (
+    cleanup_status IN ('pending', 'claimed', 'reconciled')
+  ),
+  ADD CONSTRAINT owner_listing_write_operations_claim_pair_check CHECK (
+    (cleanup_claim_token IS NULL) = (cleanup_claimed_at IS NULL)
+  ),
+  ADD CONSTRAINT owner_listing_write_operations_claimed_state_check CHECK (
+    (cleanup_status = 'claimed') = (cleanup_claim_token IS NOT NULL)
   );
 
 CREATE INDEX IF NOT EXISTS idx_owner_listing_write_operations_listing
   ON public.owner_listing_write_operations (listing_id, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_owner_listing_write_operations_cleanup
+  ON public.owner_listing_write_operations (cleanup_status, created_at)
+  WHERE cleanup_status <> 'reconciled';
 
 ALTER TABLE public.owner_listing_write_operations ENABLE ROW LEVEL SECURITY;
 
@@ -814,6 +1047,9 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.owner_listing_write_operati
 
 DROP FUNCTION IF EXISTS public.update_owner_listing_atomic(
   UUID, UUID, UUID, TEXT, TIMESTAMPTZ, BOOLEAN, JSONB, JSONB, JSONB, TEXT
+);
+DROP FUNCTION IF EXISTS public.update_owner_listing_atomic(
+  UUID, UUID, UUID, TEXT, TIMESTAMPTZ, BOOLEAN, JSONB, JSONB, JSONB, TEXT, UUID, TEXT[], TEXT[]
 );
 
 CREATE OR REPLACE FUNCTION public.update_owner_listing_atomic(
@@ -827,7 +1063,7 @@ CREATE OR REPLACE FUNCTION public.update_owner_listing_atomic(
   p_offerings JSONB,
   p_photos JSONB,
   p_moderation_event_type TEXT,
-  p_operation_id UUID DEFAULT NULL,
+  p_operation_id UUID,
   p_staged_paths TEXT[] DEFAULT '{}'::TEXT[],
   p_retired_paths TEXT[] DEFAULT '{}'::TEXT[]
 )
@@ -842,6 +1078,7 @@ SET search_path = ''
 AS $$
 DECLARE
   v_listing public.boarding_house_listings%ROWTYPE;
+  v_op public.owner_listing_write_operations%ROWTYPE;
   v_next_status public.boarding_house_status;
   v_next_price_min INTEGER;
   v_next_price_max INTEGER;
@@ -850,6 +1087,10 @@ DECLARE
   v_photo_insert JSONB;
   v_storage_path TEXT;
 BEGIN
+  IF p_operation_id IS NULL THEN
+    RAISE EXCEPTION 'missing_listing_operation_id' USING ERRCODE = '22023';
+  END IF;
+
   IF p_listing_id IS NULL
      OR p_owner_id IS NULL
      OR p_actor_id IS NULL
@@ -887,6 +1128,25 @@ BEGIN
      OR v_listing.updated_at <> p_expected_updated_at
   THEN
     RAISE EXCEPTION 'listing_conflict' USING ERRCODE = '40001';
+  END IF;
+
+  -- Lock the pre-staged write operation under the exact same row lock used by
+  -- cleanup claims so an aborted or cleanup-claimed operation can NEVER publish.
+  SELECT * INTO v_op
+  FROM public.owner_listing_write_operations AS op
+  WHERE op.operation_id = p_operation_id
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'listing_operation_not_staged' USING ERRCODE = '40001';
+  END IF;
+
+  IF v_op.listing_id <> p_listing_id OR v_op.actor_id <> p_actor_id THEN
+    RAISE EXCEPTION 'invalid_listing_update_parameters' USING ERRCODE = '22023';
+  END IF;
+
+  IF v_op.commit_outcome <> 'pending' OR v_op.cleanup_status <> 'pending' THEN
+    RAISE EXCEPTION 'listing_operation_not_staged' USING ERRCODE = '40001';
   END IF;
 
   v_next_status := CASE
@@ -1089,36 +1349,16 @@ BEGIN
     NULL
   );
 
-  IF p_operation_id IS NOT NULL THEN
-    IF EXISTS (
-      SELECT 1
-      FROM public.owner_listing_write_operations AS op
-      WHERE op.operation_id = p_operation_id
-        AND (op.listing_id <> p_listing_id OR op.actor_id <> p_actor_id)
-    ) THEN
-      RAISE EXCEPTION 'invalid_listing_update_parameters' USING ERRCODE = '22023';
-    END IF;
+  UPDATE public.owner_listing_write_operations
+  SET commit_outcome = 'committed',
+      staged_paths = COALESCE(p_staged_paths, ARRAY[]::TEXT[]),
+      retired_paths = COALESCE(p_retired_paths, ARRAY[]::TEXT[])
+  WHERE operation_id = p_operation_id
+    AND commit_outcome = 'pending'
+    AND cleanup_status = 'pending';
 
-    INSERT INTO public.owner_listing_write_operations (
-      operation_id,
-      listing_id,
-      actor_id,
-      status,
-      staged_paths,
-      retired_paths
-    )
-    VALUES (
-      p_operation_id,
-      p_listing_id,
-      p_actor_id,
-      'committed',
-      COALESCE(p_staged_paths, ARRAY[]::TEXT[]),
-      COALESCE(p_retired_paths, ARRAY[]::TEXT[])
-    )
-    ON CONFLICT (operation_id) DO UPDATE
-    SET status = 'committed',
-        staged_paths = EXCLUDED.staged_paths,
-        retired_paths = EXCLUDED.retired_paths;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'listing_operation_not_staged' USING ERRCODE = '40001';
   END IF;
 
   RETURN QUERY SELECT p_listing_id, v_next_status, v_next_updated_at;
@@ -1130,6 +1370,263 @@ REVOKE ALL ON FUNCTION public.update_owner_listing_atomic(
 ) FROM PUBLIC, anon, authenticated, service_role;
 GRANT EXECUTE ON FUNCTION public.update_owner_listing_atomic(
   UUID, UUID, UUID, TEXT, TIMESTAMPTZ, BOOLEAN, JSONB, JSONB, JSONB, TEXT, UUID, TEXT[], TEXT[]
+) TO service_role;
+
+DROP FUNCTION IF EXISTS public.claim_owner_listing_write_operation_cleanup(
+  TIMESTAMPTZ, INTERVAL, INTERVAL, UUID, INTEGER
+);
+
+CREATE OR REPLACE FUNCTION public.claim_owner_listing_write_operation_cleanup(
+  p_now TIMESTAMPTZ DEFAULT pg_catalog.now(),
+  p_grace_interval INTERVAL DEFAULT INTERVAL '5 minutes',
+  p_staged_grace_interval INTERVAL DEFAULT INTERVAL '15 minutes',
+  p_claim_token UUID DEFAULT NULL,
+  p_limit INTEGER DEFAULT 25
+)
+RETURNS TABLE (
+  operation_id UUID,
+  listing_id UUID,
+  actor_id UUID,
+  commit_outcome TEXT,
+  staged_paths TEXT[],
+  retired_paths TEXT[],
+  created_at TIMESTAMPTZ
+)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+  v_limit INTEGER;
+BEGIN
+  IF p_now IS NULL
+     OR p_claim_token IS NULL
+     OR p_grace_interval IS NULL
+     OR p_grace_interval < INTERVAL '0 seconds'
+     OR p_staged_grace_interval IS NULL
+     OR p_staged_grace_interval < INTERVAL '0 seconds'
+  THEN
+    RAISE EXCEPTION 'invalid_listing_cleanup_claim_parameters' USING ERRCODE = '22023';
+  END IF;
+
+  v_limit := LEAST(GREATEST(COALESCE(p_limit, 25), 1), 100);
+
+  RETURN QUERY
+  WITH candidates AS (
+    SELECT op.operation_id
+    FROM public.owner_listing_write_operations AS op
+    WHERE (
+      op.cleanup_status = 'pending'
+      OR (
+        op.cleanup_status = 'claimed'
+        AND op.cleanup_claimed_at < p_now - INTERVAL '15 minutes'
+      )
+    )
+    AND (
+      (
+        op.commit_outcome = 'committed'
+        AND op.created_at < p_now - p_grace_interval
+      )
+      OR (
+        op.commit_outcome IN ('pending', 'aborted')
+        AND op.created_at < p_now - p_staged_grace_interval
+      )
+    )
+    ORDER BY op.created_at ASC, op.operation_id ASC
+    FOR UPDATE SKIP LOCKED
+    LIMIT v_limit
+  )
+  UPDATE public.owner_listing_write_operations AS op
+  SET commit_outcome = CASE
+        WHEN op.commit_outcome = 'pending' THEN 'aborted'
+        ELSE op.commit_outcome
+      END,
+      cleanup_status = 'claimed',
+      cleanup_claim_token = p_claim_token,
+      cleanup_claimed_at = p_now
+  FROM candidates
+  WHERE op.operation_id = candidates.operation_id
+  RETURNING
+    op.operation_id,
+    op.listing_id,
+    op.actor_id,
+    op.commit_outcome,
+    op.staged_paths,
+    op.retired_paths,
+    op.created_at;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.claim_owner_listing_write_operation_cleanup(
+  TIMESTAMPTZ, INTERVAL, INTERVAL, UUID, INTEGER
+) FROM PUBLIC, anon, authenticated, service_role;
+GRANT EXECUTE ON FUNCTION public.claim_owner_listing_write_operation_cleanup(
+  TIMESTAMPTZ, INTERVAL, INTERVAL, UUID, INTEGER
+) TO service_role;
+
+DROP FUNCTION IF EXISTS public.claim_single_owner_listing_operation_cleanup(
+  UUID, UUID, BOOLEAN, TIMESTAMPTZ
+);
+
+CREATE OR REPLACE FUNCTION public.claim_single_owner_listing_operation_cleanup(
+  p_operation_id UUID,
+  p_claim_token UUID,
+  p_abort_if_pending BOOLEAN DEFAULT false,
+  p_now TIMESTAMPTZ DEFAULT pg_catalog.now()
+)
+RETURNS TABLE (
+  operation_id UUID,
+  listing_id UUID,
+  commit_outcome TEXT,
+  staged_paths TEXT[],
+  retired_paths TEXT[]
+)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+  v_op public.owner_listing_write_operations%ROWTYPE;
+  v_next_outcome TEXT;
+BEGIN
+  IF p_operation_id IS NULL OR p_claim_token IS NULL OR p_now IS NULL THEN
+    RAISE EXCEPTION 'invalid_listing_cleanup_claim_parameters' USING ERRCODE = '22023';
+  END IF;
+
+  SELECT * INTO v_op
+  FROM public.owner_listing_write_operations AS op
+  WHERE op.operation_id = p_operation_id
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RETURN;
+  END IF;
+
+  IF v_op.cleanup_status = 'reconciled' THEN
+    RETURN;
+  END IF;
+
+  IF v_op.cleanup_status = 'claimed'
+     AND v_op.cleanup_claimed_at >= p_now - INTERVAL '15 minutes'
+  THEN
+    RETURN;
+  END IF;
+
+  IF COALESCE(p_abort_if_pending, false) THEN
+    IF v_op.commit_outcome = 'committed' THEN
+      RETURN;
+    END IF;
+    v_next_outcome := 'aborted';
+  ELSE
+    IF v_op.commit_outcome <> 'committed' THEN
+      RETURN;
+    END IF;
+    v_next_outcome := 'committed';
+  END IF;
+
+  RETURN QUERY
+  UPDATE public.owner_listing_write_operations AS op
+  SET commit_outcome = v_next_outcome,
+      cleanup_status = 'claimed',
+      cleanup_claim_token = p_claim_token,
+      cleanup_claimed_at = p_now
+  WHERE op.operation_id = p_operation_id
+  RETURNING
+    op.operation_id,
+    op.listing_id,
+    op.commit_outcome,
+    op.staged_paths,
+    op.retired_paths;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.claim_single_owner_listing_operation_cleanup(
+  UUID, UUID, BOOLEAN, TIMESTAMPTZ
+) FROM PUBLIC, anon, authenticated, service_role;
+GRANT EXECUTE ON FUNCTION public.claim_single_owner_listing_operation_cleanup(
+  UUID, UUID, BOOLEAN, TIMESTAMPTZ
+) TO service_role;
+
+DROP FUNCTION IF EXISTS public.complete_owner_listing_write_operation_cleanup(
+  UUID, UUID, TIMESTAMPTZ
+);
+
+CREATE OR REPLACE FUNCTION public.complete_owner_listing_write_operation_cleanup(
+  p_operation_id UUID,
+  p_claim_token UUID,
+  p_now TIMESTAMPTZ DEFAULT pg_catalog.now()
+)
+RETURNS BOOLEAN
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+  v_count INTEGER;
+BEGIN
+  IF p_operation_id IS NULL OR p_claim_token IS NULL OR p_now IS NULL THEN
+    RETURN false;
+  END IF;
+
+  UPDATE public.owner_listing_write_operations
+  SET cleanup_status = 'reconciled',
+      cleanup_claim_token = NULL,
+      cleanup_claimed_at = NULL,
+      reconciled_at = p_now
+  WHERE operation_id = p_operation_id
+    AND cleanup_status = 'claimed'
+    AND cleanup_claim_token = p_claim_token;
+
+  GET DIAGNOSTICS v_count = ROW_COUNT;
+  RETURN v_count = 1;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.complete_owner_listing_write_operation_cleanup(
+  UUID, UUID, TIMESTAMPTZ
+) FROM PUBLIC, anon, authenticated, service_role;
+GRANT EXECUTE ON FUNCTION public.complete_owner_listing_write_operation_cleanup(
+  UUID, UUID, TIMESTAMPTZ
+) TO service_role;
+
+DROP FUNCTION IF EXISTS public.release_owner_listing_write_operation_cleanup(
+  UUID, UUID
+);
+
+CREATE OR REPLACE FUNCTION public.release_owner_listing_write_operation_cleanup(
+  p_operation_id UUID,
+  p_claim_token UUID
+)
+RETURNS BOOLEAN
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+  v_count INTEGER;
+BEGIN
+  IF p_operation_id IS NULL OR p_claim_token IS NULL THEN
+    RETURN false;
+  END IF;
+
+  UPDATE public.owner_listing_write_operations
+  SET cleanup_status = 'pending',
+      cleanup_claim_token = NULL,
+      cleanup_claimed_at = NULL
+  WHERE operation_id = p_operation_id
+    AND cleanup_status = 'claimed'
+    AND cleanup_claim_token = p_claim_token;
+
+  GET DIAGNOSTICS v_count = ROW_COUNT;
+  RETURN v_count = 1;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.release_owner_listing_write_operation_cleanup(
+  UUID, UUID
+) FROM PUBLIC, anon, authenticated, service_role;
+GRANT EXECUTE ON FUNCTION public.release_owner_listing_write_operation_cleanup(
+  UUID, UUID
 ) TO service_role;
 
 -- ============================================================================

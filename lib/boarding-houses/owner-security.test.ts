@@ -398,6 +398,7 @@ type MockActionState = {
   verificationDocInserts: Array<Record<string, unknown>>;
   verificationDocUpdates: Array<{ payload: Record<string, unknown>; eq: Record<string, unknown> }>;
   applicationDeleteFilters: Array<Record<string, unknown>>;
+  operations: Map<string, { operation_id: string; listing_id: string; commit_outcome: string; cleanup_status: string; cleanup_claim_token: string | null }>;
   uploadedPaths: string[];
   removedPaths: string[];
   notifications: number;
@@ -423,6 +424,7 @@ const actionState: MockActionState = {
   verificationDocInserts: [],
   verificationDocUpdates: [],
   applicationDeleteFilters: [],
+  operations: new Map(),
   uploadedPaths: [],
   removedPaths: [],
   notifications: 0,
@@ -468,6 +470,7 @@ function resetActionState(overrides?: Partial<MockActionState>) {
   actionState.verificationDocInserts = [];
   actionState.verificationDocUpdates = [];
   actionState.applicationDeleteFilters = [];
+  actionState.operations = new Map();
   actionState.uploadedPaths = [];
   actionState.removedPaths = [];
   actionState.notifications = 0;
@@ -511,6 +514,57 @@ function createMockServiceClient() {
         if (doc) doc.upload_state = "confirmed";
         return { data: null, error: null };
       }
+      if (name === "claim_single_owner_listing_operation_cleanup") {
+        const opId = String(args.p_operation_id ?? "");
+        const claimToken = String(args.p_claim_token ?? "");
+        const abortIfPending = args.p_abort_if_pending === true;
+        const opRow = actionState.operations.get(opId);
+        if (!opRow || opRow.cleanup_status !== "pending") {
+          return { data: [], error: null };
+        }
+        if (abortIfPending) {
+          if (opRow.commit_outcome === "committed") return { data: [], error: null };
+          opRow.commit_outcome = "aborted";
+        } else if (opRow.commit_outcome !== "committed") {
+          return { data: [], error: null };
+        }
+        opRow.cleanup_status = "claimed";
+        opRow.cleanup_claim_token = claimToken;
+        return {
+          data: [
+            {
+              operation_id: opRow.operation_id,
+              listing_id: opRow.listing_id,
+              commit_outcome: opRow.commit_outcome,
+              staged_paths: [],
+              retired_paths: [],
+            },
+          ],
+          error: null,
+        };
+      }
+      if (name === "complete_owner_listing_write_operation_cleanup") {
+        const opId = String(args.p_operation_id ?? "");
+        const claimToken = String(args.p_claim_token ?? "");
+        const opRow = actionState.operations.get(opId);
+        if (!opRow || opRow.cleanup_claim_token !== claimToken) {
+          return { data: false, error: null };
+        }
+        opRow.cleanup_status = "reconciled";
+        opRow.cleanup_claim_token = null;
+        return { data: true, error: null };
+      }
+      if (name === "release_owner_listing_write_operation_cleanup") {
+        const opId = String(args.p_operation_id ?? "");
+        const claimToken = String(args.p_claim_token ?? "");
+        const opRow = actionState.operations.get(opId);
+        if (!opRow || opRow.cleanup_claim_token !== claimToken) {
+          return { data: false, error: null };
+        }
+        opRow.cleanup_status = "pending";
+        opRow.cleanup_claim_token = null;
+        return { data: true, error: null };
+      }
       if (actionState.onRpcCall) {
         actionState.onRpcCall(args);
       }
@@ -521,6 +575,11 @@ function createMockServiceClient() {
         return { data: null, error: actionState.rpcError };
       }
       if (name === "update_owner_listing_atomic") {
+        const opId = String(args.p_operation_id ?? "");
+        const opRow = actionState.operations.get(opId);
+        if (opRow) {
+          opRow.commit_outcome = "committed";
+        }
         const photos = args.p_photos as
           | { delete_ids?: string[]; inserts?: Array<{ storage_path: string }> }
           | undefined;
@@ -592,9 +651,19 @@ function createMockServiceClient() {
             if (actionState.readbackError) {
               return { data: null, error: actionState.readbackError };
             }
-            return { data: null, error: null };
+            const opId = String(eqFilters.operation_id ?? "");
+            return { data: actionState.operations.get(opId) ?? null, error: null };
           }
-          if (op === "insert") {
+          if (op === "insert" && payload && typeof payload === "object") {
+            const rec = payload as Record<string, unknown>;
+            const opId = String(rec.operation_id ?? "");
+            actionState.operations.set(opId, {
+              operation_id: opId,
+              listing_id: String(rec.listing_id ?? LISTING_UUID),
+              commit_outcome: String(rec.commit_outcome ?? "pending"),
+              cleanup_status: String(rec.cleanup_status ?? "pending"),
+              cleanup_claim_token: null,
+            });
             actionState.events.push("db:op:reserve");
             return { data: null, error: null };
           }
@@ -910,8 +979,8 @@ test("updateOwnerListing rolls back all uploaded photos and leaves approved phot
   const result = await updateOwnerListing(LISTING_UUID, createListingUpdateFormData());
 
   assert.match(result.error ?? "", /updated elsewhere/i);
-  assert.equal(actionState.rpcCalls.length, 1);
-  assert.equal(actionState.rpcCalls[0]?.name, "update_owner_listing_atomic");
+  const updateCalls = actionState.rpcCalls.filter((c) => c.name === "update_owner_listing_atomic");
+  assert.equal(updateCalls.length, 1);
   assert.equal(actionState.uploadedPaths.length, 2);
   // Every newly uploaded gallery & offering object was cleaned up; old approved objects untouched.
   assert.deepEqual([...actionState.removedPaths].sort(), [...actionState.uploadedPaths].sort());
@@ -929,8 +998,9 @@ test("updateOwnerListing invokes update_owner_listing_atomic with optimistic con
   const result = await updateOwnerListing(LISTING_UUID, createListingUpdateFormData());
 
   assert.equal(result.error, undefined);
-  assert.equal(actionState.rpcCalls.length, 1);
-  const rpc = actionState.rpcCalls[0]!;
+  const updateCalls = actionState.rpcCalls.filter((c) => c.name === "update_owner_listing_atomic");
+  assert.equal(updateCalls.length, 1);
+  const rpc = updateCalls[0]!;
   assert.equal(rpc.name, "update_owner_listing_atomic");
   assert.equal(rpc.args.p_listing_id, LISTING_UUID);
   assert.equal(rpc.args.p_owner_id, "owner-profile-1");

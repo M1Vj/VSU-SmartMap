@@ -24,14 +24,19 @@ Dashboard policies that bypass the restrictions below.
   admin authorization, validates the UUID, and redirects to a 60-second signed
   URL with `cache-control: private, no-store`. Legacy `smartmap-bucket`
   `screenshot_url` rows remain dual-read in the admin table and are cleaned up
-  on report deletion (`app/admin/bugs/actions.ts`) in two strict phases: Phase A
-  finishes all read-only validation, strict report-folder ownership checks,
-  migration-fence coordination (refusing destructive deletion with a retryable
-  error whenever a row has both a valid `screenshot_object_path` and a non-null
-  `screenshot_url`), and paginated cross-row legacy reference checks strictly
-  before the first Storage object removal; Phase B deletes planned owned Storage
-  objects before deleting the `bug_reports` row so any non-404 removal failure
-  preserves the row and remaining pointers for retry. To migrate legacy
+  on report deletion (`app/admin/bugs/actions.ts`) under a shared Postgres
+  row-scoped claim lease (`public.claim_bug_report_for_admin_delete` /
+  `public.release_bug_screenshot_migration`, 15-minute lease) in two strict
+  phases: first, the action acquires the row-scoped Postgres claim (failing
+  closed with a retryable error and zero Storage/DB mutations whenever an
+  active cross-host migration worker holds the row or the row is mid-migration
+  with both `screenshot_object_path` and `screenshot_url` populated); Phase A
+  finishes all read-only ownership checks and paginated cross-row legacy
+  reference checks strictly before the first Storage object removal; Phase B
+  deletes planned owned Storage objects before deleting the `bug_reports` row
+  bound to the active `screenshot_migration_claim_token`, releasing the claim in
+  `finally` whenever deletion does not complete so the row and remaining
+  pointers stay intact for retry. To migrate legacy
   `smartmap-bucket/bug-reports/*` objects into private `bug-report-screenshots`,
   run the default dry-run inventory first
   (`node tools/migrations/migrate-bug-screenshots.mjs`) and rehearse an
@@ -39,23 +44,30 @@ Dashboard policies that bypass the restrictions below.
   before running against production. Execution strictly requires both
   `--execute` and a durable `--receipt-file <path>`
   (`node tools/migrations/migrate-bug-screenshots.mjs --execute --receipt-file <durable-path>`),
-  which acquires an exclusive `O_CREAT | O_EXCL` (`wx`) write-fence lockfile at
-  `<receipt-file>.lock` (failing closed if held by another run and releasing in
-  `finally`), writes fsynced project-origin-bound SHA-256 receipts, persists
-  `screenshot_object_path` while preserving `screenshot_url`, and gates both
-  normal candidate retirement and resumed orphan/leftover retirement through the
-  shared `verifyAndRetireLegacySource` verifier. That gate re-fetches the live
-  `bug_reports` row and paginated cross-row references, downloads the current
-  public source bytes and current private destination bytes, and compares both
-  against the durable project-bound receipt (`byteLength` and `sha256`); any
-  mismatch or row drift quarantines the object immediately without deleting it.
-  Completion reporting explicitly separates empty public-prefix inventory
-  evidence (`inventoryEvidence.publicPrefixEmpty`, inventory evidence only) from
-  per-row verified private retention (`retentionVerification.verifiedMigratedRows`,
-  `verifiedPrivateRows`, and `unverifiedRows`), requiring zero unresolved items,
-  zero remaining legacy objects, and zero unverified private-path rows before
-  reporting `complete: true`. If the `bug_reports` database insert fails, the
-  uploaded object is deleted immediately.
+  which acquires BOTH the local exclusive `O_CREAT | O_EXCL` (`wx`) write-fence
+  lockfile at `<receipt-file>.lock` (failing closed if held locally and
+  releasing in `finally`) AND a shared Postgres row-scoped claim lease per
+  candidate and resumed leftover row (`public.claim_bug_screenshot_migration` /
+  `public.release_bug_screenshot_migration`, 15-minute lease) so concurrent
+  migration workers across hosts and live admin deletions cannot race each
+  other. Under that row claim, execution writes fsynced project-origin-bound
+  SHA-256 receipts, persists `screenshot_object_path` bound to
+  `screenshot_migration_claim_token` while preserving `screenshot_url`, gates
+  both normal candidate retirement and resumed orphan/leftover retirement
+  through the shared `verifyAndRetireLegacySource` verifier (verifying live row
+  state, active claim token ownership, paginated cross-row references, and
+  current public bytes == current private bytes == durable receipt), and clears
+  `screenshot_url` bound to `screenshot_migration_claim_token` before releasing
+  the claim in `finally`. On every execute/rerun, completion performs a fresh
+  post-run live `bug_reports` rescan (`liveUnresolvedRows`), verifies every live
+  private-path row against Storage and any persisted project-bound receipt
+  (`retentionVerification.verifiedMigratedRows`, `verifiedPrivateRows`, and
+  `unverifiedRows`), and re-lists the public source prefix
+  (`inventoryEvidence.publicPrefixEmpty`, inventory evidence only), reporting
+  `complete: true` strictly when `unresolved.total === 0`,
+  `liveUnresolvedRows === 0`, `remainingLegacyObjects === 0`, and
+  `retentionVerification.unverifiedRows === 0`. If the `bug_reports` database
+  insert fails, the uploaded object is deleted immediately.
 - **Boarding-house room photos (`boarding-house-photos`)**: New room-offering
   photos are decoded and re-encoded to WebP via `sharp` and written to
   `<listingId>/rooms/<uuid>.webp` (`app/owner/actions.ts`). On listing updates,

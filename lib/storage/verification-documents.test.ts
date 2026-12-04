@@ -36,6 +36,7 @@ type ClaimRow = {
   cleanup_absence_checks?: number | null;
   cleanup_last_checked_at?: string | null;
   upload_started_at?: string | null;
+  created_at?: string | null;
 };
 
 function retentionClient(
@@ -266,44 +267,48 @@ test("finalizes an uploading row immediately when Storage confirms an object was
   assert.ok(client.actions.includes(`complete:${DOCUMENT_ID}:${CLAIM_TOKEN}:true`));
 });
 
-test("finalizes an absent uploading row ONLY after >=2 spaced absence checks and >=24h since upload_started_at", async () => {
+test("NEVER ages out or finalizes an unresolved uploading row on absence even after many checks and >24h", async () => {
   const { reclaimExpiredVerificationDocuments } = await cleanupModule;
 
-  // Still inside 24h window despite 2 checks -> keep tombstone, do NOT delete metadata!
-  const tooYoungClient = retentionClient(
+  // Even with 10 absence checks and >72h elapsed since upload_started_at (or created_at fallback),
+  // Storage reporting absent/404 MUST preserve the tombstone via record_verification_document_absence_check
+  // and NEVER call complete_verification_document_deletion!
+  const agedClient = retentionClient(
     [
       row({
         upload_state: "uploading",
-        cleanup_absence_checks: 2,
-        cleanup_last_checked_at: "2026-07-28T22:00:00.000Z",
-        upload_started_at: "2026-07-28T12:00:00.000Z", // 12h old (< 24h)
+        cleanup_absence_checks: 10,
+        cleanup_last_checked_at: "2026-07-28T00:00:00.000Z",
+        upload_started_at: null,
+        created_at: "2026-07-25T00:00:00.000Z", // 96h old via created_at fallback
       }),
     ],
     { storageError: { message: "Not found", statusCode: 404 } },
   );
   assert.deepEqual(
-    await reclaimExpiredVerificationDocuments({ client: tooYoungClient as never, now: NOW }),
+    await reclaimExpiredVerificationDocuments({ client: agedClient as never, now: NOW }),
     { scanned: 1, reclaimed: 0, retry: 1, quarantined: 0 },
   );
-  assert.equal(tooYoungClient.actions.some((a) => a.startsWith("complete:")), false);
+  assert.ok(agedClient.actions.some((a) => a.startsWith(`absence:${DOCUMENT_ID}:${CLAIM_TOKEN}:`)));
+  assert.equal(agedClient.actions.some((a) => a.startsWith("complete:")), false);
 
-  // >= 2 checks, >= 1h since last check, >= 24h since upload_started_at -> finalize!
-  const readyClient = retentionClient(
+  // Legacy missing upload_started_at falls back to created_at for the 10-minute active-upload grace window.
+  const freshLegacyClient = retentionClient(
     [
       row({
         upload_state: "uploading",
-        cleanup_absence_checks: 2,
-        cleanup_last_checked_at: "2026-07-28T22:30:00.000Z",
-        upload_started_at: "2026-07-27T23:00:00.000Z", // 25h old
+        upload_started_at: null,
+        created_at: "2026-07-28T23:55:00.000Z", // 5m old (< 10m grace)
       }),
     ],
-    { storageError: { message: "Not found", statusCode: 404 } },
+    { removedData: [{ name: PATH }] },
   );
   assert.deepEqual(
-    await reclaimExpiredVerificationDocuments({ client: readyClient as never, now: NOW }),
-    { scanned: 1, reclaimed: 1, retry: 0, quarantined: 0 },
+    await reclaimExpiredVerificationDocuments({ client: freshLegacyClient as never, now: NOW }),
+    { scanned: 1, reclaimed: 0, retry: 1, quarantined: 0 },
   );
-  assert.ok(readyClient.actions.includes(`complete:${DOCUMENT_ID}:${CLAIM_TOKEN}:false`));
+  assert.equal(freshLegacyClient.actions.some((a) => a.startsWith("remove:")), false);
+  assert.ok(freshLegacyClient.actions.includes(`release:${DOCUMENT_ID}:${CLAIM_TOKEN}`));
 });
 
 test("treats thrown/unknown provider errors as retryable by releasing the claim", async () => {

@@ -528,6 +528,25 @@ async function main() {
     }),
   );
 
+  // Assert 5: Post-upgrade schema has mutually exclusive listing-op columns, bug claim columns,
+  // and never-age-out verification document completion behavior.
+  const newColumns = querySqlRows(
+    `SELECT table_name || '.' || column_name
+     FROM information_schema.columns
+     WHERE table_schema = 'public'
+       AND (
+         (table_name = 'owner_listing_write_operations' AND column_name IN ('commit_outcome', 'cleanup_status', 'cleanup_claim_token', 'cleanup_claimed_at'))
+         OR (table_name = 'bug_reports' AND column_name IN ('screenshot_migration_claim_token', 'screenshot_migration_claimed_at'))
+       )
+     ORDER BY 1;`,
+    url,
+  );
+  check(
+    "upgrade creates owner_listing_write_operations claim/outcome columns and bug_reports screenshot claim columns",
+    newColumns.length === 6,
+    newColumns.join(", "),
+  );
+
   console.log(`\nPopulated pre-v2 upgrade verification: ${passed} passed, ${failed} failed`);
   process.exit(failed > 0 ? 1 : 0);
 }

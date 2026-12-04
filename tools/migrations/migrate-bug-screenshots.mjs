@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdir, open, readFile, unlink } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -14,6 +14,7 @@ const MAX_STORAGE_LIST_DEPTH = 8;
 const LEGACY_BUCKET = "smartmap-bucket";
 const PRIVATE_BUCKET = "bug-report-screenshots";
 const LEGACY_PREFIX = "bug-reports";
+const MIGRATION_CLAIM_LEASE_SECONDS = 900;
 const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/;
 const UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}";
 const UUID_PATTERN = new RegExp(`^${UUID}$`, "i");
@@ -87,6 +88,10 @@ function sourceKey(bucket, objectPath) {
   return `${bucket}:${objectPath}`;
 }
 
+function destinationKey(projectOrigin, reportId, destinationPath) {
+  return `${projectOrigin}\0${reportId.toLowerCase()}\0${destinationPath.toLowerCase()}`;
+}
+
 function receiptKey({ projectOrigin, reportId, sourceBucket, sourcePath, destinationPath }) {
   return `${projectOrigin}\0${reportId.toLowerCase()}\0${sourceBucket}\0${sourcePath}\0${destinationPath.toLowerCase()}`;
 }
@@ -152,6 +157,7 @@ export function isValidReceipt(entry, expectedProjectOrigin) {
 export function createMemoryReceiptStore(initialReceipts = [], options = {}) {
   const byKey = new Map();
   const bySource = new Map();
+  const byDestination = new Map();
   const seenOrigins = new Set();
 
   function indexReceipt(entry) {
@@ -169,6 +175,18 @@ export function createMemoryReceiptStore(initialReceipts = [], options = {}) {
       bySource.set(sKey, sourceReceipts);
     }
     sourceReceipts.set(key, normalized);
+
+    const dKey = destinationKey(
+      normalized.projectOrigin,
+      normalized.reportId,
+      normalized.destinationPath,
+    );
+    let destinationReceipts = byDestination.get(dKey);
+    if (!destinationReceipts) {
+      destinationReceipts = new Map();
+      byDestination.set(dKey, destinationReceipts);
+    }
+    destinationReceipts.set(key, normalized);
   }
 
   for (const entry of initialReceipts) {
@@ -210,6 +228,27 @@ export function createMemoryReceiptStore(initialReceipts = [], options = {}) {
       if (!sourceReceipts) return [];
       const matches = [];
       for (const entry of sourceReceipts.values()) {
+        if (entry.projectOrigin === projectOrigin) {
+          matches.push({ ...entry });
+        }
+      }
+      return matches;
+    },
+    async findByDestination(reportId, destinationPath, projectOrigin) {
+      if (
+        typeof reportId !== "string" ||
+        typeof destinationPath !== "string" ||
+        typeof projectOrigin !== "string" ||
+        !isValidProjectOrigin(projectOrigin)
+      ) {
+        return [];
+      }
+      const destinationReceipts = byDestination.get(
+        destinationKey(projectOrigin, reportId, destinationPath),
+      );
+      if (!destinationReceipts) return [];
+      const matches = [];
+      for (const entry of destinationReceipts.values()) {
         if (entry.projectOrigin === projectOrigin) {
           matches.push({ ...entry });
         }
@@ -347,6 +386,10 @@ export function createFileReceiptStore(filePath) {
     async findBySource(sourceBucket, sourcePath, projectOrigin) {
       await ensureLoaded();
       return memory.findBySource(sourceBucket, sourcePath, projectOrigin);
+    },
+    async findByDestination(reportId, destinationPath, projectOrigin) {
+      await ensureLoaded();
+      return memory.findByDestination(reportId, destinationPath, projectOrigin);
     },
   };
 }
@@ -688,7 +731,7 @@ async function inventoryBugReports(client) {
   for (let from = 0; ; from += INVENTORY_PAGE_SIZE) {
     const { data, error } = await client
       .from("bug_reports")
-      .select("id,screenshot_url,screenshot_object_path")
+      .select("id,screenshot_url,screenshot_object_path,screenshot_migration_claim_token")
       .order("id", { ascending: true })
       .range(from, from + INVENTORY_PAGE_SIZE - 1);
     if (error || !Array.isArray(data)) {
@@ -697,6 +740,49 @@ async function inventoryBugReports(client) {
     rows.push(...data);
     if (data.length < INVENTORY_PAGE_SIZE) return rows;
   }
+}
+
+async function claimBugScreenshotMigration(
+  client,
+  bugId,
+  claimToken,
+  leaseSeconds = MIGRATION_CLAIM_LEASE_SECONDS,
+) {
+  if (typeof client?.rpc !== "function") {
+    return { claimed: false, reason: "rpc_unavailable" };
+  }
+  const { data, error } = await client.rpc("claim_bug_screenshot_migration", {
+    p_bug_id: bugId,
+    p_claim_token: claimToken,
+    p_lease_seconds: leaseSeconds,
+  });
+  if (error || data !== true) {
+    return { claimed: false, reason: error ? "rpc_error" : "held" };
+  }
+  return { claimed: true };
+}
+
+async function releaseBugScreenshotMigration(client, bugId, claimToken) {
+  if (typeof client?.rpc !== "function") return false;
+  try {
+    const { data, error } = await client.rpc("release_bug_screenshot_migration", {
+      p_bug_id: bugId,
+      p_claim_token: claimToken,
+    });
+    return !error && data === true;
+  } catch {
+    return false;
+  }
+}
+
+function countLiveUnresolvedRows(rows) {
+  let count = 0;
+  for (const row of rows) {
+    if (row && row.screenshot_url !== null && row.screenshot_url !== undefined) {
+      count += 1;
+    }
+  }
+  return count;
 }
 
 async function inventoryStorageObjects(client, bucket, rootPrefix = "") {
@@ -747,23 +833,25 @@ async function inventoryStorageObjects(client, bucket, rootPrefix = "") {
   return objects;
 }
 
-async function setBugScreenshotObjectPath(client, id, originalUrl, destinationPath) {
+async function setBugScreenshotObjectPath(client, id, originalUrl, destinationPath, claimToken) {
   const { error, count } = await client
     .from("bug_reports")
     .update({ screenshot_object_path: destinationPath }, { count: "exact" })
     .eq("id", id)
     .eq("screenshot_url", originalUrl)
+    .eq("screenshot_migration_claim_token", claimToken)
     .is("screenshot_object_path", null);
   return !error && count === 1;
 }
 
-async function clearBugLegacyUrl(client, id, originalUrl, destinationPath) {
+async function clearBugLegacyUrl(client, id, originalUrl, destinationPath, claimToken) {
   const { error, count } = await client
     .from("bug_reports")
     .update({ screenshot_url: null }, { count: "exact" })
     .eq("id", id)
     .eq("screenshot_url", originalUrl)
-    .eq("screenshot_object_path", destinationPath);
+    .eq("screenshot_object_path", destinationPath)
+    .eq("screenshot_migration_claim_token", claimToken);
   return !error && count === 1;
 }
 
@@ -815,7 +903,7 @@ async function hasOtherLiveSourceReference({
 /**
  * Shared retirement gate used by BOTH normal candidate retirement and resumed
  * orphan/leftover retirement. Binds every public-object deletion to:
- * 1) Live DB row state matching expectedRowState
+ * 1) Live DB row state matching expectedRowState (and active shared row claimToken when provided)
  * 2) Live paginated cross-row check proving zero other rows reference sourcePath
  * 3) Current public source bytes + current private destination bytes + durable
  *    project-bound receipt triple-match (or verified 404 + live private match)
@@ -830,6 +918,7 @@ async function hasOtherLiveSourceReference({
  *   sourcePath: string;
  *   destinationPath: string;
  *   reportId: string;
+ *   claimToken?: string;
  *   expectedRowState: { screenshotObjectPath: string; screenshotUrl: string | null };
  *   receiptStore: any;
  * }} options
@@ -843,6 +932,7 @@ export async function verifyAndRetireLegacySource({
   sourcePath,
   destinationPath,
   reportId,
+  claimToken,
   expectedRowState,
   receiptStore,
 }) {
@@ -854,6 +944,7 @@ export async function verifyAndRetireLegacySource({
 
   if (
     !UUID_PATTERN.test(normalizedReportId) ||
+    (claimToken !== undefined && (typeof claimToken !== "string" || !UUID_PATTERN.test(claimToken))) ||
     !expectedRowState ||
     expectedRowState.screenshotObjectPath !== destinationPath ||
     !receipt ||
@@ -863,7 +954,7 @@ export async function verifyAndRetireLegacySource({
   }
 
   // Step 1 & Step 2: Re-fetch live bug_reports rows and prove both target row
-  // stability and zero other rows referencing sourcePath.
+  // stability (including shared DB claim ownership) and zero other rows referencing sourcePath.
   const { liveRows, hasOtherReference } = await hasOtherLiveSourceReference({
     client,
     projectUrl: effectiveProjectUrl,
@@ -875,6 +966,12 @@ export async function verifyAndRetireLegacySource({
   const liveTargetRow = liveRows.find(
     (r) => typeof r.id === "string" && r.id.toLowerCase() === normalizedReportId,
   );
+  if (
+    claimToken !== undefined &&
+    (!liveTargetRow || liveTargetRow.screenshot_migration_claim_token !== claimToken)
+  ) {
+    return { outcome: "contention", reason: "claim_lost" };
+  }
   const targetRowMatches = Boolean(
     liveTargetRow &&
       liveTargetRow.screenshot_object_path === expectedRowState.screenshotObjectPath &&
@@ -972,8 +1069,10 @@ export async function verifyAndRetireLegacySource({
 
 async function verifyPrivateRetention({
   client,
+  projectOrigin,
   rows,
   verifiedRunReceiptsByReportId,
+  receiptStore,
 }) {
   let verifiedPrivateRows = 0;
   let verifiedMigratedRows = 0;
@@ -1007,6 +1106,32 @@ async function verifyPrivateRetention({
     }
 
     const runReceipt = verifiedRunReceiptsByReportId.get(normalizedReportId);
+    const persistedReceipts =
+      typeof receiptStore?.findByDestination === "function"
+        ? await receiptStore.findByDestination(
+            normalizedReportId,
+            row.screenshot_object_path,
+            projectOrigin,
+          )
+        : [];
+    const validPersistedReceipts = persistedReceipts.filter((entry) =>
+      isValidReceipt(entry, projectOrigin),
+    );
+    if (validPersistedReceipts.length > 0) {
+      const allPersistedMatch = validPersistedReceipts.every(
+        (entry) =>
+          destRead.bytes.length === entry.byteLength &&
+          destRead.hash === entry.sha256,
+      );
+      if (!allPersistedMatch) {
+        if (runReceipt) {
+          seenRunReportIds.add(normalizedReportId);
+        }
+        unverifiedPrivateRows += 1;
+        continue;
+      }
+    }
+
     if (runReceipt) {
       seenRunReportIds.add(normalizedReportId);
       const matchesReceipt =
@@ -1211,11 +1336,13 @@ export async function runBugScreenshotMigration({
 
     let ambiguousReferences = ambiguousSourceKeys.size;
     let unverifiedResume = 0;
+    let contention = 0;
     let retry = 0;
     let migrated = 0;
     let retiredSources = 0;
     let pendingLeftoverRetirements = leftoverVerifiedRetirements.length;
     let remainingLegacyObjects = legacyObjects.size;
+    let liveUnresolvedRows = countLiveUnresolvedRows(reportRows);
     let latestTotalRows = reportRows.length;
     let latestPrivateObjectsCount = privateObjects.size;
     let retentionVerification = {
@@ -1232,16 +1359,21 @@ export async function runBugScreenshotMigration({
         ambiguousReferences,
         unreconciledLegacyObjects,
         unverifiedResume,
+        contention,
         retry,
+        liveUnresolvedRows,
         total:
           quarantined +
           ambiguousReferences +
           unreconciledLegacyObjects +
           unverifiedResume +
-          retry,
+          contention +
+          retry +
+          liveUnresolvedRows,
       };
       const complete =
         unresolved.total === 0 &&
+        liveUnresolvedRows === 0 &&
         remainingLegacyObjects === 0 &&
         retentionVerification.unverifiedRows === 0 &&
         migrated === candidates.length &&
@@ -1262,6 +1394,8 @@ export async function runBugScreenshotMigration({
         publicPrefixEmpty,
         verifiedPrivateRows: retentionVerification.verifiedPrivateRows,
         unverifiedPrivateRows: retentionVerification.unverifiedPrivateRows,
+        contention,
+        liveUnresolvedRows,
         retry,
         inventory: {
           totalRows: latestTotalRows,
@@ -1285,24 +1419,46 @@ export async function runBugScreenshotMigration({
     if (!execute) {
       retentionVerification = await verifyPrivateRetention({
         client,
+        projectOrigin,
         rows: reportRows,
         verifiedRunReceiptsByReportId,
+        receiptStore: effectiveReceiptStore,
       });
       const result = buildResult();
       logger.info("Bug screenshot migration dry-run counts", result);
       return result;
     }
 
-    // Crash-safe execution order per candidate under the exclusive write fence:
+    // Crash-safe execution order per candidate under BOTH the local exclusive
+    // write fence AND the shared Postgres row-scoped claim lease:
+    // 0) Acquire shared Postgres row-scoped claim (claim_bug_screenshot_migration).
     // 1) Copy + SHA-256 verify + persist fsynced project-bound receipt.
-    // 2) Set screenshot_object_path while preserving screenshot_url as recoverable pointer.
-    // 3) Run shared verifyAndRetireLegacySource gate (live row state, live cross-row
-    //    references, current public bytes == current private bytes == receipt) and
-    //    retire the public legacy object BEFORE clearing screenshot_url.
-    // 4) Clear screenshot_url strictly AFTER public retirement succeeds (or verified
-    //    404 with live private match) and record retiredAt in the durable receipt.
+    // 2) Set screenshot_object_path (bound to claimToken) while preserving screenshot_url.
+    // 3) Run shared verifyAndRetireLegacySource gate (live row state + claimToken,
+    //    live cross-row references, current public bytes == current private bytes == receipt)
+    //    and retire the public legacy object BEFORE clearing screenshot_url.
+    // 4) Clear screenshot_url (bound to claimToken) strictly AFTER public retirement
+    //    succeeds (or verified 404 with live private match) and record retiredAt in receipt.
+    // 5) Release the shared Postgres row-scoped claim in finally.
     for (const { row, source } of candidates) {
+      const claimToken = randomUUID();
+      let claimed = false;
       try {
+        const claimResult = await claimBugScreenshotMigration(
+          client,
+          row.id,
+          claimToken,
+          MIGRATION_CLAIM_LEASE_SECONDS,
+        );
+        if (!claimResult.claimed) {
+          contention += 1;
+          if (source.bucket === LEGACY_BUCKET) {
+            accountedRemainingLegacyPaths.add(source.objectPath);
+          }
+          continue;
+        }
+        claimed = true;
+
         const sKey = sourceKey(source.bucket, source.objectPath);
         const copyResult = await ensureVerifiedCopy({
           client,
@@ -1330,6 +1486,7 @@ export async function runBugScreenshotMigration({
             row.id,
             row.screenshot_url,
             source.destinationPath,
+            claimToken,
           );
           if (!pathUpdated) {
             retry += 1;
@@ -1353,6 +1510,7 @@ export async function runBugScreenshotMigration({
             sourcePath: source.objectPath,
             destinationPath: source.destinationPath,
             reportId: row.id,
+            claimToken,
             expectedRowState: {
               screenshotObjectPath: source.destinationPath,
               screenshotUrl: row.screenshot_url,
@@ -1360,6 +1518,13 @@ export async function runBugScreenshotMigration({
             receiptStore: effectiveReceiptStore,
           });
 
+          if (retireResult.outcome === "contention") {
+            contention += 1;
+            if (source.bucket === LEGACY_BUCKET) {
+              accountedRemainingLegacyPaths.add(source.objectPath);
+            }
+            continue;
+          }
           if (retireResult.outcome === "ambiguous") {
             if (!ambiguousSourceKeys.has(sKey)) {
               ambiguousSourceKeys.add(sKey);
@@ -1411,6 +1576,7 @@ export async function runBugScreenshotMigration({
           row.id,
           row.screenshot_url,
           source.destinationPath,
+          claimToken,
         );
         if (!urlCleared) {
           retry += 1;
@@ -1429,12 +1595,32 @@ export async function runBugScreenshotMigration({
         if (source.bucket === LEGACY_BUCKET) {
           accountedRemainingLegacyPaths.add(source.objectPath);
         }
+      } finally {
+        if (claimed) {
+          await releaseBugScreenshotMigration(client, row.id, claimToken);
+        }
       }
     }
 
-    // Retire leftover legacy objects through the EXACT SAME shared retirement gate.
+    // Retire leftover legacy objects through the EXACT SAME shared row-scoped
+    // claim and shared retirement gate.
     for (const item of leftoverVerifiedRetirements) {
+      const claimToken = randomUUID();
+      let claimed = false;
       try {
+        const claimResult = await claimBugScreenshotMigration(
+          client,
+          item.receipt.reportId,
+          claimToken,
+          MIGRATION_CLAIM_LEASE_SECONDS,
+        );
+        if (!claimResult.claimed) {
+          contention += 1;
+          accountedRemainingLegacyPaths.add(item.source.objectPath);
+          continue;
+        }
+        claimed = true;
+
         const retireResult = await verifyAndRetireLegacySource({
           client,
           projectUrl,
@@ -1444,6 +1630,7 @@ export async function runBugScreenshotMigration({
           sourcePath: item.source.objectPath,
           destinationPath: item.source.destinationPath,
           reportId: item.receipt.reportId,
+          claimToken,
           expectedRowState: {
             screenshotObjectPath: item.receipt.destinationPath,
             screenshotUrl: null,
@@ -1451,6 +1638,11 @@ export async function runBugScreenshotMigration({
           receiptStore: effectiveReceiptStore,
         });
 
+        if (retireResult.outcome === "contention") {
+          contention += 1;
+          accountedRemainingLegacyPaths.add(item.source.objectPath);
+          continue;
+        }
         if (retireResult.outcome === "ambiguous") {
           if (!ambiguousSourceKeys.has(item.sKey)) {
             ambiguousSourceKeys.add(item.sKey);
@@ -1488,11 +1680,16 @@ export async function runBugScreenshotMigration({
       } catch {
         retry += 1;
         accountedRemainingLegacyPaths.add(item.source.objectPath);
+      } finally {
+        if (claimed) {
+          await releaseBugScreenshotMigration(client, item.receipt.reportId, claimToken);
+        }
       }
     }
 
-    // Step 5: Re-list public source prefix (inventory evidence only) AND
-    // independently verify per-row private retention before declaring completion.
+    // Step 5: Re-inventory ALL live bug_reports rows, re-list public source
+    // prefix (inventory evidence only), and verify live private retention
+    // against persisted project-bound receipts before declaring completion.
     const [postRunRows, postRunLegacyObjects, postRunPrivateObjects] = await Promise.all([
       inventoryBugReports(client),
       inventoryStorageObjects(client, LEGACY_BUCKET, LEGACY_PREFIX),
@@ -1501,6 +1698,7 @@ export async function runBugScreenshotMigration({
     latestTotalRows = postRunRows.length;
     latestPrivateObjectsCount = postRunPrivateObjects.size;
     remainingLegacyObjects = postRunLegacyObjects.size;
+    liveUnresolvedRows = countLiveUnresolvedRows(postRunRows);
     for (const objectPath of postRunLegacyObjects) {
       if (!accountedRemainingLegacyPaths.has(objectPath)) {
         unreconciledLegacyObjects += 1;
@@ -1509,8 +1707,10 @@ export async function runBugScreenshotMigration({
 
     retentionVerification = await verifyPrivateRetention({
       client,
+      projectOrigin,
       rows: postRunRows,
       verifiedRunReceiptsByReportId,
+      receiptStore: effectiveReceiptStore,
     });
 
     const result = buildResult();
