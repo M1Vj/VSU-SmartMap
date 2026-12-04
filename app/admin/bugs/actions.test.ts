@@ -100,7 +100,7 @@ mock.module("@/lib/supabase/server-client", {
               return {
                 data: null,
                 error: {
-                  code: "40001",
+                  code: "PT409",
                   message: "bug_screenshot_migration_in_progress",
                 },
               };
@@ -691,12 +691,12 @@ test("deleteBugReportAction blocks deletion with retryable error and ZERO mutati
   }
 });
 
-test("deleteBugReportAction blocks deletion with ZERO Storage/DB mutations when another host holds an active migration claim (40001)", async () => {
+test("deleteBugReportAction blocks deletion with ZERO Storage/DB mutations when another host holds an active migration claim (PT409)", async () => {
   const { deleteBugReportAction } = await actionsModule;
 
   reset();
   claimRpcError = {
-    code: "40001",
+    code: "PT409",
     message: "bug_screenshot_migration_in_progress",
   };
 

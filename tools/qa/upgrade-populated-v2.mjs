@@ -480,8 +480,8 @@ async function main() {
     p_expected_target_updated_at: facARev,
   });
   check(
-    "legacy ADD_ROOM (target_id NULL) rejects spoofed facility_id (40001) and approves exact canonical locked facility",
-    spoofedAddRoom.error?.code === "40001"
+    "legacy ADD_ROOM (target_id NULL) rejects spoofed facility_id (PT409) and approves exact canonical locked facility",
+    spoofedAddRoom.error?.code === "PT409"
       && !validAddRoom.error,
     JSON.stringify({
       spoofedCode: spoofedAddRoom.error?.code,
@@ -518,8 +518,8 @@ async function main() {
     p_expected_target_updated_at: roomARev,
   });
   check(
-    "legacy EDIT_ROOM (target_id = facility_id) rejects wrong target room (40001) and approves exact canonical locked room",
-    spoofedEditRoom.error?.code === "40001"
+    "legacy EDIT_ROOM (target_id = facility_id) rejects wrong target room (PT409) and approves exact canonical locked room",
+    spoofedEditRoom.error?.code === "PT409"
       && !validEditRoom.error,
     JSON.stringify({
       spoofedCode: spoofedEditRoom.error?.code,

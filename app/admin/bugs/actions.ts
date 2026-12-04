@@ -384,6 +384,7 @@ export async function deleteBugReportAction(id: string): Promise<ActionResult> {
   if (claimError) {
     const { code, message } = getRpcErrorInfo(claimError);
     if (
+      code === "PT409" ||
       code === "40001" ||
       message.includes("bug_screenshot_migration_in_progress")
     ) {

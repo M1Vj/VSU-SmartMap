@@ -245,7 +245,7 @@ function createMockServiceClient() {
           || existingOp.commit_outcome !== "pending"
           || existingOp.cleanup_status !== "pending"
         ) {
-          return { data: null, error: { code: "40001", message: "listing_operation_not_staged" } };
+          return { data: null, error: { code: "PT409", message: "listing_operation_not_staged" } };
         }
         applyCommittedListingUpdateToMockDb(args);
         existingOp.commit_outcome = "committed";
@@ -1046,7 +1046,7 @@ test("updateOwnerListing reconciles committed write via durable operation receip
 
 test("updateOwnerListing NEVER treats a reconciled aborted operation as proof of commit", async () => {
   resetState({
-    listingRpcError: { code: "40001", message: "listing_operation_not_staged" },
+    listingRpcError: { code: "PT409", message: "listing_operation_not_staged" },
     onListingRpcCall: (args) => {
       // Simulate background recovery worker having ALREADY fenced & reconciled this abandoned op as aborted!
       const opId = String(args.p_operation_id);
@@ -1070,9 +1070,9 @@ test("updateOwnerListing NEVER treats a reconciled aborted operation as proof of
   assert.deepEqual(state.removedPaths, [], "must not re-run cleanup on already reconciled op");
 });
 
-test("updateOwnerListing cleans up ONLY staged media on definitive DB rollback rejection (SQLSTATE 40001 / listing_conflict)", async () => {
+test("updateOwnerListing cleans up ONLY staged media on definitive DB rollback rejection (SQLSTATE PT409 / listing_conflict)", async () => {
   resetState({
-    listingRpcError: { code: "40001", message: "listing_conflict" },
+    listingRpcError: { code: "PT409", message: "listing_conflict" },
   });
   const { updateOwnerListing } = await ownerActions;
 
@@ -1210,7 +1210,7 @@ test("updateOwnerListing reserves staged operation BEFORE any Storage upload and
   assert.ok(reserveIdx >= 0 && firstUploadIdx > reserveIdx, `Expected reservation before upload, got: ${state.events.join(" -> ")}`);
 
   // Definitive DB rollback -> claims & fences pending -> aborted, cleans staged paths, completes cleanup!
-  resetState({ listingRpcError: { code: "40001", message: "listing_conflict" } });
+  resetState({ listingRpcError: { code: "PT409", message: "listing_conflict" } });
   const rollbackRes = await updateOwnerListing(LISTING_UUID, makeListingUpdateFormData());
   assert.match(rollbackRes.error ?? "", /updated elsewhere/i);
   const opId = String(state.rpcCalls[0]?.args.p_operation_id);
@@ -1270,7 +1270,7 @@ function makeCreateListingFormData(): FormData {
 
 test("updateOwnerListing NEVER treats a historical 'unknown' commit_outcome receipt as committed", async () => {
   resetState({
-    listingRpcError: { code: "40001", message: "listing_operation_not_staged" },
+    listingRpcError: { code: "PT409", message: "listing_operation_not_staged" },
     onListingRpcCall: (args) => {
       const opId = String(args.p_operation_id);
       state.operations.set(opId, {

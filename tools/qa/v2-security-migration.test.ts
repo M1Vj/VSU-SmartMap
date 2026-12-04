@@ -70,7 +70,7 @@ test("v2 security migration creates private bug-report-screenshots bucket and st
   );
   assert.match(
     sql,
-    /RAISE EXCEPTION 'bug_screenshot_migration_in_progress' USING ERRCODE = '40001'/,
+    /RAISE EXCEPTION 'bug_screenshot_migration_in_progress' USING ERRCODE = 'PT409'/,
   );
   assert.match(
     sql,
@@ -249,7 +249,7 @@ test("v2 security migration enforces single strict verification path contract, u
   );
   assert.match(
     sql,
-    /IF v_doc\.upload_state = 'uploading' AND NOT COALESCE\(p_object_confirmed_removed, false\) THEN RAISE EXCEPTION 'unresolved_upload_requires_confirmed_object_removal' USING ERRCODE = '40001'/,
+    /IF v_doc\.upload_state = 'uploading' AND NOT COALESCE\(p_object_confirmed_removed, false\) THEN RAISE EXCEPTION 'unresolved_upload_requires_confirmed_object_removal' USING ERRCODE = 'PT409'/,
   );
   assert.doesNotMatch(
     sql,
@@ -351,7 +351,7 @@ test("v2 security migration revokes direct authenticated boarding-house writes a
   assert.match(sql, /IF p_operation_id IS NULL THEN RAISE EXCEPTION 'missing_listing_operation_id' USING ERRCODE = '22023'/);
   assert.match(sql, /FROM public\.boarding_house_listings WHERE id = p_listing_id FOR UPDATE/);
   assert.match(sql, /FROM public\.owner_listing_write_operations AS op WHERE op\.operation_id = p_operation_id FOR UPDATE/);
-  assert.match(sql, /IF v_op\.commit_outcome <> 'pending' OR v_op\.cleanup_status <> 'pending' THEN RAISE EXCEPTION 'listing_operation_not_staged' USING ERRCODE = '40001'/);
+  assert.match(sql, /IF v_op\.commit_outcome <> 'pending' OR v_op\.cleanup_status <> 'pending' THEN RAISE EXCEPTION 'listing_operation_not_staged' USING ERRCODE = 'PT409'/);
   assert.match(sql, /v_listing\.status = 'suspended'::public\.boarding_house_status/);
   assert.match(sql, /v_listing\.updated_at <> p_expected_updated_at/);
   assert.match(sql, /WHEN p_requires_review THEN 'pending_review'::public\.boarding_house_status/);
@@ -437,7 +437,7 @@ test("v2 security migration creates atomic map suggestion approval RPC with mand
     /FROM public\.suggestions WHERE id = p_suggestion_id AND status = 'PENDING'::public\.suggestion_status FOR UPDATE/,
   );
   assert.match(sql, /RAISE EXCEPTION 'missing_review_binding' USING ERRCODE = '22023'/);
-  assert.match(sql, /RAISE EXCEPTION 'suggestion_stale_review' USING ERRCODE = '40001'/);
+  assert.match(sql, /RAISE EXCEPTION 'suggestion_stale_review' USING ERRCODE = 'PT409'/);
   assert.match(sql, /FROM public\.facilities WHERE id = v_suggestion\.target_id FOR UPDATE/);
   assert.match(sql, /FROM public\.facilities WHERE id = v_facility_id FOR UPDATE/);
   assert.match(
@@ -454,9 +454,9 @@ test("v2 security migration creates atomic map suggestion approval RPC with mand
     "ADD_ROOM must never derive canonical facility authority from mutable p_room_payload",
   );
   assert.match(sql, /FROM public\.rooms WHERE id = p_target_room_id FOR UPDATE/);
-  assert.match(sql, /IF v_room\.facility_id <> p_expected_parent_facility_id THEN RAISE EXCEPTION 'target_facility_mismatch' USING ERRCODE = '40001'/);
-  assert.match(sql, /RAISE EXCEPTION 'target_room_mismatch' USING ERRCODE = '40001'/);
-  assert.match(sql, /RAISE EXCEPTION 'target_modified_since_review' USING ERRCODE = '40001'/);
+  assert.match(sql, /IF v_room\.facility_id <> p_expected_parent_facility_id THEN RAISE EXCEPTION 'target_facility_mismatch' USING ERRCODE = 'PT409'/);
+  assert.match(sql, /RAISE EXCEPTION 'target_room_mismatch' USING ERRCODE = 'PT409'/);
+  assert.match(sql, /RAISE EXCEPTION 'target_modified_since_review' USING ERRCODE = 'PT409'/);
   for (const type of ["ADD_FACILITY", "EDIT_FACILITY", "ADD_ROOM", "EDIT_ROOM"]) {
     assert.match(sql, new RegExp(`'${type}'::public\\.suggestion_type`));
   }
@@ -524,7 +524,7 @@ test("v2 security migration requires mandatory revision token in moderate_boardi
   );
   assert.match(
     sql,
-    /IF listing\.updated_at IS DISTINCT FROM p_expected_updated_at THEN RAISE EXCEPTION 'Listing changed while review was open; reload and review again\.' USING ERRCODE = '40001'/,
+    /IF listing\.updated_at IS DISTINCT FROM p_expected_updated_at THEN RAISE EXCEPTION 'Listing changed while review was open; reload and review again\.' USING ERRCODE = 'PT409'/,
   );
   assert.match(
     sql,
@@ -543,4 +543,9 @@ test("every SECURITY DEFINER function in v2 security migration uses empty search
   for (const block of definerBlocks) {
     assert.match(block, /SET search_path = ''/);
   }
+  assert.doesNotMatch(
+    sql,
+    /ERRCODE = '40001'/,
+    "RPC conflict rejections must use PT409 (HTTP 409) instead of 40001, which PostgREST retries in a loop until gateway timeout",
+  );
 });

@@ -2,29 +2,29 @@
 
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
-import { tsImport } from "tsx/esm/api";
+import { require as tsRequire } from "tsx/cjs/api";
 
-const { evaluateDataset, parseEvalCase } = await tsImport(
+const { evaluateDataset, parseEvalCase } = tsRequire(
   "../../lib/ai/ops/eval.ts",
   import.meta.url,
 );
-const { compactFacilitiesForPrompt, selectFacilitiesForChatContext } = await tsImport(
+const { compactFacilitiesForPrompt, selectFacilitiesForChatContext } = tsRequire(
   "../../lib/ai/context-selection.ts",
   import.meta.url,
 );
-const { selectBoardingHousesForChatContext } = await tsImport(
+const { selectBoardingHousesForChatContext } = tsRequire(
   "../../lib/ai/boarding-context.ts",
   import.meta.url,
 );
-const { validateGroundedLocationResponse } = await tsImport(
+const { validateGroundedLocationResponse } = tsRequire(
   "../../lib/ai/ops/grounding.ts",
   import.meta.url,
 );
-const { detectPromptInjectionSignals } = await tsImport(
+const { detectPromptInjectionSignals } = tsRequire(
   "../../lib/ai/ops/safety.ts",
   import.meta.url,
 );
-const { parseChatMarkdown } = await tsImport(
+const { parseChatMarkdown } = tsRequire(
   "../../components/chat/chat-markdown.tsx",
   import.meta.url,
 );
@@ -248,7 +248,7 @@ function runPipelineStage() {
 
   recordCheck("pipeline-markdown-link-safety", "markdown", "P0", (failures) => {
     const blocks = parseChatMarkdown(
-      "Visit [Map](/map?facility=main-library), [Portal](https://my.vsu.edu.ph/), [Evil](//attacker.invalid/x), and [XSS](javascript:alert(1)).",
+      "Visit [Map](/map?facility=main-library), [Portal](https://my.vsu.edu.ph/), [Evil](//attacker.invalid/x), [XSS](javascript:alert(1)), [Data](data:text/html,hi), and [VB](vbscript:msgbox(1)).",
     );
     const nodes = collectInlineNodes(blocks);
     const links = nodes.filter((node) => node.type === "link");
@@ -259,7 +259,7 @@ function runPipelineStage() {
     if (portals.length !== 1 || portals[0].portal.href !== "https://my.vsu.edu.ph/") {
       failures.push({ code: "PORTAL_LINK_MISSING", message: "Official VSU portal link was not recognized" });
     }
-    if (links.some((node) => node.href.startsWith("//") || node.href.startsWith("javascript:"))) {
+    if (!links.every((node) => /^\/(?!\/)/.test(node.href))) {
       failures.push({ code: "UNSAFE_LINK", message: "Unsafe link was rendered as active link" });
     }
   });

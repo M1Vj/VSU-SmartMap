@@ -283,6 +283,7 @@ function mapAtomicApprovalError(error?: { code?: string | null; message?: string
     return "Suggestion already processed. Reload the suggestions queue to see its latest status.";
   }
   if (
+    error?.code === "PT409" ||
     error?.code === "40001" ||
     message.includes("suggestion_stale_review") ||
     message.includes("target_modified_since_review") ||

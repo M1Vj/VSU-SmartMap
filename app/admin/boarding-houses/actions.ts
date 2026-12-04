@@ -122,6 +122,7 @@ async function moderateListingResult(
   if (error) {
     const rpcCode = (error as { code?: string | null }).code;
     if (
+      rpcCode === "PT409" ||
       rpcCode === "40001" ||
       error.message?.includes("Listing changed while review was open")
     ) {

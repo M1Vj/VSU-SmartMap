@@ -260,7 +260,7 @@ test("publishBoardingHouseListingResult forwards expectedUpdatedAt revision toke
   // Conflict raised by moderate_boarding_house_listing aborts revalidation and provides reload guidance.
   revalidatedBoardingCache = 0;
   rpcError = {
-    code: "40001",
+    code: "PT409",
     message: "Listing changed while review was open; reload and review again.",
   };
   const conflict = await publishBoardingHouseListingResult(

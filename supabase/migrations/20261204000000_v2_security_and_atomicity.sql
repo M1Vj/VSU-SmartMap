@@ -172,7 +172,7 @@ BEGIN
     v_row.screenshot_object_path IS NOT NULL
     AND v_row.screenshot_url IS NOT NULL
   ) THEN
-    RAISE EXCEPTION 'bug_screenshot_migration_in_progress' USING ERRCODE = '40001';
+    RAISE EXCEPTION 'bug_screenshot_migration_in_progress' USING ERRCODE = 'PT409';
   END IF;
 
   UPDATE public.bug_reports AS br
@@ -864,7 +864,7 @@ BEGIN
      AND NOT COALESCE(p_object_confirmed_removed, false)
   THEN
     RAISE EXCEPTION 'unresolved_upload_requires_confirmed_object_removal'
-      USING ERRCODE = '40001';
+      USING ERRCODE = 'PT409';
   END IF;
 
   IF v_doc.upload_state NOT IN ('confirmed', 'upload_failed', 'uploading') THEN
@@ -1129,7 +1129,7 @@ BEGIN
   IF v_listing.status::TEXT <> p_expected_status
      OR v_listing.updated_at <> p_expected_updated_at
   THEN
-    RAISE EXCEPTION 'listing_conflict' USING ERRCODE = '40001';
+    RAISE EXCEPTION 'listing_conflict' USING ERRCODE = 'PT409';
   END IF;
 
   -- Lock the pre-staged write operation under the exact same row lock used by
@@ -1140,7 +1140,7 @@ BEGIN
   FOR UPDATE;
 
   IF NOT FOUND THEN
-    RAISE EXCEPTION 'listing_operation_not_staged' USING ERRCODE = '40001';
+    RAISE EXCEPTION 'listing_operation_not_staged' USING ERRCODE = 'PT409';
   END IF;
 
   IF v_op.listing_id <> p_listing_id OR v_op.actor_id <> p_actor_id THEN
@@ -1148,7 +1148,7 @@ BEGIN
   END IF;
 
   IF v_op.commit_outcome <> 'pending' OR v_op.cleanup_status <> 'pending' THEN
-    RAISE EXCEPTION 'listing_operation_not_staged' USING ERRCODE = '40001';
+    RAISE EXCEPTION 'listing_operation_not_staged' USING ERRCODE = 'PT409';
   END IF;
 
   v_next_status := CASE
@@ -1360,7 +1360,7 @@ BEGIN
     AND cleanup_status = 'pending';
 
   IF NOT FOUND THEN
-    RAISE EXCEPTION 'listing_operation_not_staged' USING ERRCODE = '40001';
+    RAISE EXCEPTION 'listing_operation_not_staged' USING ERRCODE = 'PT409';
   END IF;
 
   RETURN QUERY SELECT p_listing_id, v_next_status, v_next_updated_at;
@@ -1701,7 +1701,7 @@ BEGIN
      OR COALESCE(v_suggestion.updated_at, v_suggestion.created_at)
         IS DISTINCT FROM p_expected_suggestion_revision
   THEN
-    RAISE EXCEPTION 'suggestion_stale_review' USING ERRCODE = '40001';
+    RAISE EXCEPTION 'suggestion_stale_review' USING ERRCODE = 'PT409';
   END IF;
 
   IF v_suggestion.type = 'ADD_FACILITY'::public.suggestion_type THEN
@@ -1709,7 +1709,7 @@ BEGIN
        OR p_target_room_id IS NOT NULL
        OR p_expected_target_updated_at IS NOT NULL
     THEN
-      RAISE EXCEPTION 'target_binding_mismatch' USING ERRCODE = '40001';
+      RAISE EXCEPTION 'target_binding_mismatch' USING ERRCODE = 'PT409';
     END IF;
 
     IF p_facility_payload IS NULL
@@ -1773,7 +1773,7 @@ BEGIN
     END IF;
 
     IF p_target_room_id IS NOT NULL THEN
-      RAISE EXCEPTION 'target_binding_mismatch' USING ERRCODE = '40001';
+      RAISE EXCEPTION 'target_binding_mismatch' USING ERRCODE = 'PT409';
     END IF;
 
     IF v_suggestion.target_id IS NULL
@@ -1784,7 +1784,7 @@ BEGIN
     END IF;
 
     IF v_suggestion.target_id <> p_expected_parent_facility_id THEN
-      RAISE EXCEPTION 'target_facility_mismatch' USING ERRCODE = '40001';
+      RAISE EXCEPTION 'target_facility_mismatch' USING ERRCODE = 'PT409';
     END IF;
 
     SELECT * INTO v_facility
@@ -1799,7 +1799,7 @@ BEGIN
     IF COALESCE(v_facility.updated_at, v_facility.created_at)
        IS DISTINCT FROM p_expected_target_updated_at
     THEN
-      RAISE EXCEPTION 'target_modified_since_review' USING ERRCODE = '40001';
+      RAISE EXCEPTION 'target_modified_since_review' USING ERRCODE = 'PT409';
     END IF;
 
     UPDATE public.facilities
@@ -1885,7 +1885,7 @@ BEGIN
     END IF;
 
     IF p_target_room_id IS NOT NULL THEN
-      RAISE EXCEPTION 'target_binding_mismatch' USING ERRCODE = '40001';
+      RAISE EXCEPTION 'target_binding_mismatch' USING ERRCODE = 'PT409';
     END IF;
 
     IF p_room_payload IS NULL
@@ -1912,7 +1912,7 @@ BEGIN
     END IF;
 
     IF v_facility_id <> p_expected_parent_facility_id THEN
-      RAISE EXCEPTION 'target_facility_mismatch' USING ERRCODE = '40001';
+      RAISE EXCEPTION 'target_facility_mismatch' USING ERRCODE = 'PT409';
     END IF;
 
     v_payload_facility_id_text := NULLIF(
@@ -1921,11 +1921,11 @@ BEGIN
     );
     IF v_payload_facility_id_text IS NOT NULL THEN
       IF v_payload_facility_id_text !~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN
-        RAISE EXCEPTION 'target_facility_mismatch' USING ERRCODE = '40001';
+        RAISE EXCEPTION 'target_facility_mismatch' USING ERRCODE = 'PT409';
       END IF;
       v_payload_facility_id := v_payload_facility_id_text::UUID;
       IF v_payload_facility_id <> v_facility_id THEN
-        RAISE EXCEPTION 'target_facility_mismatch' USING ERRCODE = '40001';
+        RAISE EXCEPTION 'target_facility_mismatch' USING ERRCODE = 'PT409';
       END IF;
     END IF;
 
@@ -1941,7 +1941,7 @@ BEGIN
     IF COALESCE(v_facility.updated_at, v_facility.created_at)
        IS DISTINCT FROM p_expected_target_updated_at
     THEN
-      RAISE EXCEPTION 'target_modified_since_review' USING ERRCODE = '40001';
+      RAISE EXCEPTION 'target_modified_since_review' USING ERRCODE = 'PT409';
     END IF;
 
     INSERT INTO public.rooms (
@@ -1994,7 +1994,7 @@ BEGIN
     END IF;
 
     IF v_room.facility_id <> p_expected_parent_facility_id THEN
-      RAISE EXCEPTION 'target_facility_mismatch' USING ERRCODE = '40001';
+      RAISE EXCEPTION 'target_facility_mismatch' USING ERRCODE = 'PT409';
     END IF;
 
     -- Bind the stored room pointer under the SQL lock, including historical
@@ -2003,21 +2003,21 @@ BEGIN
     v_payload_room_id_text := NULLIF(pg_catalog.btrim(v_suggestion.payload->>'roomId'), '');
     IF v_payload_room_id_text IS NOT NULL THEN
       IF v_payload_room_id_text !~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN
-        RAISE EXCEPTION 'target_room_mismatch' USING ERRCODE = '40001';
+        RAISE EXCEPTION 'target_room_mismatch' USING ERRCODE = 'PT409';
       END IF;
       v_payload_room_id := v_payload_room_id_text::UUID;
       IF v_payload_room_id <> v_room.id THEN
-        RAISE EXCEPTION 'target_room_mismatch' USING ERRCODE = '40001';
+        RAISE EXCEPTION 'target_room_mismatch' USING ERRCODE = 'PT409';
       END IF;
       IF v_suggestion.target_id IS NOT NULL
          AND v_suggestion.target_id <> v_room.id
          AND v_suggestion.target_id <> v_room.facility_id
       THEN
-        RAISE EXCEPTION 'target_room_mismatch' USING ERRCODE = '40001';
+        RAISE EXCEPTION 'target_room_mismatch' USING ERRCODE = 'PT409';
       END IF;
     ELSE
       IF v_suggestion.target_id IS DISTINCT FROM v_room.id THEN
-        RAISE EXCEPTION 'target_room_mismatch' USING ERRCODE = '40001';
+        RAISE EXCEPTION 'target_room_mismatch' USING ERRCODE = 'PT409';
       END IF;
     END IF;
 
@@ -2025,13 +2025,13 @@ BEGIN
        AND NULLIF(p_room_payload->>'facility_id', '')::UUID
            IS DISTINCT FROM v_room.facility_id
     THEN
-      RAISE EXCEPTION 'target_facility_mismatch' USING ERRCODE = '40001';
+      RAISE EXCEPTION 'target_facility_mismatch' USING ERRCODE = 'PT409';
     END IF;
 
     IF COALESCE(v_room.updated_at, v_room.created_at)
        IS DISTINCT FROM p_expected_target_updated_at
     THEN
-      RAISE EXCEPTION 'target_modified_since_review' USING ERRCODE = '40001';
+      RAISE EXCEPTION 'target_modified_since_review' USING ERRCODE = 'PT409';
     END IF;
 
     UPDATE public.rooms
@@ -2194,7 +2194,7 @@ BEGIN
 
   IF listing.updated_at IS DISTINCT FROM p_expected_updated_at THEN
     RAISE EXCEPTION 'Listing changed while review was open; reload and review again.'
-      USING ERRCODE = '40001';
+      USING ERRCODE = 'PT409';
   END IF;
 
   IF p_action = 'publish' THEN

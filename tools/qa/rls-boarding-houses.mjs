@@ -15,6 +15,7 @@ const NON_ACL_ERROR_CODES = new Set([
   "22023",
   "P0001",
   "P0002",
+  "PT409",
   "40001",
 ]);
 
@@ -896,7 +897,7 @@ async function main() {
         preReserve.error?.message,
       );
 
-      // Verify NULL operation_id is rejected (22023) and cleanup-claimed/aborted op cannot publish (40001).
+      // Verify NULL operation_id is rejected (22023) and cleanup-claimed/aborted op cannot publish (PT409).
       const abortedOpId = randomUUID();
       await service.from("owner_listing_write_operations").insert({
         operation_id: abortedOpId,
@@ -953,8 +954,8 @@ async function main() {
         p_retired_paths: [],
       });
       check(
-        "positive flow: update_owner_listing_atomic rejects cleanup-claimed/aborted operation with 40001",
-        publishAbortedOp.error?.code === "40001"
+        "positive flow: update_owner_listing_atomic rejects cleanup-claimed/aborted operation with PT409",
+        publishAbortedOp.error?.code === "PT409"
           && /listing_operation_not_staged/i.test(publishAbortedOp.error?.message ?? ""),
         publishAbortedOp.error?.message ?? "unexpectedly succeeded",
       );
@@ -1065,9 +1066,9 @@ async function main() {
         .single();
 
       check(
-        "positive flow: moderate_boarding_house_listing enforces mandatory revision (22023/40001) and publishes exact revision",
+        "positive flow: moderate_boarding_house_listing enforces mandatory revision (22023/PT409) and publishes exact revision",
         nullRevMod.error?.code === "22023"
-          && staleRevMod.error?.code === "40001"
+          && staleRevMod.error?.code === "PT409"
           && !validRevMod.error
           && publishedListing?.status === "published"
           && publishedListing?.verification_status === "verified",

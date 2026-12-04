@@ -355,8 +355,9 @@ test("install rejects a hung required shell in bounded time", async () => {
       /Failed to precache 1 required static asset/,
     );
   }
-  assert.ok(cachedUrls.includes("https://smartmap.test/"));
-  assert.ok(!cachedUrls.includes("https://smartmap.test/offline"));
+  const cachedUrlSet = new Set(cachedUrls);
+  assert.ok(cachedUrlSet.has("https://smartmap.test/"));
+  assert.equal(cachedUrlSet.has("https://smartmap.test/offline"), false);
   assert.equal(errors.length, 1);
 });
 

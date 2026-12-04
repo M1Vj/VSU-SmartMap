@@ -630,7 +630,7 @@ test("approveSuggestion enforces mandatory separate reviewBinding, rejects smugg
   assert.match(spoofedAddRoom.error ?? "", /changed while your review was open.*reload/i);
   assert.equal(rpcCalls.length, 0);
 
-  // 5. EDIT_ROOM: mismatched roomId, parent facility, or missing target revision rejected; SQL 40001 mapped with reload guidance.
+  // 5. EDIT_ROOM: mismatched roomId, parent facility, or missing target revision rejected; SQL PT409 mapped with reload guidance.
   const editRoomId = "66666666-6666-4666-8666-666666666666";
   roomsById.set(ROOM_ID, makeRoomRow({ image_url: null }));
   suggestionStore.set(editRoomId, {
@@ -673,7 +673,7 @@ test("approveSuggestion enforces mandatory separate reviewBinding, rejects smugg
   assert.equal(rpcCalls.length, 0);
 
   // Concurrent DB modification or stored room pointer mismatch caught inside SQL FOR UPDATE maps to reload guidance.
-  rpcError = { code: "40001", message: "target_room_mismatch" };
+  rpcError = { code: "PT409", message: "target_room_mismatch" };
   const sqlRoomMismatch = await approveSuggestion(
     editRoomId,
     { roomCode: "ICT 101" },
@@ -689,7 +689,7 @@ test("approveSuggestion enforces mandatory separate reviewBinding, rejects smugg
   assert.equal(rpcCalls.length, 1);
 
   rpcCalls = [];
-  rpcError = { code: "40001", message: "target_modified_since_review" };
+  rpcError = { code: "PT409", message: "target_modified_since_review" };
   const sqlConflict = await approveSuggestion(
     editRoomId,
     { roomCode: "ICT 101" },

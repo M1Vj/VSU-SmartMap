@@ -77,6 +77,7 @@ const UNCERTAIN_SAVE_ERROR =
 const DEFINITIVE_PG_ROLLBACK_CODES = new Set([
   "P0001",
   "P0002",
+  "PT409",
   "22023",
   "23502",
   "23503",
