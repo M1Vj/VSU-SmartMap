@@ -188,14 +188,16 @@ const EVENT_ROW_HEIGHT = 56;
 const EVENT_PADDING_Y = 6;
 
 const HorizontalDayView: any = (props: any) => {
+  const inputDate = props?.date;
+  const inputEvents = props?.events;
   const date: Date = React.useMemo(
-    () => (props?.date ? new Date(props.date) : new Date()),
-    [props?.date]
+    () => (inputDate ? new Date(inputDate) : new Date()),
+    [inputDate]
   );
   const accessors = props?.accessors;
   const events: CalendarEvent[] = React.useMemo(
-    () => (props?.events ?? []) as CalendarEvent[],
-    [props?.events]
+    () => (inputEvents ?? []) as CalendarEvent[],
+    [inputEvents]
   );
   const onSelectEvent = props?.onSelectEvent as ((event: CalendarEvent, e?: unknown) => void) | undefined;
 
