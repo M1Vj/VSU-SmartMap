@@ -7,6 +7,7 @@ import {
   canOwnerSubmitListingStatus,
   computeListingRequiresReview,
   hasPdfMagicBytes,
+  haveOfferingsSubstantivelyChanged,
   isValidKeptOfferingImagePath,
   normalizeVerificationDocumentFilename,
   resolveListingAmenityFlags,
@@ -218,6 +219,69 @@ test("computeListingRequiresReview triggers on offering label and offering image
   );
 });
 
+test("haveOfferingsSubstantivelyChanged compares bound (id, label, image_path) tuples to catch cross-offering swaps", () => {
+  const roomPathA = `${LISTING_UUID}/rooms/aaaa0000-0000-4000-8000-000000000001.webp`;
+  const roomPathB = `${LISTING_UUID}/rooms/bbbb0000-0000-4000-8000-000000000002.webp`;
+
+  const oldOfferings = [
+    { id: "off-1", label: "Room A", image_path: roomPathA },
+    { id: "off-2", label: "Room B", image_path: roomPathB },
+  ];
+
+  // Identical bindings (even reordered) without IDs -> no substantive change.
+  assert.equal(
+    haveOfferingsSubstantivelyChanged({
+      oldOfferings,
+      nextOfferings: [
+        { label: "Room B", image: { t: "keep" }, imagePath: roomPathB },
+        { label: "Room A", image: { t: "keep" }, imagePath: roomPathA },
+      ],
+      offeringImagesUploaded: 0,
+    }),
+    false,
+  );
+
+  // Swapping images between Room A and Room B MUST trigger re-review even though
+  // the sorted label list and sorted image list are independently unchanged!
+  assert.equal(
+    haveOfferingsSubstantivelyChanged({
+      oldOfferings,
+      nextOfferings: [
+        { label: "Room A", image: { t: "keep" }, imagePath: roomPathB },
+        { label: "Room B", image: { t: "keep" }, imagePath: roomPathA },
+      ],
+      offeringImagesUploaded: 0,
+    }),
+    true,
+  );
+
+  // When offering IDs are supplied, swapping (label, image_path) across IDs MUST trigger re-review.
+  assert.equal(
+    haveOfferingsSubstantivelyChanged({
+      oldOfferings,
+      nextOfferings: [
+        { id: "off-1", label: "Room B", image: { t: "keep" }, imagePath: roomPathB },
+        { id: "off-2", label: "Room A", image: { t: "keep" }, imagePath: roomPathA },
+      ],
+      offeringImagesUploaded: 0,
+    }),
+    true,
+  );
+
+  // Identical bound (id, label, image_path) tuples -> no substantive change.
+  assert.equal(
+    haveOfferingsSubstantivelyChanged({
+      oldOfferings,
+      nextOfferings: [
+        { id: "off-2", label: "Room B", image: { t: "keep" }, imagePath: roomPathB },
+        { id: "off-1", label: "Room A", image: { t: "keep" }, imagePath: roomPathA },
+      ],
+      offeringImagesUploaded: 0,
+    }),
+    false,
+  );
+});
+
 test("resolveListingAmenityFlags clears airConditioning/privateBathroom instead of sticking on stale OR flags", () => {
   // When previous offering had aircon & private bath, and owner unchecks them on all offerings,
   // stale previous listing flags must NOT keep them stuck true.
@@ -277,13 +341,17 @@ test("normalizeVerificationDocumentFilename normalizes both PDF and WebP extensi
   assert.equal(normalizeVerificationDocumentFilename("   ", "image/webp"), "document.webp");
 });
 
-// Integration tests for two-phase photo sync & submitListingForReview status restriction
+// Integration tests for atomic listing update RPC, rollback safety, & submitListingForReview
+const LISTING_UPDATED_AT = "2026-12-04T07:00:00.123456+00:00";
+const APPLICATION_ID = "777e4567-e89b-12d3-a456-426614174777";
+const OWNER_USER_ID = "888e4567-e89b-12d3-a456-426614174888";
+
 type MockActionState = {
   listingStatus: string;
   verificationStatus: string;
-  failListingUpdate: boolean;
-  failOfferingInsert: boolean;
-  failOfferingDelete: boolean;
+  rpcError: { message: string } | null;
+  failStorageUploadOnIndex: number | null;
+  storageUploadAttempts: number;
   existingPhotos: Array<{ id: string; storage_bucket: string; storage_path: string }>;
   existingOfferings: Array<{
     id: string;
@@ -293,10 +361,9 @@ type MockActionState = {
     private_bathroom: boolean;
   }>;
   events: string[];
+  rpcCalls: Array<{ name: string; args: Record<string, unknown> }>;
   listingUpdates: Array<Record<string, unknown>>;
-  photoDeletes: unknown[];
-  photoUpdates: Array<{ id: unknown; value: Record<string, unknown> }>;
-  photoInserts: unknown[];
+  applicationDeleteFilters: Array<Record<string, unknown>>;
   uploadedPaths: string[];
   removedPaths: string[];
   notifications: number;
@@ -305,16 +372,15 @@ type MockActionState = {
 const actionState: MockActionState = {
   listingStatus: "published",
   verificationStatus: "verified",
-  failListingUpdate: false,
-  failOfferingInsert: false,
-  failOfferingDelete: false,
+  rpcError: null,
+  failStorageUploadOnIndex: null,
+  storageUploadAttempts: 0,
   existingPhotos: [],
   existingOfferings: [],
   events: [],
+  rpcCalls: [],
   listingUpdates: [],
-  photoDeletes: [],
-  photoUpdates: [],
-  photoInserts: [],
+  applicationDeleteFilters: [],
   uploadedPaths: [],
   removedPaths: [],
   notifications: 0,
@@ -323,9 +389,9 @@ const actionState: MockActionState = {
 function resetActionState(overrides?: Partial<MockActionState>) {
   actionState.listingStatus = "published";
   actionState.verificationStatus = "verified";
-  actionState.failListingUpdate = false;
-  actionState.failOfferingInsert = false;
-  actionState.failOfferingDelete = false;
+  actionState.rpcError = null;
+  actionState.failStorageUploadOnIndex = null;
+  actionState.storageUploadAttempts = 0;
   actionState.existingPhotos = [
     {
       id: "photo-approved-1",
@@ -348,10 +414,9 @@ function resetActionState(overrides?: Partial<MockActionState>) {
     },
   ];
   actionState.events = [];
+  actionState.rpcCalls = [];
   actionState.listingUpdates = [];
-  actionState.photoDeletes = [];
-  actionState.photoUpdates = [];
-  actionState.photoInserts = [];
+  actionState.applicationDeleteFilters = [];
   actionState.uploadedPaths = [];
   actionState.removedPaths = [];
   actionState.notifications = 0;
@@ -360,10 +425,33 @@ function resetActionState(overrides?: Partial<MockActionState>) {
 
 function createMockServiceClient() {
   return {
+    async rpc(name: string, args: Record<string, unknown>) {
+      actionState.events.push(`rpc:${name}`);
+      actionState.rpcCalls.push({ name, args });
+      if (actionState.rpcError) {
+        return { data: null, error: actionState.rpcError };
+      }
+      return {
+        data: [
+          {
+            listing_id: LISTING_UUID,
+            status: args.p_requires_review ? "pending_review" : actionState.listingStatus,
+            updated_at: "2026-12-04T07:01:00.000000+00:00",
+          },
+        ],
+        error: null,
+      };
+    },
     storage: {
       from(_bucket: string) {
         return {
           async upload(path: string) {
+            const currentAttempt = actionState.storageUploadAttempts;
+            actionState.storageUploadAttempts += 1;
+            if (actionState.failStorageUploadOnIndex === currentAttempt) {
+              actionState.events.push(`storage:upload-failed:${path}`);
+              return { error: { message: "storage upload failed" } };
+            }
             actionState.events.push(`storage:upload:${path}`);
             actionState.uploadedPaths.push(path);
             return { error: null };
@@ -386,6 +474,22 @@ function createMockServiceClient() {
         if (table === "owner_profiles") {
           return { data: { id: "owner-profile-1" }, error: null };
         }
+        if (table === "owner_applications") {
+          if (op === "select") {
+            return { data: null, error: null };
+          }
+          if (op === "insert") {
+            return { data: { id: APPLICATION_ID }, error: null };
+          }
+          if (op === "delete") {
+            actionState.applicationDeleteFilters.push({ ...eqFilters });
+            actionState.events.push("db:owner_applications:delete");
+            return { data: null, error: null };
+          }
+        }
+        if (table === "owner_verification_documents") {
+          return { data: null, error: null };
+        }
         if (table === "boarding_house_listings") {
           if (op === "select") {
             return {
@@ -405,6 +509,7 @@ function createMockServiceClient() {
                 air_conditioning: false,
                 private_bathroom: false,
                 owner_id: "owner-profile-1",
+                updated_at: LISTING_UPDATED_AT,
               },
               error: null,
             };
@@ -412,9 +517,6 @@ function createMockServiceClient() {
           if (op === "update") {
             actionState.events.push("db:listings:update");
             actionState.listingUpdates.push(payload as Record<string, unknown>);
-            if (actionState.failListingUpdate) {
-              return { data: null, error: { message: "listing update failed" } };
-            }
             if (
               inFilters.status &&
               !inFilters.status.includes(actionState.listingStatus)
@@ -428,47 +530,11 @@ function createMockServiceClient() {
           if (op === "select") {
             return { data: actionState.existingOfferings, error: null };
           }
-          if (op === "insert") {
-            actionState.events.push("db:offerings:insert");
-            if (actionState.failOfferingInsert) {
-              return { data: null, error: { message: "offering insert failed" } };
-            }
-            return { data: [{ id: "offering-new-1" }], error: null };
-          }
-          if (op === "delete") {
-            actionState.events.push(`db:offerings:delete:${(inFilters.id ?? []).join(",")}`);
-            if (actionState.failOfferingDelete && (inFilters.id ?? []).includes("offering-old-1")) {
-              return { data: null, error: { message: "offering delete failed" } };
-            }
-            return { data: null, error: null };
-          }
         }
         if (table === "boarding_house_photos") {
           if (op === "select") {
             return { data: actionState.existingPhotos, error: null };
           }
-          if (op === "delete") {
-            actionState.events.push("db:photos:delete");
-            actionState.photoDeletes.push(inFilters.id);
-            return { data: null, error: null };
-          }
-          if (op === "update") {
-            actionState.events.push("db:photos:update");
-            actionState.photoUpdates.push({
-              id: eqFilters.id,
-              value: payload as Record<string, unknown>,
-            });
-            return { data: null, error: null };
-          }
-          if (op === "insert") {
-            actionState.events.push("db:photos:insert");
-            actionState.photoInserts.push(payload);
-            return { data: null, error: null };
-          }
-        }
-        if (table === "boarding_house_moderation_events") {
-          actionState.events.push("db:moderation_events:insert");
-          return { data: null, error: null };
         }
         return { data: null, error: null };
       };
@@ -533,10 +599,10 @@ mock.module("next/navigation", {
 mock.module("@/lib/auth/server", {
   namedExports: {
     async assertOwnerAction() {
-      return { user: { id: "owner-user-1" } };
+      return { user: { id: OWNER_USER_ID } };
     },
     async getAuthorizedSession() {
-      return { user: { id: "owner-user-1" } };
+      return { user: { id: OWNER_USER_ID } };
     },
   },
 });
@@ -615,74 +681,88 @@ function createListingUpdateFormData(): FormData {
   return formData;
 }
 
-test("updateOwnerListing rolls back all uploaded photos and leaves approved photos intact when listing update fails", async () => {
-  resetActionState({ failListingUpdate: true });
+test("updateOwnerListing rolls back all uploaded photos and leaves approved photos intact when atomic RPC fails", async () => {
+  resetActionState({ rpcError: { message: "listing_conflict" } });
   const { updateOwnerListing } = await ownerActionsModule;
 
   const result = await updateOwnerListing(LISTING_UUID, createListingUpdateFormData());
 
-  assert.ok(result.error);
+  assert.match(result.error ?? "", /updated elsewhere/i);
+  assert.equal(actionState.rpcCalls.length, 1);
+  assert.equal(actionState.rpcCalls[0]?.name, "update_owner_listing_atomic");
   assert.equal(actionState.uploadedPaths.length, 2);
-  // Zero approved photos deleted or modified, zero unreviewed photos inserted.
-  assert.equal(actionState.photoDeletes.length, 0);
-  assert.equal(actionState.photoUpdates.length, 0);
-  assert.equal(actionState.photoInserts.length, 0);
   // Every newly uploaded gallery & offering object was cleaned up; old approved objects untouched.
   assert.deepEqual([...actionState.removedPaths].sort(), [...actionState.uploadedPaths].sort());
   assert.equal(
     actionState.removedPaths.includes(`${LISTING_UUID}/approved-old-2.webp`),
     false,
   );
+  assert.equal(actionState.removedPaths.includes(VALID_ROOM_PATH), false);
 });
 
-test("updateOwnerListing rolls back all uploaded photos and leaves approved photos intact when offering insert fails", async () => {
-  resetActionState({ failOfferingInsert: true });
-  const { updateOwnerListing } = await ownerActionsModule;
-
-  const result = await updateOwnerListing(LISTING_UUID, createListingUpdateFormData());
-
-  assert.ok(result.error);
-  assert.equal(actionState.uploadedPaths.length, 2);
-  assert.equal(actionState.photoDeletes.length, 0);
-  assert.equal(actionState.photoUpdates.length, 0);
-  assert.equal(actionState.photoInserts.length, 0);
-  assert.deepEqual([...actionState.removedPaths].sort(), [...actionState.uploadedPaths].sort());
-  assert.equal(
-    actionState.removedPaths.includes(`${LISTING_UUID}/approved-old-2.webp`),
-    false,
-  );
-});
-
-test("updateOwnerListing transitions live listing to pending_review and replaces offerings BEFORE committing photo DB/storage changes", async () => {
+test("updateOwnerListing invokes update_owner_listing_atomic with optimistic concurrency and deletes removed objects strictly AFTER commit", async () => {
   resetActionState();
   const { updateOwnerListing } = await ownerActionsModule;
 
   const result = await updateOwnerListing(LISTING_UUID, createListingUpdateFormData());
 
   assert.equal(result.error, undefined);
-  assert.equal(actionState.listingUpdates[0]?.status, "pending_review");
+  assert.equal(actionState.rpcCalls.length, 1);
+  const rpc = actionState.rpcCalls[0]!;
+  assert.equal(rpc.name, "update_owner_listing_atomic");
+  assert.equal(rpc.args.p_listing_id, LISTING_UUID);
+  assert.equal(rpc.args.p_owner_id, "owner-profile-1");
+  assert.equal(rpc.args.p_actor_id, OWNER_USER_ID);
+  assert.equal(rpc.args.p_expected_status, "published");
+  assert.equal(rpc.args.p_expected_updated_at, LISTING_UPDATED_AT);
+  assert.equal(rpc.args.p_requires_review, true);
+  assert.equal(rpc.args.p_moderation_event_type, "owner_resubmitted_for_review");
 
-  const listingUpdateIndex = actionState.events.indexOf("db:listings:update");
-  const offeringInsertIndex = actionState.events.indexOf("db:offerings:insert");
-  const offeringDeleteIndex = actionState.events.findIndex((e) =>
-    e.startsWith("db:offerings:delete:"),
-  );
-  const photoDeleteIndex = actionState.events.indexOf("db:photos:delete");
-  const photoUpdateIndex = actionState.events.indexOf("db:photos:update");
-  const photoInsertIndex = actionState.events.indexOf("db:photos:insert");
-  const oldGalleryRemoveIndex = actionState.events.findIndex((e) =>
-    e.includes("approved-old-2.webp"),
-  );
+  const patch = rpc.args.p_listing_patch as Record<string, unknown>;
+  assert.equal(patch.thumbnail_url, `${LISTING_UUID}/approved-old-1.webp`);
 
-  assert.ok(listingUpdateIndex >= 0);
-  assert.ok(offeringInsertIndex > listingUpdateIndex);
-  assert.ok(offeringDeleteIndex > offeringInsertIndex);
-  assert.ok(photoDeleteIndex > offeringDeleteIndex);
-  assert.ok(photoUpdateIndex > photoDeleteIndex);
-  assert.ok(photoInsertIndex > photoUpdateIndex);
-  assert.ok(oldGalleryRemoveIndex > photoInsertIndex);
+  const photos = rpc.args.p_photos as {
+    delete_ids: string[];
+    updates: Array<{ id: string; sort_order: number }>;
+    inserts: Array<{ storage_path: string; sort_order: number }>;
+  };
+  assert.deepEqual(photos.delete_ids, ["photo-approved-2"]);
+  assert.deepEqual(photos.updates, [{ id: "photo-approved-1", sort_order: 0 }]);
+  assert.equal(photos.inserts.length, 1);
+  assert.equal(photos.inserts[0]?.sort_order, 1);
+
+  const rpcIndex = actionState.events.indexOf("rpc:update_owner_listing_atomic");
+  const removeIndex = actionState.events.findIndex((e) =>
+    e.startsWith("storage:remove:"),
+  );
+  assert.ok(rpcIndex >= 0);
+  assert.ok(removeIndex > rpcIndex, "removed objects must be deleted strictly after RPC commits");
   assert.ok(actionState.removedPaths.includes(`${LISTING_UUID}/approved-old-2.webp`));
   assert.ok(actionState.removedPaths.includes(VALID_ROOM_PATH));
+});
+
+test("submitOwnerApplication constrains failure cleanup to id, user_id, and pending status", async () => {
+  resetActionState({ failStorageUploadOnIndex: 1 });
+  const { submitOwnerApplication } = await ownerActionsModule;
+
+  const pdfBytes = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x34]);
+  const formData = new FormData();
+  formData.set("displayName", "Green Gate Owner");
+  formData.set("phone", "09171234567");
+  formData.set("email", "owner@example.com");
+  formData.set("authorityNotes", "Property owner with city business permit.");
+  formData.set("identityDocument", new File([pdfBytes], "id.pdf", { type: "application/pdf" }));
+  formData.set("authorityDocument", new File([pdfBytes], "permit.pdf", { type: "application/pdf" }));
+
+  const result = await submitOwnerApplication(formData);
+  assert.ok(result.error);
+  assert.deepEqual(actionState.applicationDeleteFilters, [
+    {
+      id: APPLICATION_ID,
+      user_id: OWNER_USER_ID,
+      status: "pending",
+    },
+  ]);
 });
 
 test("submitListingForReview only allows draft, rejected, and unpublished source statuses", async () => {

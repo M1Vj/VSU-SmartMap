@@ -362,18 +362,35 @@ test("mid-request offline preserves pending and returns offline", async () => {
   assert.equal(store.outbox.length, 1);
 });
 
-test("quota enters review, preserves mutation, and still pulls", async () => {
+test("quota error returns quota-exceeded, preserves outbox mutation, and never records a fake deletion conflict", async () => {
   const store = new Store();
   store.outbox = [mutation("22222222-2222-4222-8222-222222222222")];
-  let pulled = false;
   const gateway = {
-    async push() { throw Object.assign(new Error("safe"), { category: "conflict" }); },
-    async pull() { pulled = true; return []; },
+    async push() { throw Object.assign(new Error("safe"), { category: "quota-exceeded" }); },
+    async pull() { return []; },
   };
   const result = await new ScheduleSyncCoordinator({ store, gateway }).sync(scope);
-  assert.equal(pulled, true);
-  assert.equal(result.kind, "needs-review");
+  assert.equal(result.kind, "quota-exceeded");
+  if (result.kind === "quota-exceeded") assert.equal(result.pending, 1);
   assert.equal(store.outbox.length, 1);
+  assert.equal(store.conflicts.length, 0);
+});
+
+test("conflict error or conflict without confirmed cloud record returns failed and preserves outbox mutation", async () => {
+  for (const push of [
+    async () => { throw Object.assign(new Error("safe"), { category: "conflict" }); },
+    async (): Promise<CloudMutationResult> => ({ kind: "conflict", courseId }),
+  ]) {
+    const store = new Store();
+    store.outbox = [mutation("22222222-2222-4222-8222-222222222222")];
+    const result = await new ScheduleSyncCoordinator({
+      store,
+      gateway: { push, async pull() { return []; } },
+    }).sync(scope);
+    assert.equal(result.kind, "failed");
+    assert.equal(store.outbox.length, 1);
+    assert.equal(store.conflicts.length, 0);
+  }
 });
 
 test("unverified auth preflight storage failure resolves deterministically", async () => {

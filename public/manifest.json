@@ -24,13 +24,13 @@
     },
     {
       "src": "/icons/icon-512x512.png?v=20260709",
-      "sizes": "512x512",
+      "sizes": "1024x1024",
       "type": "image/png",
       "purpose": "any"
     },
     {
       "src": "/icons/icon-512x512.png?v=20260709",
-      "sizes": "512x512",
+      "sizes": "1024x1024",
       "type": "image/png",
       "purpose": "maskable"
     }

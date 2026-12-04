@@ -188,7 +188,7 @@ export function ScheduleTransferDialog({
               <Button type="button" variant="outline" onClick={downloadJson} disabled={busy}>
                 Download JSON
               </Button>
-              <Label className="inline-flex min-h-11 cursor-pointer items-center rounded-md border px-4 text-sm font-medium">
+              <Label className="inline-flex min-h-11 cursor-pointer items-center rounded-md border px-4 text-sm font-medium focus-within:ring-2 focus-within:ring-ring focus-within:ring-offset-2 focus-within:ring-offset-background">
                 Choose backup
                 <Input
                   type="file"
@@ -234,7 +234,7 @@ export function ScheduleTransferDialog({
               >
                 Download ICS
               </Button>
-              <Label className="inline-flex min-h-11 cursor-pointer items-center rounded-md border px-4 text-sm font-medium">
+              <Label className="inline-flex min-h-11 cursor-pointer items-center rounded-md border px-4 text-sm font-medium focus-within:ring-2 focus-within:ring-ring focus-within:ring-offset-2 focus-within:ring-offset-background">
                 Import ICS
                 <Input
                   type="file"

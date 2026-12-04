@@ -6,7 +6,6 @@ import { revalidatePath } from "next/cache";
 import { headers } from "next/headers";
 import { z } from "zod";
 
-import { STORAGE_BUCKETS } from "@/lib/constants/storage";
 import { consumeRateLimit, getTrustedClientIp } from "@/lib/security/rate-limit";
 import { getSupabaseServiceRoleClient } from "@/lib/supabase/server-client";
 import { verifyTurnstileToken } from "@/lib/turnstile";
@@ -16,6 +15,7 @@ import {
   inspectSuggestionImage,
 } from "@/lib/uploads/policy";
 
+const BUG_SCREENSHOT_BUCKET = "bug-report-screenshots";
 const BUG_REPORT_WINDOW_SECONDS = 60 * 60;
 const BUG_REPORT_REQUEST_LIMIT = 10;
 const BUG_REPORT_BYTE_LIMIT = MAX_IMAGE_BYTES;
@@ -26,6 +26,8 @@ const FORGED_FIELDS = [
   "status",
   "screenshot_url",
   "screenshotUrl",
+  "screenshot_object_path",
+  "screenshotObjectPath",
   "created_at",
   "updated_at",
 ] as const;
@@ -225,14 +227,14 @@ export async function submitBugReportAction(
 
     const reportId = randomUUID();
     serviceClient = getSupabaseServiceRoleClient();
-    let screenshotUrl: string | null = null;
+    let screenshotObjectPath: string | null = null;
 
     if (inspectedScreenshot) {
       const uploadId = randomUUID();
-      const objectPath = `bug-reports/${reportId}/${uploadId}.${inspectedScreenshot.format}`;
+      const objectPath = `${reportId}/${uploadId}.${inspectedScreenshot.format}`;
 
       const { error: uploadError } = await serviceClient.storage
-        .from(STORAGE_BUCKETS.facilityImages)
+        .from(BUG_SCREENSHOT_BUCKET)
         .upload(objectPath, inspectedScreenshot.bytes, {
           upsert: false,
           contentType: inspectedScreenshot.contentType,
@@ -244,21 +246,7 @@ export async function submitBugReportAction(
       }
 
       uploadedPath = objectPath;
-
-      const { data: publicUrlData } = serviceClient.storage
-        .from(STORAGE_BUCKETS.facilityImages)
-        .getPublicUrl(objectPath);
-
-      if (!publicUrlData?.publicUrl) {
-        await serviceClient.storage
-          .from(STORAGE_BUCKETS.facilityImages)
-          .remove([objectPath])
-          .catch(() => {});
-        uploadedPath = null;
-        return { success: false, error: GENERIC_SUBMIT_ERROR };
-      }
-
-      screenshotUrl = publicUrlData.publicUrl;
+      screenshotObjectPath = objectPath;
     }
 
     const { error: insertError } = await serviceClient.from("bug_reports").insert({
@@ -267,7 +255,8 @@ export async function submitBugReportAction(
       description: parsed.data.description,
       severity: parsed.data.severity,
       status: "OPEN",
-      screenshot_url: screenshotUrl,
+      screenshot_url: null,
+      screenshot_object_path: screenshotObjectPath,
       device_info: parsed.data.deviceInfo ?? null,
       user_details: parsed.data.userDetails ?? null,
     });
@@ -276,7 +265,7 @@ export async function submitBugReportAction(
       if (uploadedPath) {
         try {
           await serviceClient.storage
-            .from(STORAGE_BUCKETS.facilityImages)
+            .from(BUG_SCREENSHOT_BUCKET)
             .remove([uploadedPath]);
         } catch {
           // Best-effort cleanup of orphaned screenshot.
@@ -293,7 +282,7 @@ export async function submitBugReportAction(
     if (uploadedPath && serviceClient) {
       try {
         await serviceClient.storage
-          .from(STORAGE_BUCKETS.facilityImages)
+          .from(BUG_SCREENSHOT_BUCKET)
           .remove([uploadedPath]);
       } catch {
         // Best-effort cleanup of orphaned screenshot.

@@ -59,13 +59,21 @@ claim that the system can never be compromised.
   (`getTrustedClientIp`), HMAC-peppered durable quotas (`consumeRateLimit`),
   Cloudflare Turnstile where anonymous, generic failures, and server-only
   privileged clients.
+- **Vercel edge trust contract (`lib/security/rate-limit.ts`)**: Production
+  trusted-IP extraction prioritizes `x-vercel-forwarded-for`, which the Vercel
+  Edge Network overwrites with the verified client IP so untrusted callers
+  cannot spoof rate-limit subjects. `x-forwarded-for` and `x-real-ip` remain
+  fallbacks for local/non-Vercel proxies; any alternative reverse proxy must
+  strip and overwrite client-supplied forwarding headers before forwarding to
+  Next.js.
 - PostgREST `.or()` filters escape query metacharacters (`buildEventSearchFilter`
   and `buildRoomSearchFilter`), and Chat Ops CSV exports neutralize spreadsheet
   formula payloads.
 - Daily cron retention (`/api/cron/storage-retention`, Bearer-secret gated via
   constant-time comparison) reclaims expired pending uploads, event proofs,
-  verification documents, Chat Ops rows, and expired rate-limit buckets
-  (`cleanup_security_rate_limit_buckets`).
+  verification documents, Chat Ops rows, and expired rate-limit buckets in
+  bounded batches (`cleanup_security_rate_limit_buckets(p_older_than, p_limit)`
+  with `p_limit = 1000`, clamped `1..5000`).
 
 ## Authentication and data controls
 
@@ -84,11 +92,35 @@ claim that the system can never be compromised.
   paths are strictly verified against both the DB-loaded existing path set and
   `^<listingId>/rooms/[0-9a-f-]+\.webp$` (`isValidKeptOfferingImagePath`) to
   block path traversal and cross-listing object references.
+- **Private bug report screenshots (`bug-report-screenshots`)**: New bug and
+  navigation route screenshots upload server-side to the private
+  `bug-report-screenshots` bucket (`<reportId>/<uploadId>.webp`, `screenshot_url`
+  stored as `NULL`) and are served exclusively to authenticated admins through
+  `/api/admin/bug-screenshots/[id]` via 60-second signed URLs with
+  `cache-control: private, no-store` and generic 404 denials.
+- **Atomic v2 database RPCs and write boundaries
+  (`supabase/migrations/20261204000000_v2_security_and_atomicity.sql`)**:
+  - Direct `anon` and `authenticated` `INSERT`/`UPDATE`/`DELETE` privileges on
+    `boarding_house_listings`, `boarding_house_offerings`, and
+    `boarding_house_photos` are revoked so all mutations route through server
+    actions and `service_role`-only `SECURITY DEFINER` RPCs (`SET search_path = ''`).
+  - `public.approve_owner_application(UUID, UUID, TEXT)` verifies both durable
+    `identity` and `authority` verification document rows in
+    `owner_verification_documents` before granting `boarding_house_owner`.
+  - `public.update_owner_listing_atomic(...)` enforces optimistic concurrency
+    (`expected_status`, `expected_updated_at`), blocks suspended edits, forces
+    `pending_review` when required, and updates listing fields (including
+    `thumbnail_url`), offerings, photos, and moderation audit events in one
+    Postgres transaction; Storage deletions run strictly after commit.
+  - `public.approve_map_suggestion_atomic(...)` locks pending suggestions
+    `FOR UPDATE`, applies `ADD_FACILITY`/`EDIT_FACILITY`/`ADD_ROOM`/`EDIT_ROOM`,
+    and marks `suggestions.status = 'APPROVED'` in a single transaction,
+    deferring image deletion strictly until after commit.
 - Public-schema tables use RLS and explicit grants. Privileged database
   functions use fixed search paths, narrow execution grants, internal identity
   or role checks, and adversarial tests.
-- Private uploads, proof records, rate-limit buckets, answer caches, and alert
-  claims are inaccessible to browser roles by design.
+- Private uploads, bug screenshots, proof records, rate-limit buckets, answer
+  caches, and alert claims are inaccessible to browser roles by design.
 - Production database security advisors are reviewed alongside the automated
   local RLS matrices.
 

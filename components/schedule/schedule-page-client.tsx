@@ -447,7 +447,63 @@ export function SchedulePageClient() {
         onSave={save}
       />
       <ScheduleTransferDialog open={transferScope === scheduleAccount.scope && loadedCourses?.scope === scheduleAccount.scope} courses={courses} busy={busy} onClose={() => setTransferScope(undefined)} onRestoreReady={(backup, source = "json") => { const origin = transferScope; if (!origin || !canRunScheduleScopeAction(origin, currentScopeRef.current, loadedScopeRef.current)) { toast.error("The account changed. Reopen the schedule action and try again."); return; } setTransferScope(transitionRestoreDialogs("transfer", "restore-ready") === "transfer" ? origin : undefined); setConfirmation({ kind: "restore", backup, source, scope: origin }); }} />
-      <ConfirmDialog contentClassName="[&_button]:min-h-11 [&_button]:min-w-11" open={confirmation?.scope === scheduleAccount.scope} title={confirmation?.kind === "delete" ? `Delete ${confirmation.course.code}?` : confirmation?.kind === "restore" ? confirmation.source === "ics" ? "Import calendar and replace schedule?" : "Replace current schedule?" : confirmation?.kind === "remove-local-account" ? "Remove this account schedule from this device?" : "Clear the entire schedule?"} description={confirmation?.kind === "restore" ? confirmation.source === "ics" ? `This calendar (.ics) file contains ${confirmation.backup.courses.length} ${confirmation.backup.courses.length === 1 ? "course" : "courses"}. Importing is atomic, and it will replace the current local schedule.` : `This validated backup contains ${confirmation.backup.courses.length} ${confirmation.backup.courses.length === 1 ? "course" : "courses"}. Replacing is atomic, but it will overwrite the current local schedule.` : confirmation?.kind === "remove-local-account" ? "This removes only this signed-in account’s local courses, pending changes, sync consent, and review items. It does not remove guest, other-account, or cloud data." : "This action changes only the schedule stored on this device."} confirmLabel={confirmation?.kind === "restore" ? confirmation.source === "ics" ? "Import calendar" : "Replace schedule" : confirmation?.kind === "delete" ? "Delete course" : confirmation?.kind === "remove-local-account" ? "Remove local account data" : "Clear schedule"} loading={busy} onCancel={() => { const reopen = confirmation?.kind === "restore" && transitionRestoreDialogs("confirm", "cancel") === "transfer"; const origin = confirmation?.scope; setConfirmation(undefined); setTransferScope(reopen ? origin : undefined); }} onConfirm={() => { void confirmAction(); }} />
+      <ConfirmDialog
+        contentClassName="[&_button]:min-h-11 [&_button]:min-w-11"
+        open={confirmation?.scope === scheduleAccount.scope}
+        title={
+          confirmation?.kind === "delete"
+            ? `Delete ${confirmation.course.code}?`
+            : confirmation?.kind === "restore"
+              ? confirmation.source === "ics"
+                ? "Import calendar and replace schedule?"
+                : "Replace current schedule?"
+              : confirmation?.kind === "remove-local-account"
+                ? "Remove this account schedule from this device?"
+                : "Clear the entire schedule?"
+        }
+        description={
+          confirmation?.kind === "restore"
+            ? (() => {
+                const count = confirmation.backup.courses.length;
+                const unit = count === 1 ? "course" : "courses";
+                const syncActive =
+                  scheduleAccount.scope !== "guest" ||
+                  (accountSyncEnabled &&
+                    scheduleAccount.account.kind === "authenticated" &&
+                    scheduleAccount.consentEnabled);
+                if (syncActive) {
+                  return confirmation.source === "ics"
+                    ? `This calendar (.ics) file contains ${count} ${unit}. Importing is atomic and will replace your current schedule, and because account sync is active, this replacement will also sync across your signed-in devices. Export a JSON backup first if you want a copy of your current schedule.`
+                    : `This validated backup contains ${count} ${unit}. Replacing is atomic and will overwrite your current schedule, and because account sync is active, this replacement will also sync across your signed-in devices. Export a JSON backup first if you want a copy of your current schedule.`;
+                }
+                return confirmation.source === "ics"
+                  ? `This calendar (.ics) file contains ${count} ${unit}. Importing is atomic, and it will replace the current local schedule.`
+                  : `This validated backup contains ${count} ${unit}. Replacing is atomic, but it will overwrite the current local schedule.`;
+              })()
+            : confirmation?.kind === "remove-local-account"
+              ? "This removes only this signed-in account’s local courses, pending changes, sync consent, and review items. It does not remove guest, other-account, or cloud data."
+              : "This action changes only the schedule stored on this device."
+        }
+        confirmLabel={
+          confirmation?.kind === "restore"
+            ? confirmation.source === "ics"
+              ? "Import calendar"
+              : "Replace schedule"
+            : confirmation?.kind === "delete"
+              ? "Delete course"
+              : confirmation?.kind === "remove-local-account"
+                ? "Remove local account data"
+                : "Clear schedule"
+        }
+        loading={busy}
+        onCancel={() => {
+          const reopen = confirmation?.kind === "restore" && transitionRestoreDialogs("confirm", "cancel") === "transfer";
+          const origin = confirmation?.scope;
+          setConfirmation(undefined);
+          setTransferScope(reopen ? origin : undefined);
+        }}
+        onConfirm={() => { void confirmAction(); }}
+      />
       {scheduleReconciliation.snapshot ? (
         <ScheduleReconciliationDialog
           open
@@ -481,7 +537,15 @@ export function SchedulePageClient() {
         scope={scheduleAccount.scope}
         busy={scheduleSync.reviewBusy}
         onCancel={scheduleSync.closeReview}
-        onResolve={(choice) => { void scheduleSync.resolveReview(choice); }}
+        onResolve={(choice, expectedServerRevision) => {
+          void scheduleSync.resolveReview(choice, expectedServerRevision).then((outcome) => {
+            if (outcome === "stale-review") {
+              toast.warning(
+                "This schedule conflict changed during a newer sync. Review the updated version before choosing.",
+              );
+            }
+          });
+        }}
       />
     </div>
   );

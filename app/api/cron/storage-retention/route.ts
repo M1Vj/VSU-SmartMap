@@ -11,7 +11,8 @@ import { reclaimExpiredVerificationDocuments } from "@/lib/storage/verification-
 import { getSupabaseServiceRoleClient } from "@/lib/supabase/server-client";
 
 const MAX_CHAT_OPS_DELETED_PER_TABLE = 5_000;
-const MAX_RATE_LIMIT_BUCKETS_DELETED = 1_000_000;
+const RATE_LIMIT_CLEANUP_BATCH_LIMIT = 1_000;
+const MAX_RATE_LIMIT_BUCKETS_DELETED = 5_000;
 
 function response(body: unknown, status: number) {
   return NextResponse.json(body, {
@@ -48,6 +49,7 @@ async function purgeAiChatOpsData() {
 async function cleanupRateLimitBuckets() {
   const { data, error } = await getSupabaseServiceRoleClient().rpc(
     "cleanup_security_rate_limit_buckets",
+    { p_limit: RATE_LIMIT_CLEANUP_BATCH_LIMIT },
   );
   if (error) throw new Error("rate limit bucket retention failed");
   const numericValue =

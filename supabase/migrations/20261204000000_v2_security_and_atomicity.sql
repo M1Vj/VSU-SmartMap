@@ -1,0 +1,853 @@
+-- V2 security and transactional atomicity hardening.
+-- Additive and idempotent: safe to replay on top of existing schema.
+
+-- ============================================================================
+-- 1. Private bug report screenshots bucket + object path column
+-- ============================================================================
+
+INSERT INTO storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+VALUES (
+  'bug-report-screenshots',
+  'bug-report-screenshots',
+  false,
+  5242880,
+  ARRAY['image/webp', 'image/jpeg', 'image/png']
+)
+ON CONFLICT (id) DO UPDATE SET
+  public = false,
+  file_size_limit = EXCLUDED.file_size_limit,
+  allowed_mime_types = EXCLUDED.allowed_mime_types;
+
+DROP POLICY IF EXISTS "Public read bug-report-screenshots" ON storage.objects;
+DROP POLICY IF EXISTS "Authenticated read bug-report-screenshots" ON storage.objects;
+DROP POLICY IF EXISTS "Authenticated upload bug-report-screenshots" ON storage.objects;
+DROP POLICY IF EXISTS "Authenticated update bug-report-screenshots" ON storage.objects;
+DROP POLICY IF EXISTS "Authenticated delete bug-report-screenshots" ON storage.objects;
+
+ALTER TABLE public.bug_reports
+  ADD COLUMN IF NOT EXISTS screenshot_object_path TEXT;
+
+ALTER TABLE public.bug_reports
+  DROP CONSTRAINT IF EXISTS bug_reports_screenshot_object_path_check;
+
+ALTER TABLE public.bug_reports
+  ADD CONSTRAINT bug_reports_screenshot_object_path_check CHECK (
+    screenshot_object_path IS NULL
+    OR screenshot_object_path ~ '^[0-9a-f-]{36}/[0-9a-f-]{36}\.webp$'
+  );
+
+-- ============================================================================
+-- 2. Harden owner application approval: require durable identity & authority docs
+-- ============================================================================
+
+CREATE OR REPLACE FUNCTION public.approve_owner_application(
+  p_application_id UUID,
+  p_reviewer_id UUID,
+  p_reviewer_note TEXT DEFAULT NULL
+)
+RETURNS VOID
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+  app public.owner_applications%ROWTYPE;
+  v_has_identity BOOLEAN;
+  v_has_authority BOOLEAN;
+BEGIN
+  IF p_application_id IS NULL OR p_reviewer_id IS NULL THEN
+    RAISE EXCEPTION 'Invalid owner application approval parameters' USING ERRCODE = '22023';
+  END IF;
+
+  SELECT * INTO app
+  FROM public.owner_applications
+  WHERE id = p_application_id
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Application not found';
+  END IF;
+
+  IF app.status <> 'pending'::public.owner_application_status THEN
+    RAISE EXCEPTION 'Application is already %', app.status;
+  END IF;
+
+  SELECT EXISTS (
+    SELECT 1
+    FROM public.owner_verification_documents AS doc
+    WHERE doc.application_id = p_application_id
+      AND doc.user_id = app.user_id
+      AND doc.storage_bucket = 'boarding-house-verification'
+      AND doc.storage_path IS NOT NULL
+      AND pg_catalog.btrim(doc.storage_path) <> ''
+      AND doc.deletion_started_at IS NULL
+      AND (doc.delete_after IS NULL OR doc.delete_after > pg_catalog.now())
+      AND doc.storage_path ~* (
+        '^' || app.user_id::TEXT || '/' || p_application_id::TEXT
+        || '/identity-[0-9]{1,16}-[a-z0-9.-]*$'
+      )
+  )
+  INTO v_has_identity;
+
+  SELECT EXISTS (
+    SELECT 1
+    FROM public.owner_verification_documents AS doc
+    WHERE doc.application_id = p_application_id
+      AND doc.user_id = app.user_id
+      AND doc.storage_bucket = 'boarding-house-verification'
+      AND doc.storage_path IS NOT NULL
+      AND pg_catalog.btrim(doc.storage_path) <> ''
+      AND doc.deletion_started_at IS NULL
+      AND (doc.delete_after IS NULL OR doc.delete_after > pg_catalog.now())
+      AND doc.storage_path ~* (
+        '^' || app.user_id::TEXT || '/' || p_application_id::TEXT
+        || '/authority-[0-9]{1,16}-[a-z0-9.-]*$'
+      )
+  )
+  INTO v_has_authority;
+
+  IF NOT (v_has_identity AND v_has_authority) THEN
+    RAISE EXCEPTION 'Application is missing required verification documents';
+  END IF;
+
+  INSERT INTO public.owner_profiles (
+    user_id,
+    display_name,
+    phone,
+    email,
+    verification_status
+  )
+  VALUES (
+    app.user_id,
+    app.display_name,
+    app.phone,
+    app.email,
+    'verified'::public.boarding_house_verification_status
+  )
+  ON CONFLICT (user_id) DO UPDATE
+    SET display_name = EXCLUDED.display_name,
+        phone = EXCLUDED.phone,
+        email = EXCLUDED.email,
+        verification_status = 'verified'::public.boarding_house_verification_status;
+
+  INSERT INTO public.app_user_roles (user_id, role, granted_by)
+  VALUES (
+    app.user_id,
+    'boarding_house_owner'::public.app_user_role,
+    p_reviewer_id
+  )
+  ON CONFLICT (user_id, role) DO NOTHING;
+
+  UPDATE public.owner_applications
+  SET status = 'approved'::public.owner_application_status,
+      reviewer_id = p_reviewer_id,
+      reviewer_note = p_reviewer_note,
+      decided_at = pg_catalog.now()
+  WHERE id = p_application_id;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.approve_owner_application(UUID, UUID, TEXT)
+  FROM PUBLIC, anon, authenticated, service_role;
+GRANT EXECUTE ON FUNCTION public.approve_owner_application(UUID, UUID, TEXT)
+  TO service_role;
+
+-- ============================================================================
+-- 3. DB-enforced owner moderation & atomic listing/offering/photo update
+-- ============================================================================
+
+-- Direct browser/authenticated writes to boarding-house tables bypass server
+-- moderation checks and transactional photo/offering reconciliation. Keep
+-- read policies intact and route all mutations through service_role actions/RPCs.
+DROP POLICY IF EXISTS "Owners can create boarding house drafts"
+  ON public.boarding_house_listings;
+DROP POLICY IF EXISTS "Owners can update their own non-suspended boarding houses"
+  ON public.boarding_house_listings;
+
+DROP POLICY IF EXISTS "Owners can manage their own boarding house offerings"
+  ON public.boarding_house_offerings;
+DROP POLICY IF EXISTS "Owners and admins can read their own boarding house offerings"
+  ON public.boarding_house_offerings;
+CREATE POLICY "Owners and admins can read their own boarding house offerings"
+  ON public.boarding_house_offerings
+  FOR SELECT
+  TO authenticated
+  USING (
+    listing_id IN (
+      SELECT listing.id
+      FROM public.boarding_house_listings AS listing
+      JOIN public.owner_profiles AS owner_profile
+        ON owner_profile.id = listing.owner_id
+      WHERE owner_profile.user_id = (SELECT auth.uid())
+    )
+    OR public.has_app_role('admin'::public.app_user_role)
+  );
+
+DROP POLICY IF EXISTS "Owners can manage their own boarding house photos"
+  ON public.boarding_house_photos;
+DROP POLICY IF EXISTS "Owners and admins can read their own boarding house photos"
+  ON public.boarding_house_photos;
+CREATE POLICY "Owners and admins can read their own boarding house photos"
+  ON public.boarding_house_photos
+  FOR SELECT
+  TO authenticated
+  USING (
+    listing_id IN (
+      SELECT listing.id
+      FROM public.boarding_house_listings AS listing
+      JOIN public.owner_profiles AS owner_profile
+        ON owner_profile.id = listing.owner_id
+      WHERE owner_profile.user_id = (SELECT auth.uid())
+    )
+    OR public.has_app_role('admin'::public.app_user_role)
+  );
+
+REVOKE INSERT, UPDATE, DELETE
+  ON TABLE public.boarding_house_listings,
+           public.boarding_house_offerings,
+           public.boarding_house_photos
+  FROM anon, authenticated;
+
+CREATE OR REPLACE FUNCTION public.update_owner_listing_atomic(
+  p_listing_id UUID,
+  p_owner_id UUID,
+  p_actor_id UUID,
+  p_expected_status TEXT,
+  p_expected_updated_at TIMESTAMPTZ,
+  p_requires_review BOOLEAN,
+  p_listing_patch JSONB,
+  p_offerings JSONB,
+  p_photos JSONB,
+  p_moderation_event_type TEXT
+)
+RETURNS TABLE (
+  listing_id UUID,
+  status public.boarding_house_status,
+  updated_at TIMESTAMPTZ
+)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+  v_listing public.boarding_house_listings%ROWTYPE;
+  v_next_status public.boarding_house_status;
+  v_next_price_min INTEGER;
+  v_next_price_max INTEGER;
+  v_next_updated_at TIMESTAMPTZ;
+  v_photo_update JSONB;
+  v_photo_insert JSONB;
+  v_storage_path TEXT;
+BEGIN
+  IF p_listing_id IS NULL
+     OR p_owner_id IS NULL
+     OR p_actor_id IS NULL
+     OR p_expected_status IS NULL
+     OR p_expected_updated_at IS NULL
+     OR p_requires_review IS NULL
+     OR p_listing_patch IS NULL
+     OR pg_catalog.jsonb_typeof(p_listing_patch) <> 'object'
+     OR p_offerings IS NULL
+     OR pg_catalog.jsonb_typeof(p_offerings) <> 'array'
+     OR pg_catalog.jsonb_array_length(p_offerings) < 1
+     OR pg_catalog.jsonb_array_length(p_offerings) > 10
+     OR p_photos IS NULL
+     OR pg_catalog.jsonb_typeof(p_photos) <> 'object'
+     OR p_moderation_event_type IS NULL
+     OR p_moderation_event_type NOT IN ('owner_edited', 'owner_resubmitted_for_review')
+  THEN
+    RAISE EXCEPTION 'invalid_listing_update_parameters' USING ERRCODE = '22023';
+  END IF;
+
+  SELECT * INTO v_listing
+  FROM public.boarding_house_listings
+  WHERE id = p_listing_id
+  FOR UPDATE;
+
+  IF NOT FOUND OR v_listing.owner_id <> p_owner_id THEN
+    RAISE EXCEPTION 'listing_not_found' USING ERRCODE = 'P0002';
+  END IF;
+
+  IF v_listing.status = 'suspended'::public.boarding_house_status THEN
+    RAISE EXCEPTION 'listing_suspended' USING ERRCODE = '42501';
+  END IF;
+
+  IF v_listing.status::TEXT <> p_expected_status
+     OR v_listing.updated_at <> p_expected_updated_at
+  THEN
+    RAISE EXCEPTION 'listing_conflict' USING ERRCODE = '40001';
+  END IF;
+
+  v_next_status := CASE
+    WHEN p_requires_review THEN 'pending_review'::public.boarding_house_status
+    ELSE v_listing.status
+  END;
+
+  v_next_price_min := NULLIF(p_listing_patch->>'price_min', '')::INTEGER;
+  v_next_price_max := NULLIF(p_listing_patch->>'price_max', '')::INTEGER;
+
+  UPDATE public.boarding_house_listings
+  SET
+    name = p_listing_patch->>'name',
+    description = COALESCE(p_listing_patch->>'description', ''),
+    address_line = p_listing_patch->>'address_line',
+    latitude = (p_listing_patch->>'latitude')::DOUBLE PRECISION,
+    longitude = (p_listing_patch->>'longitude')::DOUBLE PRECISION,
+    contact_phone = NULLIF(p_listing_patch->>'contact_phone', ''),
+    contact_facebook = NULLIF(p_listing_patch->>'contact_facebook', ''),
+    contact_email = NULLIF(p_listing_patch->>'contact_email', ''),
+    price_min = v_next_price_min,
+    price_max = v_next_price_max,
+    price_changed_at = CASE
+      WHEN v_next_price_min IS DISTINCT FROM v_listing.price_min
+           OR v_next_price_max IS DISTINCT FROM v_listing.price_max
+        THEN pg_catalog.now()
+      ELSE v_listing.price_changed_at
+    END,
+    available_slots = NULLIF(p_listing_patch->>'available_slots', '')::INTEGER,
+    thumbnail_url = NULLIF(p_listing_patch->>'thumbnail_url', ''),
+    room_types = COALESCE(
+      (
+        SELECT pg_catalog.array_agg(elem::public.boarding_house_room_type)
+        FROM pg_catalog.jsonb_array_elements_text(
+          COALESCE(p_listing_patch->'room_types', '[]'::JSONB)
+        ) AS elem
+      ),
+      ARRAY[]::public.boarding_house_room_type[]
+    ),
+    occupancy_policies = COALESCE(
+      (
+        SELECT pg_catalog.array_agg(elem::public.boarding_house_occupancy_policy)
+        FROM pg_catalog.jsonb_array_elements_text(
+          COALESCE(p_listing_patch->'occupancy_policies', '[]'::JSONB)
+        ) AS elem
+      ),
+      ARRAY[]::public.boarding_house_occupancy_policy[]
+    ),
+    wifi = COALESCE((p_listing_patch->>'wifi')::BOOLEAN, false),
+    cooking_allowed = COALESCE((p_listing_patch->>'cooking_allowed')::BOOLEAN, false),
+    furnished = COALESCE((p_listing_patch->>'furnished')::BOOLEAN, false),
+    water_included = COALESCE((p_listing_patch->>'water_included')::BOOLEAN, false),
+    electricity_included = COALESCE((p_listing_patch->>'electricity_included')::BOOLEAN, false),
+    private_bathroom = COALESCE((p_listing_patch->>'private_bathroom')::BOOLEAN, false),
+    advance_months = NULLIF(p_listing_patch->>'advance_months', '')::SMALLINT,
+    deposit_months = NULLIF(p_listing_patch->>'deposit_months', '')::SMALLINT,
+    air_conditioning = COALESCE((p_listing_patch->>'air_conditioning')::BOOLEAN, false),
+    laundry_area = COALESCE((p_listing_patch->>'laundry_area')::BOOLEAN, false),
+    drying_area = COALESCE((p_listing_patch->>'drying_area')::BOOLEAN, false),
+    parking = COALESCE((p_listing_patch->>'parking')::BOOLEAN, false),
+    study_area = COALESCE((p_listing_patch->>'study_area')::BOOLEAN, false),
+    safety_features = COALESCE(
+      (
+        SELECT pg_catalog.array_agg(elem)
+        FROM pg_catalog.jsonb_array_elements_text(
+          COALESCE(p_listing_patch->'safety_features', '[]'::JSONB)
+        ) AS elem
+      ),
+      ARRAY[]::TEXT[]
+    ),
+    appliance_fee = NULLIF(p_listing_patch->>'appliance_fee', '')::INTEGER,
+    mobile_carriers = COALESCE(
+      (
+        SELECT pg_catalog.array_agg(elem)
+        FROM pg_catalog.jsonb_array_elements_text(
+          COALESCE(p_listing_patch->'mobile_carriers', '[]'::JSONB)
+        ) AS elem
+      ),
+      ARRAY[]::TEXT[]
+    ),
+    has_curfew = COALESCE((p_listing_patch->>'has_curfew')::BOOLEAN, false),
+    curfew_time = NULLIF(p_listing_patch->>'curfew_time', '')::TIME,
+    allows_visitors = COALESCE((p_listing_patch->>'allows_visitors')::BOOLEAN, false),
+    allows_pets = COALESCE((p_listing_patch->>'allows_pets')::BOOLEAN, false),
+    smoking_allowed = COALESCE((p_listing_patch->>'smoking_allowed')::BOOLEAN, false),
+    walking_minutes_to_campus_gate =
+      NULLIF(p_listing_patch->>'walking_minutes_to_campus_gate', '')::INTEGER,
+    status = v_next_status,
+    submitted_at = CASE
+      WHEN p_requires_review THEN pg_catalog.now()
+      ELSE v_listing.submitted_at
+    END
+  WHERE id = p_listing_id
+  RETURNING public.boarding_house_listings.updated_at
+  INTO v_next_updated_at;
+
+  DELETE FROM public.boarding_house_offerings
+  WHERE public.boarding_house_offerings.listing_id = p_listing_id;
+
+  INSERT INTO public.boarding_house_offerings (
+    listing_id,
+    room_type,
+    label,
+    monthly_price,
+    available_slots,
+    occupancy_policy,
+    capacity,
+    size_sqm,
+    has_aircon,
+    private_bathroom,
+    image_path
+  )
+  SELECT
+    p_listing_id,
+    (item->>'room_type')::public.boarding_house_room_type,
+    item->>'label',
+    (item->>'monthly_price')::INTEGER,
+    (item->>'available_slots')::INTEGER,
+    (item->>'occupancy_policy')::public.boarding_house_occupancy_policy,
+    NULLIF(item->>'capacity', '')::SMALLINT,
+    NULLIF(item->>'size_sqm', '')::NUMERIC(5,1),
+    COALESCE((item->>'has_aircon')::BOOLEAN, false),
+    COALESCE((item->>'private_bathroom')::BOOLEAN, false),
+    NULLIF(item->>'image_path', '')
+  FROM pg_catalog.jsonb_array_elements(p_offerings) AS item;
+
+  IF p_photos ? 'delete_ids'
+     AND pg_catalog.jsonb_typeof(p_photos->'delete_ids') = 'array'
+     AND pg_catalog.jsonb_array_length(p_photos->'delete_ids') > 0
+  THEN
+    DELETE FROM public.boarding_house_photos
+    WHERE public.boarding_house_photos.listing_id = p_listing_id
+      AND public.boarding_house_photos.id IN (
+        SELECT elem::UUID
+        FROM pg_catalog.jsonb_array_elements_text(p_photos->'delete_ids') AS elem
+      );
+  END IF;
+
+  IF p_photos ? 'updates'
+     AND pg_catalog.jsonb_typeof(p_photos->'updates') = 'array'
+  THEN
+    FOR v_photo_update IN
+      SELECT value FROM pg_catalog.jsonb_array_elements(p_photos->'updates')
+    LOOP
+      UPDATE public.boarding_house_photos
+      SET sort_order = (v_photo_update->>'sort_order')::INTEGER,
+          alt_text = CASE
+            WHEN v_photo_update ? 'alt_text'
+              THEN COALESCE(v_photo_update->>'alt_text', '')
+            ELSE alt_text
+          END
+      WHERE public.boarding_house_photos.listing_id = p_listing_id
+        AND public.boarding_house_photos.id = (v_photo_update->>'id')::UUID;
+    END LOOP;
+  END IF;
+
+  IF p_photos ? 'inserts'
+     AND pg_catalog.jsonb_typeof(p_photos->'inserts') = 'array'
+     AND pg_catalog.jsonb_array_length(p_photos->'inserts') > 0
+  THEN
+    FOR v_photo_insert IN
+      SELECT value FROM pg_catalog.jsonb_array_elements(p_photos->'inserts')
+    LOOP
+      v_storage_path := v_photo_insert->>'storage_path';
+      IF v_storage_path IS NULL
+         OR v_storage_path !~* ('^' || p_listing_id::TEXT || '/[0-9a-f-]+\.webp$')
+      THEN
+        RAISE EXCEPTION 'invalid_photo_path' USING ERRCODE = '22023';
+      END IF;
+
+      INSERT INTO public.boarding_house_photos (
+        listing_id,
+        storage_bucket,
+        storage_path,
+        public_url,
+        alt_text,
+        sort_order
+      )
+      VALUES (
+        p_listing_id,
+        'boarding-house-photos',
+        v_storage_path,
+        COALESCE(NULLIF(v_photo_insert->>'public_url', ''), v_storage_path),
+        COALESCE(v_photo_insert->>'alt_text', ''),
+        (v_photo_insert->>'sort_order')::INTEGER
+      );
+    END LOOP;
+  END IF;
+
+  INSERT INTO public.boarding_house_moderation_events (
+    listing_id,
+    actor_id,
+    event_type,
+    note
+  )
+  VALUES (
+    p_listing_id,
+    p_actor_id,
+    p_moderation_event_type,
+    NULL
+  );
+
+  RETURN QUERY SELECT p_listing_id, v_next_status, v_next_updated_at;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.update_owner_listing_atomic(
+  UUID, UUID, UUID, TEXT, TIMESTAMPTZ, BOOLEAN, JSONB, JSONB, JSONB, TEXT
+) FROM PUBLIC, anon, authenticated, service_role;
+GRANT EXECUTE ON FUNCTION public.update_owner_listing_atomic(
+  UUID, UUID, UUID, TEXT, TIMESTAMPTZ, BOOLEAN, JSONB, JSONB, JSONB, TEXT
+) TO service_role;
+
+-- ============================================================================
+-- 4. Atomic map suggestion approval (ADD/EDIT FACILITY & ADD/EDIT ROOM)
+-- ============================================================================
+
+CREATE OR REPLACE FUNCTION public.approve_map_suggestion_atomic(
+  p_suggestion_id UUID,
+  p_reviewer_id UUID,
+  p_facility_payload JSONB DEFAULT NULL,
+  p_room_payload JSONB DEFAULT NULL,
+  p_target_room_id UUID DEFAULT NULL
+)
+RETURNS TABLE (
+  suggestion_id UUID,
+  suggestion_type public.suggestion_type,
+  target_id UUID,
+  created_room_id UUID
+)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+  v_suggestion public.suggestions%ROWTYPE;
+  v_target_id UUID;
+  v_created_room_id UUID := NULL;
+  v_room_id UUID;
+  v_facility_id UUID;
+  v_slug TEXT;
+  v_audit_payload JSONB;
+BEGIN
+  IF p_suggestion_id IS NULL OR p_reviewer_id IS NULL THEN
+    RAISE EXCEPTION 'invalid_suggestion_approval_parameters' USING ERRCODE = '22023';
+  END IF;
+
+  SELECT * INTO v_suggestion
+  FROM public.suggestions
+  WHERE id = p_suggestion_id
+    AND status = 'PENDING'::public.suggestion_status
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'suggestion_already_processed' USING ERRCODE = 'P0002';
+  END IF;
+
+  IF v_suggestion.type = 'ADD_FACILITY'::public.suggestion_type THEN
+    IF p_facility_payload IS NULL
+       OR pg_catalog.jsonb_typeof(p_facility_payload) <> 'object'
+    THEN
+      RAISE EXCEPTION 'invalid_facility_payload' USING ERRCODE = '22023';
+    END IF;
+
+    v_slug := COALESCE(
+      NULLIF(p_facility_payload->>'slug', ''),
+      pg_catalog.regexp_replace(
+        pg_catalog.lower(p_facility_payload->>'name'),
+        '\s+',
+        '-',
+        'g'
+      )
+    );
+
+    INSERT INTO public.facilities (
+      code,
+      name,
+      slug,
+      description,
+      category,
+      has_rooms,
+      latitude,
+      longitude,
+      image_url,
+      image_credit,
+      website,
+      facebook,
+      phone
+    )
+    VALUES (
+      NULLIF(p_facility_payload->>'code', ''),
+      p_facility_payload->>'name',
+      v_slug,
+      NULLIF(p_facility_payload->>'description', ''),
+      (p_facility_payload->>'category')::public.facility_category,
+      COALESCE((p_facility_payload->>'has_rooms')::BOOLEAN, false),
+      (p_facility_payload->>'latitude')::DOUBLE PRECISION,
+      (p_facility_payload->>'longitude')::DOUBLE PRECISION,
+      NULLIF(p_facility_payload->>'image_url', ''),
+      NULLIF(p_facility_payload->>'image_credit', ''),
+      NULLIF(p_facility_payload->>'website', ''),
+      NULLIF(p_facility_payload->>'facebook', ''),
+      NULLIF(p_facility_payload->>'phone', '')
+    )
+    RETURNING id INTO v_target_id;
+
+    v_audit_payload := COALESCE(
+      p_facility_payload->'audit_payload',
+      v_suggestion.payload
+    );
+
+  ELSIF v_suggestion.type = 'EDIT_FACILITY'::public.suggestion_type THEN
+    IF v_suggestion.target_id IS NULL
+       OR p_facility_payload IS NULL
+       OR pg_catalog.jsonb_typeof(p_facility_payload) <> 'object'
+    THEN
+      RAISE EXCEPTION 'invalid_facility_payload' USING ERRCODE = '22023';
+    END IF;
+
+    UPDATE public.facilities
+    SET
+      code = CASE
+        WHEN p_facility_payload ? 'code'
+          THEN NULLIF(p_facility_payload->>'code', '')
+        ELSE code
+      END,
+      name = CASE
+        WHEN p_facility_payload ? 'name'
+          THEN p_facility_payload->>'name'
+        ELSE name
+      END,
+      slug = CASE
+        WHEN p_facility_payload ? 'slug'
+          THEN p_facility_payload->>'slug'
+        ELSE slug
+      END,
+      description = CASE
+        WHEN p_facility_payload ? 'description'
+          THEN NULLIF(p_facility_payload->>'description', '')
+        ELSE description
+      END,
+      category = CASE
+        WHEN p_facility_payload ? 'category'
+          THEN (p_facility_payload->>'category')::public.facility_category
+        ELSE category
+      END,
+      has_rooms = CASE
+        WHEN p_facility_payload ? 'has_rooms'
+          THEN (p_facility_payload->>'has_rooms')::BOOLEAN
+        ELSE has_rooms
+      END,
+      latitude = CASE
+        WHEN p_facility_payload ? 'latitude'
+          THEN (p_facility_payload->>'latitude')::DOUBLE PRECISION
+        ELSE latitude
+      END,
+      longitude = CASE
+        WHEN p_facility_payload ? 'longitude'
+          THEN (p_facility_payload->>'longitude')::DOUBLE PRECISION
+        ELSE longitude
+      END,
+      image_url = CASE
+        WHEN p_facility_payload ? 'image_url'
+          THEN NULLIF(p_facility_payload->>'image_url', '')
+        ELSE image_url
+      END,
+      image_credit = CASE
+        WHEN p_facility_payload ? 'image_credit'
+          THEN NULLIF(p_facility_payload->>'image_credit', '')
+        ELSE image_credit
+      END,
+      website = CASE
+        WHEN p_facility_payload ? 'website'
+          THEN NULLIF(p_facility_payload->>'website', '')
+        ELSE website
+      END,
+      facebook = CASE
+        WHEN p_facility_payload ? 'facebook'
+          THEN NULLIF(p_facility_payload->>'facebook', '')
+        ELSE facebook
+      END,
+      phone = CASE
+        WHEN p_facility_payload ? 'phone'
+          THEN NULLIF(p_facility_payload->>'phone', '')
+        ELSE phone
+      END
+    WHERE id = v_suggestion.target_id;
+
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'target_facility_not_found' USING ERRCODE = 'P0002';
+    END IF;
+
+    v_target_id := v_suggestion.target_id;
+    v_audit_payload := COALESCE(
+      p_facility_payload->'audit_payload',
+      v_suggestion.payload
+    );
+
+  ELSIF v_suggestion.type = 'ADD_ROOM'::public.suggestion_type THEN
+    IF p_room_payload IS NULL
+       OR pg_catalog.jsonb_typeof(p_room_payload) <> 'object'
+    THEN
+      RAISE EXCEPTION 'invalid_room_payload' USING ERRCODE = '22023';
+    END IF;
+
+    v_facility_id := COALESCE(
+      NULLIF(p_room_payload->>'facility_id', '')::UUID,
+      v_suggestion.target_id
+    );
+    IF v_facility_id IS NULL THEN
+      RAISE EXCEPTION 'missing_target_facility' USING ERRCODE = '22023';
+    END IF;
+
+    INSERT INTO public.rooms (
+      facility_id,
+      room_code,
+      name,
+      description,
+      floor,
+      image_url,
+      image_credit
+    )
+    VALUES (
+      v_facility_id,
+      p_room_payload->>'room_code',
+      NULLIF(p_room_payload->>'name', ''),
+      NULLIF(p_room_payload->>'description', ''),
+      NULLIF(p_room_payload->>'floor', '')::INTEGER,
+      NULLIF(p_room_payload->>'image_url', ''),
+      NULLIF(p_room_payload->>'image_credit', '')
+    )
+    RETURNING id INTO v_created_room_id;
+
+    v_target_id := COALESCE(v_suggestion.target_id, v_facility_id);
+    v_audit_payload := COALESCE(
+      p_room_payload->'audit_payload',
+      v_suggestion.payload
+    ) || pg_catalog.jsonb_build_object('roomId', v_created_room_id);
+
+  ELSIF v_suggestion.type = 'EDIT_ROOM'::public.suggestion_type THEN
+    IF p_room_payload IS NULL
+       OR pg_catalog.jsonb_typeof(p_room_payload) <> 'object'
+    THEN
+      RAISE EXCEPTION 'invalid_room_payload' USING ERRCODE = '22023';
+    END IF;
+
+    v_room_id := COALESCE(p_target_room_id, v_suggestion.target_id);
+    IF v_room_id IS NULL THEN
+      RAISE EXCEPTION 'missing_target_room' USING ERRCODE = '22023';
+    END IF;
+
+    UPDATE public.rooms
+    SET
+      facility_id = CASE
+        WHEN p_room_payload ? 'facility_id'
+          THEN (p_room_payload->>'facility_id')::UUID
+        ELSE facility_id
+      END,
+      room_code = CASE
+        WHEN p_room_payload ? 'room_code'
+          THEN p_room_payload->>'room_code'
+        ELSE room_code
+      END,
+      name = CASE
+        WHEN p_room_payload ? 'name'
+          THEN NULLIF(p_room_payload->>'name', '')
+        ELSE name
+      END,
+      description = CASE
+        WHEN p_room_payload ? 'description'
+          THEN NULLIF(p_room_payload->>'description', '')
+        ELSE description
+      END,
+      floor = CASE
+        WHEN p_room_payload ? 'floor'
+          THEN NULLIF(p_room_payload->>'floor', '')::INTEGER
+        ELSE floor
+      END,
+      image_url = CASE
+        WHEN p_room_payload ? 'image_url'
+          THEN NULLIF(p_room_payload->>'image_url', '')
+        ELSE image_url
+      END,
+      image_credit = CASE
+        WHEN p_room_payload ? 'image_credit'
+          THEN NULLIF(p_room_payload->>'image_credit', '')
+        ELSE image_credit
+      END
+    WHERE id = v_room_id;
+
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'target_room_not_found' USING ERRCODE = 'P0002';
+    END IF;
+
+    v_target_id := COALESCE(v_suggestion.target_id, v_room_id);
+    v_audit_payload := COALESCE(
+      p_room_payload->'audit_payload',
+      v_suggestion.payload
+    ) || pg_catalog.jsonb_build_object('roomId', v_room_id);
+
+  ELSE
+    RAISE EXCEPTION 'unsupported_suggestion_type' USING ERRCODE = '22023';
+  END IF;
+
+  UPDATE public.suggestions
+  SET status = 'APPROVED'::public.suggestion_status,
+      target_id = v_target_id,
+      payload = v_audit_payload
+  WHERE id = p_suggestion_id
+    AND status = 'PENDING'::public.suggestion_status;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'suggestion_already_processed' USING ERRCODE = 'P0002';
+  END IF;
+
+  RETURN QUERY SELECT
+    p_suggestion_id,
+    v_suggestion.type,
+    v_target_id,
+    v_created_room_id;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.approve_map_suggestion_atomic(
+  UUID, UUID, JSONB, JSONB, UUID
+) FROM PUBLIC, anon, authenticated, service_role;
+GRANT EXECUTE ON FUNCTION public.approve_map_suggestion_atomic(
+  UUID, UUID, JSONB, JSONB, UUID
+) TO service_role;
+
+-- ============================================================================
+-- 5. Bounded rate-limit bucket cleanup
+-- ============================================================================
+
+DROP FUNCTION IF EXISTS public.cleanup_security_rate_limit_buckets(INTERVAL);
+
+CREATE OR REPLACE FUNCTION public.cleanup_security_rate_limit_buckets(
+  p_older_than INTERVAL DEFAULT INTERVAL '2 days',
+  p_limit INTEGER DEFAULT 1000
+)
+RETURNS BIGINT
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+  v_limit INTEGER;
+  v_deleted BIGINT;
+BEGIN
+  IF p_older_than IS NULL
+     OR p_older_than < INTERVAL '1 hour'
+     OR p_older_than > INTERVAL '30 days'
+  THEN
+    RAISE EXCEPTION 'invalid cleanup interval' USING ERRCODE = '22023';
+  END IF;
+
+  v_limit := LEAST(GREATEST(COALESCE(p_limit, 1000), 1), 5000);
+
+  DELETE FROM public.security_rate_limit_buckets
+  WHERE ctid IN (
+    SELECT ctid
+    FROM public.security_rate_limit_buckets
+    WHERE window_start < (pg_catalog.now() - p_older_than)
+    LIMIT v_limit
+  );
+
+  GET DIAGNOSTICS v_deleted = ROW_COUNT;
+  RETURN v_deleted;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.cleanup_security_rate_limit_buckets(INTERVAL, INTEGER)
+  FROM PUBLIC, anon, authenticated, service_role;
+GRANT EXECUTE ON FUNCTION public.cleanup_security_rate_limit_buckets(INTERVAL, INTEGER)
+  TO service_role;

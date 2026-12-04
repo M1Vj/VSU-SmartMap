@@ -233,21 +233,48 @@ function classifyChatFailure(error: unknown): ChatFailureDecision {
   return { kind: "error", errorClass, userMessage, statusCode };
 }
 
-type SseStreamState = { closed: boolean; signal?: AbortSignal };
+type SseStreamState = { closed: boolean; signal: AbortSignal };
 const sseStreamStates = new WeakMap<ReadableStreamDefaultController<Uint8Array>, SseStreamState>();
 
 function createSseResponse(
-  start: (controller: ReadableStreamDefaultController<Uint8Array>) => Promise<void> | void,
-  signal?: AbortSignal,
+  start: (
+    controller: ReadableStreamDefaultController<Uint8Array>,
+    streamSignal: AbortSignal,
+  ) => Promise<void> | void,
+  requestSignal?: AbortSignal,
 ) {
-  const state: SseStreamState = { closed: false, signal };
+  const streamAbort = new AbortController();
+  const abortStream = () => {
+    if (!streamAbort.signal.aborted) {
+      streamAbort.abort(
+        requestSignal?.reason ?? new DOMException("Stream cancelled", "AbortError"),
+      );
+    }
+  };
+  if (requestSignal) {
+    if (requestSignal.aborted) {
+      abortStream();
+    } else {
+      requestSignal.addEventListener("abort", abortStream, { once: true });
+    }
+  }
+  const cleanup = () => {
+    requestSignal?.removeEventListener("abort", abortStream);
+  };
+  const state: SseStreamState = { closed: false, signal: streamAbort.signal };
   const readable = new ReadableStream<Uint8Array>({
     async start(controller) {
       sseStreamStates.set(controller, state);
-      await start(controller);
+      try {
+        await start(controller, streamAbort.signal);
+      } finally {
+        cleanup();
+      }
     },
     cancel() {
       state.closed = true;
+      abortStream();
+      cleanup();
     },
   });
 
@@ -267,9 +294,10 @@ function enqueueSse(
   signal?: AbortSignal,
 ): boolean {
   const state = sseStreamStates.get(controller);
-  if (state?.closed || state?.signal?.aborted || signal?.aborted) return false;
+  if (state?.closed || state?.signal.aborted || signal?.aborted) return false;
   try {
     controller.enqueue(encoder.encode(`data: ${JSON.stringify(data)}\n\n`));
+    if (state?.closed || state?.signal.aborted || signal?.aborted) return false;
     return true;
   } catch {
     if (state) state.closed = true;
@@ -279,15 +307,16 @@ function enqueueSse(
 
 function closeSse(controller: ReadableStreamDefaultController<Uint8Array>) {
   const state = sseStreamStates.get(controller);
-  if (state?.closed || state?.signal?.aborted) {
-    if (state) state.closed = true;
+  if (state?.closed) {
     return;
   }
   try {
-    controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+    if (!state?.signal.aborted) {
+      controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+    }
     controller.close();
   } catch {
-    // A disconnected client may already have canceled the stream.
+    // A disconnected client may already have canceled or closed the stream.
   } finally {
     if (state) state.closed = true;
   }
@@ -623,9 +652,9 @@ export async function POST(request: Request) {
         cacheState: "disabled",
       });
       if (streaming) {
-        return createSseResponse((controller) => {
-          enqueueSse(controller, { type: "chunk", content: payload.content });
-          enqueueSse(controller, { type: "final", ...clientPayload(payload) });
+        return createSseResponse((controller, streamSignal) => {
+          enqueueSse(controller, { type: "chunk", content: payload.content }, streamSignal);
+          enqueueSse(controller, { type: "final", ...clientPayload(payload) }, streamSignal);
           closeSse(controller);
         }, request.signal);
       }
@@ -644,9 +673,9 @@ export async function POST(request: Request) {
       await finalizeTurn(session, payload, "cached", { cacheState: "hit" });
 
       if (streaming) {
-        return createSseResponse((controller) => {
-          enqueueSse(controller, { type: "chunk", content: payload.content });
-          enqueueSse(controller, { type: "final", ...clientPayload(payload) });
+        return createSseResponse((controller, streamSignal) => {
+          enqueueSse(controller, { type: "chunk", content: payload.content }, streamSignal);
+          enqueueSse(controller, { type: "final", ...clientPayload(payload) }, streamSignal);
           closeSse(controller);
         }, request.signal);
       }
@@ -655,27 +684,50 @@ export async function POST(request: Request) {
     }
 
     if (streaming) {
-      return createSseResponse(async (controller) => {
-        let finalSent = false;
+      return createSseResponse(async (controller, streamSignal) => {
+        let deliveredFinal = false;
         try {
-          const generatedPayload = await buildFinalChatPayload(message, context, requestTime, request.signal);
+          const generatedPayload = await buildFinalChatPayload(message, context, requestTime, streamSignal);
+          if (streamSignal.aborted) {
+            await finalizeTurn(session, undefined, "error", {
+              validationStatus: "warn",
+              validationReasons: ["request_aborted"],
+              cacheState: "miss",
+              errorClass: "request_aborted",
+              generation: generatedPayload.operations?.generation,
+            });
+            return;
+          }
           if (generatedPayload.operations?.grounding.outcome === "fail") {
             throw new GroundingValidationError(generatedPayload.operations);
           }
           const payload = attachTurnCredential(generatedPayload, session);
 
           session.markFirstToken();
-          enqueueSse(controller, { type: "chunk", content: payload.content });
-          enqueueSse(controller, { type: "final", ...clientPayload(payload) });
-          finalSent = true;
+          enqueueSse(controller, { type: "chunk", content: payload.content }, streamSignal);
+          deliveredFinal = enqueueSse(
+            controller,
+            { type: "final", ...clientPayload(payload) },
+            streamSignal,
+          );
+          if (!deliveredFinal) {
+            await finalizeTurn(session, undefined, "error", {
+              validationStatus: "warn",
+              validationReasons: ["request_aborted"],
+              cacheState: "miss",
+              errorClass: "request_aborted",
+              generation: payload.operations?.generation,
+            });
+            return;
+          }
           await finalizeTurn(session, payload, "live", { cacheState: "miss" });
           if (contextFreeQuestion) {
             await cacheSuccessfulFinalPayload(questionHash, message, payload);
           }
         } catch (error) {
-          if (finalSent) return;
+          if (deliveredFinal) return;
           const failedGeneration = getGenerationErrorMetadata(error);
-          if (request.signal.aborted) {
+          if (streamSignal.aborted || request.signal.aborted) {
             await finalizeTurn(session, undefined, "error", {
               validationStatus: "warn",
               validationReasons: ["request_aborted"],
@@ -689,13 +741,37 @@ export async function POST(request: Request) {
           const decision = classifyChatFailure(error);
           if (decision.kind !== "error") {
             const fallback = await buildStaticFallbackPayload(message);
+            if (streamSignal.aborted || request.signal.aborted) {
+              await finalizeTurn(session, undefined, "error", {
+                validationStatus: "warn",
+                validationReasons: ["request_aborted"],
+                cacheState: "miss",
+                errorClass: "request_aborted",
+                generation: failedGeneration,
+              });
+              return;
+            }
             const payload = attachTurnCredential(fallback, session);
             if (error instanceof GroundingValidationError) {
               payload.operations = error.operations;
             }
             session.markFirstToken();
-            enqueueSse(controller, { type: "chunk", content: payload.content });
-            enqueueSse(controller, { type: "final", ...clientPayload(payload) });
+            enqueueSse(controller, { type: "chunk", content: payload.content }, streamSignal);
+            const deliveredFallback = enqueueSse(
+              controller,
+              { type: "final", ...clientPayload(payload) },
+              streamSignal,
+            );
+            if (!deliveredFallback) {
+              await finalizeTurn(session, undefined, "error", {
+                validationStatus: "warn",
+                validationReasons: ["request_aborted"],
+                cacheState: "miss",
+                errorClass: "request_aborted",
+                generation: failedGeneration,
+              });
+              return;
+            }
             const isValidationFailed = decision.kind === "validation_failed";
             if (isValidationFailed) {
               await finalizeTurn(session, payload, "validation_failed", {
@@ -721,7 +797,7 @@ export async function POST(request: Request) {
             return;
           }
 
-          enqueueSse(controller, { type: "error", error: decision.userMessage });
+          enqueueSse(controller, { type: "error", error: decision.userMessage }, streamSignal);
           await finalizeTurn(session, undefined, "error", {
             validationStatus: "fail",
             validationReasons: ["request_failed"],
@@ -742,6 +818,16 @@ export async function POST(request: Request) {
     }
 
     const generatedPayload = await buildFinalChatPayload(message, context, requestTime, request.signal);
+    if (request.signal.aborted) {
+      await finalizeTurn(session, undefined, "error", {
+        validationStatus: "warn",
+        validationReasons: ["request_aborted"],
+        cacheState: "miss",
+        errorClass: "request_aborted",
+        generation: generatedPayload.operations?.generation,
+      });
+      return new Response(null, { status: 499, headers: { "Cache-Control": "no-store" } });
+    }
     if (generatedPayload.operations?.grounding.outcome === "fail") {
       const fallbackPayload = attachTurnCredential({
         ...(await buildStaticFallbackPayload(message)),

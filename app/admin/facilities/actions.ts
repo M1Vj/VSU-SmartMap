@@ -72,6 +72,41 @@ function normalizeRoomRowForDiff(row: RoomRow): Record<string, unknown> {
 
 
 
+type SupabaseAdminClient = Exclude<
+  Awaited<ReturnType<typeof assertAdminAction>>,
+  { error: string }
+>["serviceClient"];
+
+async function isImageReferencedElsewhere(
+  client: SupabaseAdminClient,
+  imageUrl: string,
+): Promise<boolean> {
+  const [facilitiesRes, roomsRes] = await Promise.all([
+    client.from("facilities").select("id").eq("image_url", imageUrl).limit(1),
+    client.from("rooms").select("id").eq("image_url", imageUrl).limit(1),
+  ]);
+
+  if (facilitiesRes.error || roomsRes.error) {
+    // Fail safe: avoid deleting an asset when reference checks cannot complete.
+    return true;
+  }
+
+  return (
+    (facilitiesRes.data?.length ?? 0) > 0 ||
+    (roomsRes.data?.length ?? 0) > 0
+  );
+}
+
+async function deleteImageIfUnreferenced(
+  client: SupabaseAdminClient,
+  imageUrl: string,
+): Promise<void> {
+  const referenced = await isImageReferencedElsewhere(client, imageUrl);
+  if (!referenced) {
+    await deleteImage(imageUrl, true);
+  }
+}
+
 export async function getFacilityHistory(facilityId: string) {
   const admin = await assertAdminAction();
   if ("error" in admin) return { error: admin.error };
@@ -157,7 +192,7 @@ export async function updateFacilityAction(id: string, input: unknown) {
   }
 
   if (oldImageUrlToDelete) {
-    await deleteImage(oldImageUrlToDelete, true);
+    await deleteImageIfUnreferenced(client, oldImageUrlToDelete);
   }
 
   const changes = currentFacility
@@ -221,7 +256,9 @@ export async function deleteFacilityAction(id: string) {
   );
 
   if (imagesToDelete.length > 0) {
-    await Promise.allSettled(imagesToDelete.map((url) => deleteImage(url, true)));
+    await Promise.allSettled(
+      imagesToDelete.map((url) => deleteImageIfUnreferenced(client, url)),
+    );
   }
 
   if (facility) {
@@ -322,7 +359,7 @@ export async function updateRoomAction(id: string, input: unknown) {
   }
 
   if (oldRoomImageUrlToDelete) {
-    await deleteImage(oldRoomImageUrlToDelete, true);
+    await deleteImageIfUnreferenced(client, oldRoomImageUrlToDelete);
   }
 
   if (data && currentRoom && !("facility" in currentRoom)) {
@@ -388,7 +425,7 @@ export async function deleteRoomAction(id: string) {
   }
 
   if (room && !("facility" in room) && room.image_url) {
-    await deleteImage(room.image_url, true);
+    await deleteImageIfUnreferenced(client, room.image_url);
   }
 
   if (room && !("facility" in room)) {

@@ -5,8 +5,10 @@ import { runWithKeyRotation } from "@/lib/ai/gemini";
 import { validateGroundedLocationResponse } from "@/lib/ai/ops/grounding";
 
 let executeCalls = 0;
+let lastExecuteAbortSignal: AbortSignal | undefined;
 let generationError: Error | null = null;
-let generationFailure: (() => Promise<never>) | undefined;
+let generationFailure: ((abortSignal?: AbortSignal) => Promise<never>) | undefined;
+let generationWaiter: ((abortSignal?: AbortSignal) => Promise<void>) | undefined;
 let generatedContent = "Verified campus answer";
 let generatedEvents: Array<{
   eventId: string;
@@ -68,9 +70,14 @@ let facilityCardReads = 0;
 
 mock.module("@/lib/ai/flows/find-location", {
   namedExports: {
-    async executeFindLocation() {
+    async executeFindLocation(
+      _input: unknown,
+      options?: { abortSignal?: AbortSignal },
+    ) {
       executeCalls += 1;
-      if (generationFailure) return generationFailure();
+      lastExecuteAbortSignal = options?.abortSignal;
+      if (generationWaiter) await generationWaiter(options?.abortSignal);
+      if (generationFailure) return generationFailure(options?.abortSignal);
       if (generationError) throw generationError;
       const grounding = validateGroundedLocationResponse(
         {
@@ -218,8 +225,10 @@ function request(message = "Where is DMath-LecR3?", streaming = true, signal?: A
 test.beforeEach(() => {
   process.env.CHAT_LLM_ENABLED = "true";
   executeCalls = 0;
+  lastExecuteAbortSignal = undefined;
   generationError = null;
   generationFailure = undefined;
+  generationWaiter = undefined;
   generatedContent = "Verified campus answer";
   generatedEvents = undefined;
   generatedBoardingHouses = undefined;
@@ -688,4 +697,123 @@ test("cache hit honors stored followUps when present and derives fallback chips 
   const storedBody = await storedRes.json();
   assert.deepEqual(storedBody.followUps, ["Custom stored follow-up?"]);
   assert.equal(storedBody.followUp, "Custom stored follow-up?");
+});
+
+test("cancelling SSE response body aborts generation signal, skips cache, and records request_aborted", async () => {
+  let resolveStarted!: () => void;
+  const started = new Promise<void>((resolve) => {
+    resolveStarted = resolve;
+  });
+  let finishGeneration!: () => void;
+  const generationBlocked = new Promise<void>((resolve) => {
+    finishGeneration = resolve;
+  });
+
+  generationWaiter = async (abortSignal) => {
+    resolveStarted();
+    await new Promise<void>((resolve, reject) => {
+      if (abortSignal?.aborted) {
+        reject(abortSignal.reason ?? new DOMException("Aborted", "AbortError"));
+        return;
+      }
+      abortSignal?.addEventListener(
+        "abort",
+        () => reject(abortSignal.reason ?? new DOMException("Aborted", "AbortError")),
+        { once: true },
+      );
+      void generationBlocked.then(resolve);
+    });
+  };
+
+  const { POST } = await routeModule;
+  const response = await POST(request("Where is the library?", true));
+  await started;
+  assert.equal(lastExecuteAbortSignal?.aborted, false);
+
+  await response.body?.cancel();
+  assert.equal(lastExecuteAbortSignal?.aborted, true);
+  finishGeneration();
+
+  // Wait for stream start() cleanup microtasks to flush finalization
+  for (let i = 0; i < 10 && finalizations.length === 0; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+
+  assert.equal(cacheWrites.length, 0);
+  assert.equal(alertCalls.length, 0);
+  assert.equal(finalizations.length, 1);
+  assert.equal(finalizations[0]?.outcome, "error");
+  assert.equal(finalizations[0]?.errorClass, "request_aborted");
+});
+
+test("SSE stream cancelled right before final delivery never records live telemetry or caches", async () => {
+  let resolveStarted!: () => void;
+  const started = new Promise<void>((resolve) => {
+    resolveStarted = resolve;
+  });
+  let releasePayload!: () => void;
+  const holdPayload = new Promise<void>((resolve) => {
+    releasePayload = resolve;
+  });
+
+  // Deliberately ignore abortSignal so buildFinalChatPayload resolves after cancel()
+  generationWaiter = async () => {
+    resolveStarted();
+    await holdPayload;
+  };
+
+  const { POST } = await routeModule;
+  const response = await POST(request("Where is the library?", true));
+  await started;
+
+  await response.body?.cancel();
+  assert.equal(lastExecuteAbortSignal?.aborted, true);
+  releasePayload();
+
+  for (let i = 0; i < 10 && finalizations.length === 0; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+
+  assert.equal(cacheWrites.length, 0);
+  assert.equal(alertCalls.length, 0);
+  assert.equal(finalizations.length, 1);
+  assert.notEqual(finalizations[0]?.outcome, "live");
+  assert.equal(finalizations[0]?.outcome, "error");
+  assert.equal(finalizations[0]?.errorClass, "request_aborted");
+});
+
+test("aborting request.signal during SSE aborts generation signal and skips cache", async () => {
+  const controller = new AbortController();
+  let resolveStarted!: () => void;
+  const started = new Promise<void>((resolve) => {
+    resolveStarted = resolve;
+  });
+
+  generationWaiter = async (abortSignal) => {
+    resolveStarted();
+    await new Promise<void>((_resolve, reject) => {
+      abortSignal?.addEventListener(
+        "abort",
+        () => reject(abortSignal.reason ?? new DOMException("Aborted", "AbortError")),
+        { once: true },
+      );
+    });
+  };
+
+  const { POST } = await routeModule;
+  const response = await POST(request("Where is the library?", true, controller.signal));
+  await started;
+  controller.abort(new DOMException("Client aborted", "AbortError"));
+  assert.equal(lastExecuteAbortSignal?.aborted, true);
+  await response.text().catch(() => "");
+
+  for (let i = 0; i < 10 && finalizations.length === 0; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+
+  assert.equal(cacheWrites.length, 0);
+  assert.equal(alertCalls.length, 0);
+  assert.equal(finalizations.length, 1);
+  assert.equal(finalizations[0]?.outcome, "error");
+  assert.equal(finalizations[0]?.errorClass, "request_aborted");
 });

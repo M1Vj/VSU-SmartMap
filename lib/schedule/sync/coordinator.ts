@@ -18,6 +18,7 @@ export type SyncRunResult =
   | { kind: "skipped"; scope: ScheduleScope }
   | { kind: "offline"; scope: ScheduleScope }
   | { kind: "auth-required"; scope: ScheduleScope; runToken?: number; pending: number }
+  | { kind: "quota-exceeded"; scope: ScheduleScope; runToken: number; pending: number }
   | { kind: "scope-changed"; scope: ScheduleScope }
   | { kind: "failed"; scope: ScheduleScope; runToken: number; pending: number };
 
@@ -211,14 +212,23 @@ export class ScheduleSyncCoordinator {
           if (category(error) === "offline") {
             return { kind: "offline", scope };
           }
+          if (category(error) === "quota-exceeded") {
+            return { kind: "quota-exceeded", scope, runToken, pending: pendingCount };
+          }
           if (category(error) === "conflict") {
-            await this.options.store.recordPushConflict(scope, mutation);
-            continue;
+            // An error throw carries no confirmed remote row or tombstone;
+            // keep the local course and outbox mutation intact instead of
+            // fabricating a cloud deletion.
+            return { kind: "failed", scope, runToken, pending: pendingCount };
           }
           return { kind: "failed", scope, runToken, pending: pendingCount };
         }
         if (cancelled()) return { kind: "scope-changed", scope };
         if (result.kind === "conflict") {
+          if (!result.remote) {
+            const pendingCount = await this.options.store.pendingCount(scope);
+            return { kind: "failed", scope, runToken, pending: pendingCount };
+          }
           await this.options.store.recordPushConflict(scope, mutation, result);
           continue;
         }

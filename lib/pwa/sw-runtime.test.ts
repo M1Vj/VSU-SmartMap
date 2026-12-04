@@ -560,6 +560,16 @@ test("manifest separates any and maskable icons, removes orientation lock, and d
 
     const filePath = path.join("public", icon.src.split("?")[0]);
     assert.ok(existsSync(filePath), `Icon file must exist on disk: ${filePath}`);
+    if (filePath.endsWith(".png")) {
+      const bytes = readFileSync(filePath);
+      const width = bytes.readUInt32BE(16);
+      const height = bytes.readUInt32BE(20);
+      assert.equal(
+        icon.sizes,
+        `${width}x${height}`,
+        `Manifest sizes for ${icon.src} must match actual PNG pixel dimensions (${width}x${height})`,
+      );
+    }
   }
   assert.deepEqual([...purposes].sort(), ["any", "maskable"]);
 

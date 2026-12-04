@@ -190,7 +190,7 @@ async function main() {
     !adminListingError && (adminListings ?? []).some((row) => row.status !== "published"),
   );
 
-  for (const bucket of ["boarding-house-photos", "boarding-house-verification", "event-proofs"]) {
+  for (const bucket of ["boarding-house-photos", "boarding-house-verification", "event-proofs", "bug-report-screenshots"]) {
     const { data, error } = await anon.storage.from(bucket).list();
     check(`anon cannot list private ${bucket}`, Boolean(error) || (data ?? []).length === 0);
   }

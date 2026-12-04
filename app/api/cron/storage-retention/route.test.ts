@@ -56,7 +56,7 @@ mock.module("@/lib/supabase/server-client", {
   namedExports: {
     getSupabaseServiceRoleClient() {
       return {
-        async rpc(name: string, args?: { p_batch_size: number }) {
+        async rpc(name: string, args?: Record<string, unknown>) {
           if (name === "purge_ai_chat_ops") {
             assert.deepEqual(args, { p_batch_size: 5_000 });
             chatOpsCalls += 1;
@@ -65,6 +65,7 @@ mock.module("@/lib/supabase/server-client", {
               : { data: [chatOpsDeleted], error: null };
           }
           if (name === "cleanup_security_rate_limit_buckets") {
+            assert.deepEqual(args, { p_limit: 1_000 });
             rateLimitCleanupCalls += 1;
             return rateLimitCleanupError
               ? { data: null, error: rateLimitCleanupError }

@@ -1,10 +1,31 @@
 import { STORAGE_BUCKETS } from "@/lib/constants/storage";
 
+export const BUG_SCREENSHOT_BUCKET = "bug-report-screenshots";
+
 const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/;
 const ENCODED_PATH_SEPARATOR_PATTERN = /%(?:2f|5c|00)/i;
 const SCHEME_PREFIX_PATTERN = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
 const STRICT_BUG_REPORT_PATH_PATTERN =
   /^bug-reports\/(?=[0-9a-f-]*[0-9a-f])[0-9a-f-]+\/[^/]+$/i;
+const STRICT_PRIVATE_BUG_SCREENSHOT_PATH_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\/[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.webp$/i;
+
+export function getPrivateBugScreenshotObjectPath(
+  objectPath: string | null | undefined,
+): string | null {
+  if (!objectPath || typeof objectPath !== "string") return null;
+  if (
+    CONTROL_CHAR_PATTERN.test(objectPath) ||
+    objectPath.includes("\\") ||
+    objectPath.includes("%") ||
+    objectPath.includes("..")
+  ) {
+    return null;
+  }
+  return STRICT_PRIVATE_BUG_SCREENSHOT_PATH_PATTERN.test(objectPath)
+    ? objectPath
+    : null;
+}
 
 function getExpectedSupabaseOrigin(): string | null {
   const configuredUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;

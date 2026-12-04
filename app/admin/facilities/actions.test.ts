@@ -18,14 +18,42 @@ let updateFacilityError: { message: string } | null = null;
 let deleteFacilityError: { message: string } | null = null;
 let updateRoomError: { message: string } | null = null;
 let deleteRoomError: { message: string } | null = null;
+let referenceLookupError: { message: string } | null = null;
 let revalidatedFacilitiesCache = 0;
 
 function makeServiceClient() {
   return {
     from(table: string) {
-      assert.equal(table, "rooms");
       return {
+        select(_cols: string) {
+          return {
+            eq(col: string, val: string) {
+              assert.equal(col, "image_url");
+              return {
+                async limit(_count: number) {
+                  if (referenceLookupError) {
+                    return { data: null, error: referenceLookupError };
+                  }
+                  if (table === "facilities") {
+                    const matches = Array.from(facilitiesById.values())
+                      .filter((f) => f.imageUrl === val)
+                      .map((f) => ({ id: f.id }));
+                    return { data: matches.slice(0, 1), error: null };
+                  }
+                  if (table === "rooms") {
+                    const matches = Array.from(roomsById.values())
+                      .filter((r) => r.image_url === val)
+                      .map((r) => ({ id: r.id }));
+                    return { data: matches.slice(0, 1), error: null };
+                  }
+                  return { data: [], error: null };
+                },
+              };
+            },
+          };
+        },
         update(patch: Record<string, unknown>) {
+          assert.equal(table, "rooms");
           return {
             eq(_col: string, id: string) {
               return {
@@ -91,13 +119,18 @@ mock.module("@/lib/supabase/queries/facilities", {
       callOrder.push("updateFacility");
       if (updateFacilityError) return { data: null, error: updateFacilityError };
       const existing = facilitiesById.get(id);
-      return { data: { ...existing, ...input, id }, error: null };
+      const updated = { ...existing, ...input, id } as Facility;
+      facilitiesById.set(id, updated);
+      return { data: updated, error: null };
     },
     async deleteFacility(id: string) {
       callOrder.push("deleteFacility");
       if (deleteFacilityError) return { data: null, error: deleteFacilityError };
       const existing = facilitiesById.get(id) ?? null;
       facilitiesById.delete(id);
+      for (const [roomId, room] of Array.from(roomsById.entries())) {
+        if (room.facility_id === id) roomsById.delete(roomId);
+      }
       return { data: existing, error: null };
     },
   },
@@ -231,6 +264,7 @@ test.beforeEach(() => {
   deleteFacilityError = null;
   updateRoomError = null;
   deleteRoomError = null;
+  referenceLookupError = null;
   revalidatedFacilitiesCache = 0;
 });
 
@@ -368,5 +402,39 @@ test("deleteRoomAction does NOT delete room image when DB delete fails", async (
 
   const res = await deleteRoomAction(ROOM_ID);
   assert.deepEqual(res, { error: "Delete room failed" });
+  assert.equal(deletedImages.length, 0);
+});
+
+test("skips deleteImage when another facility or room still references the same image URL", async () => {
+  const { updateFacilityAction, deleteRoomAction } = await actions;
+  const sharedUrl =
+    "https://example.supabase.co/storage/v1/object/public/smartmap-bucket/facilities/shared.webp";
+  const otherFacilityId = "33333333-3333-4333-8333-333333333333";
+  const otherRoomId = "44444444-4444-4444-8444-444444444444";
+
+  // Another facility shares the URL -> updateFacilityAction must not delete it
+  facilitiesById.set(FACILITY_ID, makeFacility({ imageUrl: sharedUrl }));
+  facilitiesById.set(otherFacilityId, makeFacility({ id: otherFacilityId, imageUrl: sharedUrl }));
+
+  const facRes = await updateFacilityAction(FACILITY_ID, { imageUrl: null });
+  assert.ok("data" in facRes && facRes.data);
+  assert.equal(deletedImages.length, 0);
+
+  // Another room shares the URL -> deleteRoomAction must not delete it
+  roomsById.set(ROOM_ID, makeRoom({ image_url: sharedUrl }));
+  roomsById.set(otherRoomId, makeRoom({ id: otherRoomId, image_url: sharedUrl }));
+
+  const roomRes = await deleteRoomAction(ROOM_ID);
+  assert.deepEqual(roomRes, { data: true });
+  assert.equal(deletedImages.length, 0);
+});
+
+test("skips deleteImage safely when reference check fails", async () => {
+  const { deleteRoomAction } = await actions;
+  roomsById.set(ROOM_ID, makeRoom());
+  referenceLookupError = { message: "transient DB error" };
+
+  const res = await deleteRoomAction(ROOM_ID);
+  assert.deepEqual(res, { data: true });
   assert.equal(deletedImages.length, 0);
 });

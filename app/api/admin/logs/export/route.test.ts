@@ -5,10 +5,13 @@ let adminAuthResult: { user: { id: string } } | { error: string } = {
   user: { id: "admin-1" },
 };
 let csvOutput = "id,title\n1,Sample";
+let csvTruncated = false;
+let csvError: Error | null = null;
 let incidentExport: Record<string, unknown> | null = {
   id: "550e8400-e29b-41d4-a716-446655440000",
   title: "Sample incident",
 };
+let incidentError: Error | null = null;
 let exportCalls: string[] = [];
 
 mock.module("@/lib/auth/server", {
@@ -22,10 +25,12 @@ mock.module("@/lib/auth/server", {
 mock.module("@/lib/observability/server", {
   namedExports: {
     async exportBugIncidentsCsv() {
-      return csvOutput;
+      if (csvError) throw csvError;
+      return { csv: csvOutput, truncated: csvTruncated };
     },
     async buildBugIncidentExport(id: string) {
       exportCalls.push(id);
+      if (incidentError) throw incidentError;
       return incidentExport;
     },
   },
@@ -44,7 +49,10 @@ function makeNextRequest(url: string) {
 test.beforeEach(() => {
   adminAuthResult = { user: { id: "admin-1" } };
   csvOutput = "id,title\n1,Sample";
+  csvTruncated = false;
+  csvError = null;
   incidentExport = { id: VALID_UUID, title: "Sample incident" };
+  incidentError = null;
   exportCalls = [];
 });
 
@@ -65,7 +73,44 @@ test("exports CSV with private, no-store cache-control", async () => {
   assert.equal(response.status, 200);
   assert.equal(response.headers.get("cache-control"), "private, no-store");
   assert.equal(response.headers.get("content-type"), "text/csv; charset=utf-8");
+  assert.equal(response.headers.get("x-export-truncated"), null);
   assert.equal(await response.text(), csvOutput);
+});
+
+test("emits X-Export-Truncated: true header when CSV export hits the row cap", async () => {
+  csvTruncated = true;
+  const { GET } = await routeModule;
+
+  const response = await GET(makeNextRequest("https://example.test/api/admin/logs/export?format=csv"));
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("cache-control"), "private, no-store");
+  assert.equal(response.headers.get("x-export-truncated"), "true");
+  assert.equal(await response.text(), csvOutput);
+});
+
+test("returns HTTP 500 JSON instead of silent empty CSV when DB read fails", async () => {
+  csvError = new Error("postgres connection reset internal");
+  const { GET } = await routeModule;
+
+  const response = await GET(makeNextRequest("https://example.test/api/admin/logs/export?format=csv"));
+  assert.equal(response.status, 500);
+  assert.equal(response.headers.get("cache-control"), "private, no-store");
+  assert.match(response.headers.get("content-type") ?? "", /application\/json/i);
+  const body = await response.json();
+  assert.deepEqual(body, { error: "Failed to export incident logs." });
+  assert.doesNotMatch(JSON.stringify(body), /postgres|connection reset/i);
+});
+
+test("returns HTTP 500 JSON when incident JSON export DB read fails", async () => {
+  incidentError = new Error("pg internal error");
+  const { GET } = await routeModule;
+
+  const response = await GET(
+    makeNextRequest(`https://example.test/api/admin/logs/export?format=json&incidentId=${VALID_UUID}`),
+  );
+  assert.equal(response.status, 500);
+  assert.equal(response.headers.get("cache-control"), "private, no-store");
+  assert.deepEqual(await response.json(), { error: "Failed to export incident." });
 });
 
 test("rejects missing or non-UUID incidentId/id with 400 and private, no-store without querying", async () => {

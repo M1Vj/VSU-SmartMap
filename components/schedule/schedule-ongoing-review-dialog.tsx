@@ -16,7 +16,10 @@ export function ScheduleOngoingReviewDialog({
   review?: StoredScheduleConflict;
   scope: ScheduleScope;
   busy: boolean;
-  onResolve: (choice: "local" | "remote" | "discard-quarantine") => void;
+  onResolve: (
+    choice: "local" | "remote" | "discard-quarantine",
+    expectedServerRevision: number,
+  ) => void;
   onCancel: () => void;
 }) {
   if (!review) return null;
@@ -31,7 +34,7 @@ export function ScheduleOngoingReviewDialog({
         onCancel={() => {
           if (!busy) onCancel();
         }}
-        onConfirm={() => onResolve("discard-quarantine")}
+        onConfirm={() => onResolve("discard-quarantine", review.serverRevision)}
       />
     );
   }
@@ -70,7 +73,10 @@ export function ScheduleOngoingReviewDialog({
       onCancel={onCancel}
       onResolve={(resolution) => {
         if (resolution.kind !== "choose-source") return;
-        onResolve(resolution.source === "cloud" ? "remote" : "local");
+        onResolve(
+          resolution.source === "cloud" ? "remote" : "local",
+          review.serverRevision,
+        );
       }}
     />
   );

@@ -100,10 +100,18 @@ test("ongoing local conflict resolution clears review and queues one rebased ups
     local: course("Chosen local"), remote: course("Remote"), serverRevision: 8,
     reviewKind: "conflict",
   });
-  await resolveDexieScheduleReview(database, scope, scopedCourseKey(scope, id), "local", {
-    mutationId: () => "55555555-5555-4555-8555-555555555555",
-    now: () => new Date("2026-02-01T00:00:00.000Z"),
-  });
+  const resolution = await resolveDexieScheduleReview(
+    database,
+    scope,
+    scopedCourseKey(scope, id),
+    "local",
+    8,
+    {
+      mutationId: () => "55555555-5555-4555-8555-555555555555",
+      now: () => new Date("2026-02-01T00:00:00.000Z"),
+    },
+  );
+  assert.deepEqual(resolution, { resolved: true });
   assert.equal(await database.schedule_conflicts.count(), 0);
   const mutation = await database.schedule_outbox.where("scope").equals(scope).first();
   assert.equal(mutation?.expectedRevision, 8);
@@ -209,16 +217,18 @@ test("choosing local after a repository edit keeps the newer canonical edit", as
     },
   );
   await repository.put(course("Newer local edit"));
-  await resolveDexieScheduleReview(
+  const resolution = await resolveDexieScheduleReview(
     database,
     scope,
     scopedCourseKey(scope, id),
     "local",
+    2,
     {
       mutationId: () => "88888888-8888-4888-8888-888888888888",
       now: () => new Date("2026-02-02T00:00:00.000Z"),
     },
   );
+  assert.deepEqual(resolution, { resolved: true });
   const row = await database.schedule_scoped_courses.get(scopedCourseKey(scope, id));
   const pending = await database.schedule_outbox.where("scope").equals(scope).first();
   assert.equal(row?.course.title, "Newer local edit");
@@ -227,7 +237,7 @@ test("choosing local after a repository edit keeps the newer canonical edit", as
   await database.delete();
 });
 
-test("choosing remote uses the latest cloud row observed while review is open", async () => {
+test("stale conflict resolution is rejected without applying when a newer cloud revision arrives underneath", async () => {
   const database = new VSUDatabase();
   await database.schedule_scoped_courses.put({
     key: scopedCourseKey(scope, id), scope, id,
@@ -244,17 +254,43 @@ test("choosing remote uses the latest cloud row observed while review is open", 
     createdAt: "2026-01-01T00:00:00.000Z",
     updatedAt: "2026-03-01T00:00:00.000Z",
   }], 3, resolvePulledRow);
-  await resolveDexieScheduleReview(
+
+  // Attempting to resolve against the stale revision 2 shown earlier must be rejected.
+  const stale = await resolveDexieScheduleReview(
     database,
     scope,
     scopedCourseKey(scope, id),
     "remote",
+    2,
   );
+  assert.deepEqual(stale, { resolved: false, reason: "stale-review" });
+  assert.equal((await database.schedule_scoped_courses.get(scopedCourseKey(scope, id)))?.course.title, "Local");
+  assert.equal((await database.schedule_conflicts.get(scopedCourseKey(scope, id)))?.serverRevision, 3);
+
+  // Re-resolving against the refreshed revision 3 succeeds cleanly.
+  const fresh = await resolveDexieScheduleReview(
+    database,
+    scope,
+    scopedCourseKey(scope, id),
+    "remote",
+    3,
+  );
+  assert.deepEqual(fresh, { resolved: true });
   const row = await database.schedule_scoped_courses.get(scopedCourseKey(scope, id));
   assert.equal(row?.course.title, "Remote V3");
   assert.equal(row?.serverRevision, 3);
   assert.equal(await store.cursorFor(scope), 3);
   assert.equal(await database.schedule_outbox.where("scope").equals(scope).count(), 0);
+
+  // Attempting to resolve after the review is gone also returns stale-review.
+  const missing = await resolveDexieScheduleReview(
+    database,
+    scope,
+    scopedCourseKey(scope, id),
+    "remote",
+    3,
+  );
+  assert.deepEqual(missing, { resolved: false, reason: "stale-review" });
   await database.delete();
 });
 
@@ -292,6 +328,7 @@ test("poison pull cannot replace an existing valid conflict snapshot", async () 
       scope,
       scopedCourseKey(scope, id),
       "remote",
+      2,
     );
     const selected = await database.schedule_scoped_courses.get(scopedCourseKey(scope, id));
     assert.equal(selected?.id, id);
@@ -324,6 +361,7 @@ test("review resolution permits the 200th active course but atomically rejects t
       scope,
       scopedCourseKey(scope, id),
       "remote",
+      4,
     );
     if (existingCount === 199) {
       await resolution;
@@ -348,9 +386,9 @@ test("review resolution permits the 200th active course but atomically rejects t
   }
 });
 
-test("push conflict with remote undefined records remoteDeleted: true and is resolvable", async () => {
+test("push conflict without confirmed cloud record never fabricates remoteDeleted or drops outbox", async () => {
   const database = new VSUDatabase();
-  const local = course("Local edit on deleted remote");
+  const local = course("Local edit preserved");
   const mutation = {
     scope,
     courseId: id,
@@ -375,13 +413,67 @@ test("push conflict with remote undefined records remoteDeleted: true and is res
     remote: undefined,
   });
 
+  // No conflict row should be fabricated, local course and outbox stay intact.
+  assert.equal(await database.schedule_conflicts.get(scopedCourseKey(scope, id)), undefined);
+  assert.equal(await database.schedule_outbox.where("scope").equals(scope).count(), 1);
+  assert.equal(
+    (await database.schedule_scoped_courses.get(scopedCourseKey(scope, id)))?.course.title,
+    "Local edit preserved",
+  );
+  await database.delete();
+});
+
+test("push conflict with confirmed server tombstone records remoteDeleted: true and is resolvable", async () => {
+  const database = new VSUDatabase();
+  const local = course("Local edit on deleted remote");
+  const mutation = {
+    scope,
+    courseId: id,
+    mutationId,
+    expectedRevision: 4,
+    operation: "upsert" as const,
+    course: local,
+    createdAt: "2026-01-01T00:00:00.000Z",
+  };
+  await database.schedule_scoped_courses.put({
+    key: scopedCourseKey(scope, id),
+    scope,
+    id,
+    course: local,
+    serverRevision: 4,
+  });
+  await database.schedule_outbox.add(mutation);
+  const store = createDexieScheduleSyncLocalStore(database);
+  await store.recordPushConflict(scope, mutation, {
+    kind: "conflict",
+    courseId: id,
+    remote: {
+      id,
+      payload: null,
+      revision: 5,
+      serverVersion: 5,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-02T00:00:00.000Z",
+      deletedAt: "2026-01-02T00:00:00.000Z",
+    },
+  });
+
   const stored = await database.schedule_conflicts.get(scopedCourseKey(scope, id));
   assert.equal(stored?.remote, undefined);
   assert.equal(stored?.remoteDeleted, true);
+  assert.equal(stored?.serverRevision, 5);
   assert.equal(stored?.local?.title, "Local edit on deleted remote");
+  assert.equal(await database.schedule_outbox.where("scope").equals(scope).count(), 0);
 
-  // Resolving as "remote" honors the cloud deletion without throwing
-  await resolveDexieScheduleReview(database, scope, scopedCourseKey(scope, id), "remote");
+  // Resolving as "remote" with matching expectedServerRevision honors the cloud deletion
+  const resolution = await resolveDexieScheduleReview(
+    database,
+    scope,
+    scopedCourseKey(scope, id),
+    "remote",
+    5,
+  );
+  assert.deepEqual(resolution, { resolved: true });
   assert.equal(await database.schedule_scoped_courses.get(scopedCourseKey(scope, id)), undefined);
   assert.equal(await database.schedule_conflicts.count(), 0);
   await database.delete();
@@ -437,10 +529,18 @@ test("local deletion vs remote edit records localDeleted, preserves it across pu
   assert.equal(storedAfterPull?.serverRevision, 6);
 
   // Resolving as "local" deletes courseKey and queues a rebased delete mutation
-  await resolveDexieScheduleReview(database, scope, scopedCourseKey(scope, id), "local", {
-    mutationId: () => "66666666-6666-4666-8666-666666666666",
-    now: () => new Date("2026-02-05T00:00:00.000Z"),
-  });
+  const resolution = await resolveDexieScheduleReview(
+    database,
+    scope,
+    scopedCourseKey(scope, id),
+    "local",
+    6,
+    {
+      mutationId: () => "66666666-6666-4666-8666-666666666666",
+      now: () => new Date("2026-02-05T00:00:00.000Z"),
+    },
+  );
+  assert.deepEqual(resolution, { resolved: true });
 
   assert.equal(await database.schedule_conflicts.count(), 0);
   assert.equal(await database.schedule_scoped_courses.get(scopedCourseKey(scope, id)), undefined);

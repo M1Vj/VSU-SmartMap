@@ -26,14 +26,22 @@ export async function GET(request: NextRequest) {
   const incidentId = searchParams.get("incidentId") ?? searchParams.get("id");
 
   if (format === "csv") {
-    const csv = await exportBugIncidentsCsv();
-    return new NextResponse(csv, {
-      headers: {
-        ...PRIVATE_NO_STORE_HEADERS,
-        "content-type": "text/csv; charset=utf-8",
-        "content-disposition": `attachment; filename="smartmap-bug-incidents.csv"`,
-      },
-    });
+    try {
+      const { csv, truncated } = await exportBugIncidentsCsv();
+      return new NextResponse(csv, {
+        headers: {
+          ...PRIVATE_NO_STORE_HEADERS,
+          "content-type": "text/csv; charset=utf-8",
+          "content-disposition": `attachment; filename="smartmap-bug-incidents.csv"`,
+          ...(truncated ? { "x-export-truncated": "true" } : {}),
+        },
+      });
+    } catch {
+      return NextResponse.json(
+        { error: "Failed to export incident logs." },
+        { status: 500, headers: PRIVATE_NO_STORE_HEADERS },
+      );
+    }
   }
 
   if (!incidentId) {
@@ -50,7 +58,15 @@ export async function GET(request: NextRequest) {
     );
   }
 
-  const exported = await buildBugIncidentExport(incidentId);
+  let exported: Awaited<ReturnType<typeof buildBugIncidentExport>>;
+  try {
+    exported = await buildBugIncidentExport(incidentId);
+  } catch {
+    return NextResponse.json(
+      { error: "Failed to export incident." },
+      { status: 500, headers: PRIVATE_NO_STORE_HEADERS },
+    );
+  }
   if (!exported) {
     return NextResponse.json(
       { error: "Incident not found." },

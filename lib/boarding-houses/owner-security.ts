@@ -78,10 +78,18 @@ export function normalizeVerificationDocumentFilename(
 }
 
 export type ExistingOfferingSnapshot = {
+  readonly id?: string | null;
   readonly label: string;
   readonly image_path: string | null;
   readonly has_aircon?: boolean | null;
   readonly private_bathroom?: boolean | null;
+};
+
+export type NextOfferingReviewInput = Pick<
+  OwnerOfferingInput,
+  "label" | "image" | "imagePath"
+> & {
+  readonly id?: string | null;
 };
 
 export type ListingReviewCheckInput = {
@@ -101,7 +109,7 @@ export type ListingReviewCheckInput = {
     readonly longitude: number;
     readonly description: string;
     readonly safetyFeatures: readonly string[];
-    readonly offerings: readonly Pick<OwnerOfferingInput, "label" | "image" | "imagePath">[];
+    readonly offerings: readonly NextOfferingReviewInput[];
   };
   readonly galleryPhotosAdded: number;
   readonly galleryPhotosRemoved: number;
@@ -117,9 +125,57 @@ function sameSortedStrings(a: readonly string[], b: readonly string[]): boolean 
 }
 
 /**
+ * Compares each offering's `(id, label, image_path)` as a bound tuple (or
+ * `(label, image_path)` when the caller omits offering IDs) so swapping labels
+ * or images between offerings on a live listing cannot bypass admin re-review.
+ */
+export function haveOfferingsSubstantivelyChanged(input: {
+  readonly oldOfferings: readonly ExistingOfferingSnapshot[];
+  readonly nextOfferings: readonly NextOfferingReviewInput[];
+  readonly offeringImagesUploaded: number;
+}): boolean {
+  const hasNewOfferingImages =
+    input.offeringImagesUploaded > 0 ||
+    input.nextOfferings.some((offering) => offering.image.t === "new");
+  if (hasNewOfferingImages) return true;
+
+  if (input.oldOfferings.length !== input.nextOfferings.length) return true;
+
+  const bindById = input.nextOfferings.some(
+    (offering) => typeof offering.id === "string" && offering.id.length > 0,
+  );
+
+  const oldTuples = input.oldOfferings.map((offering) => {
+    const label = offering.label.trim();
+    const imagePath =
+      typeof offering.image_path === "string" && offering.image_path.length > 0
+        ? offering.image_path
+        : "";
+    return bindById
+      ? `${offering.id ?? ""}\0${label}\0${imagePath}`
+      : `${label}\0${imagePath}`;
+  });
+
+  const nextTuples = input.nextOfferings.map((offering) => {
+    const label = offering.label.trim();
+    const imagePath =
+      offering.image.t === "keep" &&
+      typeof offering.imagePath === "string" &&
+      offering.imagePath.length > 0
+        ? offering.imagePath
+        : "";
+    return bindById
+      ? `${offering.id ?? ""}\0${label}\0${imagePath}`
+      : `${label}\0${imagePath}`;
+  });
+
+  return !sameSortedStrings(oldTuples, nextTuples);
+}
+
+/**
  * Determines whether an owner edit to a listing requires admin re-review.
  * Covers identity, location, description, safety features, gallery photo changes,
- * room offering label changes, and room offering photo additions/removals/swaps.
+ * and bound offering `(id, label, image_path)` tuple changes.
  */
 export function computeListingRequiresReview(input: ListingReviewCheckInput): boolean {
   if (!input.isLive) return false;
@@ -135,30 +191,13 @@ export function computeListingRequiresReview(input: ListingReviewCheckInput): bo
   const galleryPhotosChanged =
     input.galleryPhotosAdded > 0 || input.galleryPhotosRemoved > 0;
 
-  const oldLabels = input.oldOfferings.map((offering) => offering.label.trim());
-  const nextLabels = input.next.offerings.map((offering) => offering.label.trim());
-  const offeringLabelsChanged = !sameSortedStrings(oldLabels, nextLabels);
+  const offeringsChanged = haveOfferingsSubstantivelyChanged({
+    oldOfferings: input.oldOfferings,
+    nextOfferings: input.next.offerings,
+    offeringImagesUploaded: input.offeringImagesUploaded,
+  });
 
-  const oldOfferingImagePaths = input.oldOfferings
-    .map((offering) => offering.image_path)
-    .filter((path): path is string => typeof path === "string" && path.length > 0);
-  const keptOfferingImagePaths = input.next.offerings
-    .filter((offering) => offering.image.t === "keep")
-    .map((offering) => offering.imagePath)
-    .filter((path): path is string => typeof path === "string" && path.length > 0);
-  const hasNewOfferingImages =
-    input.offeringImagesUploaded > 0 ||
-    input.next.offerings.some((offering) => offering.image.t === "new");
-  const offeringImagesChanged =
-    hasNewOfferingImages ||
-    !sameSortedStrings(oldOfferingImagePaths, keptOfferingImagePaths);
-
-  return (
-    substantiveChanged ||
-    galleryPhotosChanged ||
-    offeringLabelsChanged ||
-    offeringImagesChanged
-  );
+  return substantiveChanged || galleryPhotosChanged || offeringsChanged;
 }
 
 /**

@@ -18,6 +18,26 @@ type StorageLike = Pick<Storage, "getItem" | "setItem"> & {
   removeItem?: Storage["removeItem"];
 };
 
+type TrackedChatMessage = ChatMessage & {
+  isStreaming?: boolean;
+  isAborted?: boolean;
+};
+
+type TrackedChatState = Omit<ChatState, "messages"> & {
+  messages: TrackedChatMessage[];
+};
+
+function isPersistableMessage(message: TrackedChatMessage): boolean {
+  return !message.isStreaming && !message.isAborted;
+}
+
+function stripTransientFlags(message: TrackedChatMessage): TrackedChatMessage {
+  const { isStreaming: _streaming, isAborted: _aborted, ...clean } = message;
+  void _streaming;
+  void _aborted;
+  return clean;
+}
+
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -136,11 +156,11 @@ export function extractSseDataPayload(block: string): string | null {
   return payloadRaw;
 }
 
-function applyTruncation(messages: ChatMessage[]) {
-  return truncateHistory(messages).messages;
+function applyTruncation(messages: TrackedChatMessage[]): TrackedChatMessage[] {
+  return truncateHistory(messages).messages as TrackedChatMessage[];
 }
 
-function loadMessagesFromStorage(): ChatMessage[] {
+function loadMessagesFromStorage(): TrackedChatMessage[] {
   const storage = getSafeLocalStorage();
   if (!storage) return [];
   try {
@@ -148,20 +168,25 @@ function loadMessagesFromStorage(): ChatMessage[] {
     if (!stored) return [];
     const parsed = JSON.parse(stored);
     if (!Array.isArray(parsed)) return [];
-    return parsed.map((msg: ChatMessage) => ({
-      ...msg,
-      timestamp: new Date(msg.timestamp),
-    }));
+    return (parsed as TrackedChatMessage[])
+      .filter((msg) => msg && isPersistableMessage(msg))
+      .map((msg) => ({
+        ...stripTransientFlags(msg),
+        timestamp: new Date(msg.timestamp),
+      }));
   } catch {
     return [];
   }
 }
 
-function saveMessagesToStorage(messages: ChatMessage[]) {
+function saveMessagesToStorage(messages: TrackedChatMessage[]) {
   const storage = getSafeLocalStorage();
   if (!storage) return;
   try {
-    storage.setItem(CHAT_STORAGE_KEY, JSON.stringify(messages));
+    const persistable = messages
+      .filter(isPersistableMessage)
+      .map(stripTransientFlags);
+    storage.setItem(CHAT_STORAGE_KEY, JSON.stringify(persistable));
   } catch (error) {
     if (error instanceof DOMException && error.name === "QuotaExceededError") {
       console.warn("Chat history storage quota exceeded");
@@ -184,7 +209,7 @@ interface UseChatOptions {
 }
 
 export function useChat({ streaming = true }: UseChatOptions = {}) {
-  const [state, setState] = useState<ChatState>({
+  const [state, setState] = useState<TrackedChatState>({
     messages: [],
     isLoading: false,
     error: null,
@@ -222,14 +247,15 @@ export function useChat({ streaming = true }: UseChatOptions = {}) {
   const executeRequest = useCallback(
     async (
       content: string,
-      baseMessages: ChatMessage[],
-      userMessage: ChatMessage,
+      baseMessages: TrackedChatMessage[],
+      userMessage: TrackedChatMessage,
       requestId: number,
       controller: AbortController,
     ) => {
       const assistantId = createMessageId();
-      const messagesWithUser = applyTruncation([...baseMessages, userMessage]);
-      const contextPayload = prepareChatContextPayload(baseMessages);
+      const eligibleBaseMessages = baseMessages.filter(isPersistableMessage);
+      const messagesWithUser = applyTruncation([...eligibleBaseMessages, userMessage]);
+      const contextPayload = prepareChatContextPayload(eligibleBaseMessages);
 
       const isCurrentRequest = () => requestIdRef.current === requestId;
 
@@ -250,13 +276,14 @@ export function useChat({ streaming = true }: UseChatOptions = {}) {
               role: "assistant",
               content: "",
               timestamp: new Date(),
+              isStreaming: true,
             },
           ]),
         }));
       };
 
       const updateAssistantMessage = (
-        updater: (message: ChatMessage) => ChatMessage
+        updater: (message: TrackedChatMessage) => TrackedChatMessage
       ) => {
         if (!isCurrentRequest()) return;
         setState((prev) => ({
@@ -366,7 +393,7 @@ export function useChat({ streaming = true }: UseChatOptions = {}) {
               feedbackCredentials = readFeedbackCredentials(payload);
 
               updateAssistantMessage((message) => ({
-                ...message,
+                ...stripTransientFlags(message),
                 content: finalContent,
                 facilities,
                 events,
@@ -386,6 +413,11 @@ export function useChat({ streaming = true }: UseChatOptions = {}) {
               throw new Error(message);
             }
           };
+
+          const cancelReaderOnAbort = () => {
+            void reader.cancel().catch(() => {});
+          };
+          controller.signal.addEventListener("abort", cancelReaderOnAbort, { once: true });
 
           try {
             while (!receivedFinal) {
@@ -414,6 +446,7 @@ export function useChat({ streaming = true }: UseChatOptions = {}) {
               }
             }
           } finally {
+            controller.signal.removeEventListener("abort", cancelReaderOnAbort);
             reader.releaseLock();
           }
 
@@ -421,7 +454,11 @@ export function useChat({ streaming = true }: UseChatOptions = {}) {
             setState((prev) => ({
               ...prev,
               messages: prev.messages.filter(
-                (message) => !(message.id === assistantId && !message.content.trim()),
+                (message) =>
+                  !(
+                    message.id === assistantId &&
+                    (message.isStreaming || !message.content.trim())
+                  ),
               ),
             }));
             return false;
@@ -437,7 +474,7 @@ export function useChat({ streaming = true }: UseChatOptions = {}) {
             messages: prev.messages.map((message) =>
               message.id === assistantId
                 ? {
-                    ...message,
+                    ...stripTransientFlags(message),
                     content: resolvedFinalContent,
                     facilities,
                     events,
@@ -498,7 +535,11 @@ export function useChat({ streaming = true }: UseChatOptions = {}) {
           setState((prev) => ({
             ...prev,
             messages: prev.messages.filter(
-              (message) => !(message.id === assistantId && !message.content.trim()),
+              (message) =>
+                !(
+                  message.id === assistantId &&
+                  (message.isStreaming || !message.content.trim())
+                ),
             ),
             ...(isCurrent ? { isLoading: false } : {}),
           }));
@@ -563,7 +604,12 @@ export function useChat({ streaming = true }: UseChatOptions = {}) {
       ...prev,
       isLoading: false,
       messages: prev.messages.filter(
-        (message) => !(message.role === "assistant" && !message.content.trim() && !message.isError),
+        (message) =>
+          !(
+            message.role === "assistant" &&
+            !message.isError &&
+            (message.isStreaming || !message.content.trim())
+          ),
       ),
     }));
   }, []);
@@ -594,6 +640,7 @@ export function useChat({ streaming = true }: UseChatOptions = {}) {
     const cleanedMessages = state.messages.filter(
       (msg) =>
         !(msg.role === "assistant" && msg.isError) &&
+        isPersistableMessage(msg) &&
         msg.id !== lastUserMessage.id,
     );
 

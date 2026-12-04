@@ -19,6 +19,10 @@ const GENERIC_SYNC_SETUP_ERROR =
   "Private schedule sync could not start. Select Sync now to retry.";
 const GENERIC_REVIEW_ERROR =
   "This schedule review could not be completed. Try again.";
+const STALE_REVIEW_NOTICE =
+  "This schedule conflict was updated by a newer cloud sync. Review the updated version before choosing.";
+const QUOTA_EXCEEDED_SYNC_ERROR =
+  "Cloud schedule course limit reached. Your local changes were kept — remove a course and select Sync now to retry.";
 
 export function useScheduleSync(input: {
   enabled: boolean;
@@ -33,6 +37,7 @@ export function useScheduleSync(input: {
   const [review, setReview] = useState<StoredScheduleConflict>();
   const [reviewBusy, setReviewBusy] = useState(false);
   const [reviewError, setReviewError] = useState("");
+  const [syncError, setSyncError] = useState("");
   const [initializationError, setInitializationError] = useState("");
   const [initializationRetry, setInitializationRetry] = useState(0);
   const runtime = useRef<ScheduleSyncRuntimeController | undefined>(undefined);
@@ -68,6 +73,7 @@ export function useScheduleSync(input: {
     setReview(undefined);
     setReviewBusy(false);
     setReviewError("");
+    setSyncError("");
     setInitializationError("");
     let alive = true;
     const generation = ++generationRef.current;
@@ -132,6 +138,7 @@ export function useScheduleSync(input: {
           !accountId
         ) return;
         if (result.kind === "synced" || result.kind === "pending") {
+          setSyncError("");
           const now = new Date().toISOString();
           dispatch({
             type: "PULL_APPLIED",
@@ -147,6 +154,7 @@ export function useScheduleSync(input: {
             lastError: undefined,
           });
         } else if (result.kind === "needs-review") {
+          setSyncError("");
           setQuarantined(result.quarantined);
           dispatch({
             type: "CONFLICT",
@@ -157,6 +165,7 @@ export function useScheduleSync(input: {
             conflicts: result.conflicts + result.quarantined,
           });
         } else if (result.kind === "auth-required") {
+          setSyncError("");
           dispatch({
             type: "AUTH_EXPIRED",
             accountId,
@@ -164,7 +173,18 @@ export function useScheduleSync(input: {
             runToken: result.runToken,
             pending: result.pending,
           });
+        } else if (result.kind === "quota-exceeded") {
+          setSyncError(QUOTA_EXCEEDED_SYNC_ERROR);
+          dispatch({
+            type: "FAILED",
+            accountId,
+            generation,
+            runToken: result.runToken,
+            pending: result.pending,
+          });
+          void db.schedule_sync_state.update(input.scope, { lastError: "sync-failed" });
         } else if (result.kind === "failed") {
+          setSyncError("");
           dispatch({
             type: "FAILED",
             accountId,
@@ -309,22 +329,31 @@ export function useScheduleSync(input: {
   }, []);
   const resolveReview = useCallback(async (
     choice: "local" | "remote" | "discard-quarantine",
-  ) => {
-    if (!review || review.scope !== input.scope) return;
+    expectedServerRevision?: number,
+  ): Promise<"resolved" | "stale-review" | "error" | "skipped"> => {
+    if (!review || review.scope !== input.scope) return "skipped";
+    const targetRevision = expectedServerRevision ?? review.serverRevision;
     const generation = reviewGeneration.current;
     const scope = input.scope;
     if (
       generationRef.current !== generation ||
       scopeRef.current !== scope
-    ) return;
+    ) return "skipped";
     setReviewBusy(true);
     setReviewError("");
     try {
-      await resolveDexieScheduleReview(db, scope, review.key, choice);
+      const outcome = await resolveDexieScheduleReview(
+        db,
+        scope,
+        review.key,
+        choice,
+        targetRevision,
+      );
       if (
         generationRef.current !== generation ||
         scopeRef.current !== scope
-      ) return;
+      ) return "skipped";
+      const isStale = outcome.resolved === false && outcome.reason === "stale-review";
       try {
         const [remainingRows, pending] = await Promise.all([
           db.schedule_conflicts.where("scope").equals(scope).sortBy("key"),
@@ -333,7 +362,7 @@ export function useScheduleSync(input: {
         if (
           generationRef.current !== generation ||
           scopeRef.current !== scope
-        ) return;
+        ) return "skipped";
         const remainingQuarantined = remainingRows.filter(
           (row) => row.reviewKind === "quarantine",
         ).length;
@@ -349,6 +378,12 @@ export function useScheduleSync(input: {
             conflicts: remainingRows.length,
           });
         }
+        if (isStale) {
+          const refreshedSame = remainingRows.find((row) => row.key === review.key);
+          setReview(refreshedSame ?? remainingRows[0]);
+          setReviewError(STALE_REVIEW_NOTICE);
+          return "stale-review";
+        }
         setReview(remainingRows[0]);
       } catch {
         if (
@@ -356,14 +391,18 @@ export function useScheduleSync(input: {
           scopeRef.current === scope
         ) {
           setReview(undefined);
+          if (isStale) setReviewError(STALE_REVIEW_NOTICE);
         }
+        if (isStale) return "stale-review";
       }
       runtime.current?.requestSync();
+      return "resolved";
     } catch {
       if (
         generationRef.current === generation &&
         scopeRef.current === scope
       ) setReviewError(GENERIC_REVIEW_ERROR);
+      return "error";
     } finally {
       if (
         generationRef.current === generation &&
@@ -372,8 +411,14 @@ export function useScheduleSync(input: {
     }
   }, [input.scope, review]);
 
+  const baseStatus = scheduleSyncStatus(state);
+  const status =
+    baseStatus.kind === "error" && syncError
+      ? { ...baseStatus, message: syncError }
+      : baseStatus;
+
   return {
-    status: scheduleSyncStatus(state),
+    status,
     pending: state.pending,
     conflicts: Math.max(0, state.conflicts - quarantined),
     quarantined,
@@ -385,6 +430,6 @@ export function useScheduleSync(input: {
     openReview,
     closeReview,
     resolveReview,
-    error: reviewError || initializationError,
+    error: reviewError || syncError || initializationError,
   };
 }

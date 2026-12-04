@@ -209,7 +209,9 @@ export async function submitOwnerApplication(formData: FormData): Promise<Action
     const { error: deleteError } = await serviceClient
       .from("owner_applications")
       .delete()
-      .eq("id", application.id);
+      .eq("id", application.id)
+      .eq("user_id", session.user.id)
+      .eq("status", "pending");
     if (deleteError) {
       console.error("submitOwnerApplication row rollback failed", deleteError);
     }
@@ -655,142 +657,112 @@ export async function updateOwnerListing(
     offeringImagesUploaded: offeringBuild.uploadedPaths.length,
   });
 
-  const statusFields = requiresReview
-    ? { status: "pending_review" as const, submitted_at: new Date().toISOString() }
-    : {};
+  const listingPatch = {
+    name: parsed.data.name,
+    description: parsed.data.description,
+    address_line: parsed.data.addressLine,
+    latitude: parsed.data.latitude,
+    longitude: parsed.data.longitude,
+    contact_phone: parsed.data.contactPhone,
+    contact_facebook: parsed.data.contactFacebook,
+    contact_email: parsed.data.contactEmail,
+    price_min: aggregates.priceMin,
+    price_max: aggregates.priceMax,
+    available_slots: aggregates.availableSlots,
+    thumbnail_url: photoPlan.thumbnailPath,
+    room_types: aggregates.roomTypes,
+    occupancy_policies: parsed.data.occupancyPolicies,
+    wifi: parsed.data.wifi,
+    cooking_allowed: parsed.data.cookingAllowed,
+    furnished: parsed.data.furnished,
+    water_included: parsed.data.waterIncluded,
+    electricity_included: parsed.data.electricityIncluded,
+    private_bathroom: amenityFlags.privateBathroom,
+    advance_months: parsed.data.advanceMonths,
+    deposit_months: parsed.data.depositMonths,
+    air_conditioning: amenityFlags.airConditioning,
+    laundry_area: parsed.data.laundryArea,
+    drying_area: parsed.data.dryingArea,
+    parking: parsed.data.parking,
+    study_area: parsed.data.studyArea,
+    safety_features: parsed.data.safetyFeatures,
+    appliance_fee: parsed.data.applianceFee,
+    mobile_carriers: parsed.data.mobileCarriers,
+    has_curfew: parsed.data.hasCurfew,
+    curfew_time: parsed.data.curfewTime,
+    allows_visitors: parsed.data.allowsVisitors,
+    allows_pets: parsed.data.allowsPets,
+    smoking_allowed: parsed.data.smokingAllowed,
+    walking_minutes_to_campus_gate: parsed.data.walkingMinutesToCampusGate,
+  };
 
-  const priceChanged =
-    aggregates.priceMin !== current.price_min ||
-    aggregates.priceMax !== current.price_max;
+  const photosPayload = buildAtomicPhotosPayload(parsed.data.name, photoPlan);
+  const moderationEventType = requiresReview
+    ? "owner_resubmitted_for_review"
+    : "owner_edited";
 
-  const { error: updateError } = await serviceClient
-    .from("boarding_house_listings")
-    .update({
-      name: parsed.data.name,
-      description: parsed.data.description,
-      address_line: parsed.data.addressLine,
-      latitude: parsed.data.latitude,
-      longitude: parsed.data.longitude,
-      contact_phone: parsed.data.contactPhone,
-      contact_facebook: parsed.data.contactFacebook,
-      contact_email: parsed.data.contactEmail,
-      price_min: aggregates.priceMin,
-      price_max: aggregates.priceMax,
-      ...(priceChanged ? { price_changed_at: new Date().toISOString() } : {}),
-      available_slots: aggregates.availableSlots,
-      thumbnail_url: photoPlan.thumbnailPath,
-      room_types: aggregates.roomTypes,
-      occupancy_policies: parsed.data.occupancyPolicies,
-      wifi: parsed.data.wifi,
-      cooking_allowed: parsed.data.cookingAllowed,
-      furnished: parsed.data.furnished,
-      water_included: parsed.data.waterIncluded,
-      electricity_included: parsed.data.electricityIncluded,
-      private_bathroom: amenityFlags.privateBathroom,
-      advance_months: parsed.data.advanceMonths,
-      deposit_months: parsed.data.depositMonths,
-      air_conditioning: amenityFlags.airConditioning,
-      laundry_area: parsed.data.laundryArea,
-      drying_area: parsed.data.dryingArea,
-      parking: parsed.data.parking,
-      study_area: parsed.data.studyArea,
-      safety_features: parsed.data.safetyFeatures,
-      appliance_fee: parsed.data.applianceFee,
-      mobile_carriers: parsed.data.mobileCarriers,
-      has_curfew: parsed.data.hasCurfew,
-      curfew_time: parsed.data.curfewTime,
-      allows_visitors: parsed.data.allowsVisitors,
-      allows_pets: parsed.data.allowsPets,
-      smoking_allowed: parsed.data.smokingAllowed,
-      walking_minutes_to_campus_gate: parsed.data.walkingMinutesToCampusGate,
-      ...statusFields,
-    })
-    .eq("id", current.id);
-
-  if (updateError) {
-    console.error("updateOwnerListing update failed", updateError);
-    await cleanupAllUploadedPaths();
-    return { error: GENERIC_SAVE_ERROR };
-  }
-
-  // Replace the full offering set: insert the new rows before deleting the old
-  // ones so a mid-sequence failure never leaves the listing with zero offerings.
-  const { data: insertedOfferings, error: offeringInsertError } = await serviceClient
-    .from("boarding_house_offerings")
-    .insert(offeringBuild.rows)
-    .select("id");
-  if (offeringInsertError) {
-    console.error("updateOwnerListing offering insert failed", offeringInsertError);
-    await cleanupAllUploadedPaths();
-    return { error: GENERIC_SAVE_ERROR };
-  }
-  const oldOfferingIds = oldOfferings.map((row) => row.id);
-  if (oldOfferingIds.length > 0) {
-    const { error: offeringDeleteError } = await serviceClient
-      .from("boarding_house_offerings")
-      .delete()
-      .in("id", oldOfferingIds);
-    if (offeringDeleteError) {
-      console.error("updateOwnerListing offering delete failed", offeringDeleteError);
-      const insertedOfferingIds = (insertedOfferings ?? []).map((row) => row.id);
-      if (insertedOfferingIds.length > 0) {
-        const { error: rollbackError } = await serviceClient
-          .from("boarding_house_offerings")
-          .delete()
-          .in("id", insertedOfferingIds);
-        if (rollbackError) {
-          console.error("updateOwnerListing offering rollback failed", rollbackError);
-        }
-      }
-      await cleanupAllUploadedPaths();
-      return { error: GENERIC_SAVE_ERROR };
-    }
-  }
-
-  // Phase 2: commit gallery photo DB deletes/updates/inserts and remove old deleted
-  // gallery objects only after listing status transition and offering replacement succeeded.
-  const photoCommitResult = await commitListingPhotoSync(
-    serviceClient,
-    current.id,
-    parsed.data.name,
-    photoPlan,
+  const { error: rpcError } = await serviceClient.rpc(
+    "update_owner_listing_atomic",
+    {
+      p_listing_id: current.id,
+      p_owner_id: current.owner_id,
+      p_actor_id: owner.user.id,
+      p_expected_status: current.status,
+      p_expected_updated_at: current.updated_at,
+      p_requires_review: requiresReview,
+      p_listing_patch: listingPatch,
+      p_offerings: offeringBuild.rows,
+      p_photos: photosPayload,
+      p_moderation_event_type: moderationEventType,
+    },
   );
-  if ("error" in photoCommitResult) {
-    return { error: photoCommitResult.error };
+
+  if (rpcError) {
+    console.error("updateOwnerListing atomic RPC failed", rpcError);
+    await cleanupAllUploadedPaths();
+    if (rpcError.message?.includes("listing_suspended")) {
+      return {
+        error:
+          "This listing was suspended by an admin and cannot be edited. Please resolve the issue with the administrators first.",
+      };
+    }
+    if (rpcError.message?.includes("listing_conflict")) {
+      return {
+        error: "This listing was updated elsewhere. Please refresh and try again.",
+      };
+    }
+    return { error: GENERIC_SAVE_ERROR };
   }
 
-  // Remove room-image objects the previous offering set referenced but the new
-  // set no longer does; kept paths stay because they appear in nextImagePaths.
+  // Only after the atomic Postgres transaction commits, remove replaced/deleted
+  // gallery and room-offering objects from Storage.
+  const removedGalleryPaths = photoPlan.removedPhotos.map(
+    (photo) => photo.storage_path,
+  );
   const nextImagePaths = new Set(
     offeringBuild.rows
       .map((row) => row.image_path)
       .filter((path): path is string => typeof path === "string" && path.length > 0),
   );
-  const orphanImagePaths = oldOfferings
+  const orphanOfferingImagePaths = oldOfferings
     .map((row) => row.image_path)
     .filter(
       (path): path is string =>
         typeof path === "string" && path.length > 0 && !nextImagePaths.has(path),
     );
-  if (orphanImagePaths.length > 0) {
-    const { error: orphanRemoveError } = await serviceClient.storage
+  const pathsToDeleteAfterCommit = Array.from(
+    new Set([...removedGalleryPaths, ...orphanOfferingImagePaths]),
+  );
+  if (pathsToDeleteAfterCommit.length > 0) {
+    const { error: storageCleanupError } = await serviceClient.storage
       .from(PHOTO_BUCKET)
-      .remove(orphanImagePaths);
-    if (orphanRemoveError) {
-      console.error("updateOwnerListing room image cleanup failed", orphanRemoveError);
+      .remove(pathsToDeleteAfterCommit);
+    if (storageCleanupError) {
+      console.error(
+        "updateOwnerListing post-commit storage cleanup failed",
+        storageCleanupError,
+      );
     }
-  }
-
-  const { error: moderationEventError } = await serviceClient
-    .from("boarding_house_moderation_events")
-    .insert({
-      listing_id: current.id,
-      actor_id: owner.user.id,
-      event_type: requiresReview ? "owner_resubmitted_for_review" : "owner_edited",
-      note: null,
-    });
-  if (moderationEventError) {
-    console.error("updateOwnerListing moderation event insert failed", moderationEventError);
   }
 
   if (requiresReview) {
@@ -889,6 +861,7 @@ async function uploadVerificationDocument({
 
 type OwnedListing = {
   id: string;
+  owner_id: string;
   slug: string;
   name: string;
   description: string | null;
@@ -902,6 +875,7 @@ type OwnedListing = {
   safety_features: string[] | null;
   air_conditioning: boolean | null;
   private_bathroom: boolean | null;
+  updated_at: string;
 };
 
 async function loadOwnedListing(
@@ -925,7 +899,7 @@ async function loadOwnedListing(
   const { data: listing, error: listingError } = await serviceClient
     .from("boarding_house_listings")
     .select(
-      "id, slug, name, description, address_line, latitude, longitude, status, verification_status, price_min, price_max, safety_features, air_conditioning, private_bathroom, owner_id",
+      "id, slug, name, description, address_line, latitude, longitude, status, verification_status, price_min, price_max, safety_features, air_conditioning, private_bathroom, owner_id, updated_at",
     )
     .eq("id", listingId)
     .maybeSingle();
@@ -1086,6 +1060,47 @@ async function prepareListingPhotoSync(
     manifest,
     currentById,
     removedPhotos,
+  };
+}
+
+function buildAtomicPhotosPayload(
+  listingName: string,
+  plan: PreparedListingPhotoSync,
+) {
+  const deleteIds = plan.removedPhotos.map((photo) => photo.id);
+  const updates: Array<{ id: string; sort_order: number }> = [];
+  const inserts: Array<{
+    storage_bucket: string;
+    storage_path: string;
+    public_url: string;
+    alt_text: string;
+    sort_order: number;
+  }> = [];
+
+  let newPointer = 0;
+  for (let index = 0; index < plan.manifest.length; index += 1) {
+    const entry = plan.manifest[index];
+    if (entry.t === "e") {
+      if (!plan.currentById.has(entry.id)) continue;
+      updates.push({ id: entry.id, sort_order: index });
+    } else {
+      const path = plan.uploadedPaths[newPointer];
+      newPointer += 1;
+      if (!path) continue;
+      inserts.push({
+        storage_bucket: PHOTO_BUCKET,
+        storage_path: path,
+        public_url: path,
+        alt_text: `${listingName} photo ${index + 1}`,
+        sort_order: index,
+      });
+    }
+  }
+
+  return {
+    delete_ids: deleteIds,
+    updates,
+    inserts,
   };
 }
 

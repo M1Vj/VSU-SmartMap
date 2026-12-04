@@ -52,6 +52,7 @@ import {
   getBoardingHouseBySlug,
 } from "@/lib/supabase/queries/boarding-houses";
 import { getAuthorizedSession } from "@/lib/auth/server";
+import { SITE_TITLE, SITE_URL } from "@/lib/seo";
 import { getSupabaseServiceRoleClient } from "@/lib/supabase/server-client";
 import { cn } from "@/lib/utils";
 
@@ -93,10 +94,40 @@ export async function generateMetadata({
   const blurb = listing.description
     ? listing.description.replace(/\s+/g, " ").trim().slice(0, 140)
     : `${price} near VSU.`;
+  const description = `${listing.addressLine}. ${blurb}`;
+  const canonicalUrl = `${SITE_URL}/boarding-houses/${encodeURIComponent(listing.slug)}`;
+
+  let imageUrl: string | undefined;
+  if (listing.thumbnailUrl && /^https:\/\//i.test(listing.thumbnailUrl)) {
+    try {
+      const parsed = new URL(listing.thumbnailUrl);
+      if (parsed.protocol === "https:") {
+        imageUrl = parsed.toString();
+      }
+    } catch {
+      imageUrl = undefined;
+    }
+  }
 
   return {
     title: listing.name,
-    description: `${listing.addressLine}. ${blurb}`,
+    description,
+    openGraph: {
+      type: "website",
+      siteName: SITE_TITLE,
+      title: listing.name,
+      description,
+      url: canonicalUrl,
+      ...(imageUrl
+        ? { images: [{ url: imageUrl, alt: listing.name }] }
+        : {}),
+    },
+    twitter: {
+      card: "summary_large_image",
+      title: listing.name,
+      description,
+      ...(imageUrl ? { images: [imageUrl] } : {}),
+    },
   };
 }
 

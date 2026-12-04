@@ -3,6 +3,15 @@ import { isIP } from "node:net";
 
 import { getSupabaseServiceRoleClient } from "@/lib/supabase/server-client";
 
+/**
+ * Vercel Edge Network trust contract:
+ * - In production on Vercel, the edge layer overwrites `x-vercel-forwarded-for`
+ *   with the verified client IP, so it is checked first and cannot be spoofed
+ *   by untrusted callers.
+ * - `x-forwarded-for` and `x-real-ip` are fallbacks for non-Vercel reverse
+ *   proxies and local development. Any alternative hosting proxy MUST strip or
+ *   overwrite client-supplied forwarding headers before reaching Next.js.
+ */
 const CLIENT_IP_HEADERS = [
   "x-vercel-forwarded-for",
   "x-forwarded-for",
@@ -79,6 +88,11 @@ function normalizeSubject(subject: string) {
   }
 }
 
+/**
+ * Extracts and canonicalizes the trusted client IP per the Vercel edge trust
+ * contract (`x-vercel-forwarded-for` prioritized over `x-forwarded-for` /
+ * `x-real-ip`). Fails closed (`null`) in production when no valid IP is present.
+ */
 export function getTrustedClientIp(
   requestHeaders: Pick<Headers, "get">,
 ): string | null {

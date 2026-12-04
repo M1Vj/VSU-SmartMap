@@ -7,6 +7,7 @@ export type ScheduleSyncErrorCategory =
   | "offline"
   | "auth"
   | "conflict"
+  | "quota-exceeded"
   | "unavailable"
   | "invalid-remote";
 
@@ -14,6 +15,8 @@ const ERROR_MESSAGES: Record<ScheduleSyncErrorCategory, string> = {
   offline: "Schedule sync is offline.",
   auth: "Schedule sync requires authentication.",
   conflict: "Schedule changes need review.",
+  "quota-exceeded":
+    "Cloud schedule course limit reached. Remove a course and try syncing again.",
   unavailable: "Schedule sync is unavailable.",
   "invalid-remote": "Schedule sync received invalid remote data.",
 };
@@ -180,17 +183,33 @@ function parseMutationResult(
   };
 }
 
+function isQuotaLimitError(code: string, message: string): boolean {
+  if (
+    message.includes("quota") ||
+    message.includes("course limit") ||
+    message.includes("limit_exceeded") ||
+    message.includes("schedule_course_limit_exceeded") ||
+    message.includes("limit exceeded")
+  ) {
+    return true;
+  }
+  return code === "P0001" && message.includes("limit");
+}
+
 function classify(error: unknown): ScheduleSyncError {
   const code = record(error) && typeof error.code === "string" ? error.code : "";
-  if (code === "42501" || code === "PGRST301" || code === "401") {
-    return new ScheduleSyncError("auth");
-  }
-  if (code === "409" || code === "23505" || code === "P0001") {
-    return new ScheduleSyncError("conflict");
-  }
   const message = record(error) && typeof error.message === "string"
     ? error.message.toLowerCase()
     : "";
+  if (code === "42501" || code === "PGRST301" || code === "401") {
+    return new ScheduleSyncError("auth");
+  }
+  if (isQuotaLimitError(code, message)) {
+    return new ScheduleSyncError("quota-exceeded");
+  }
+  if (code === "409" || code === "23505") {
+    return new ScheduleSyncError("conflict");
+  }
   if (
     (record(error) && error.name === "TypeError") ||
     message.includes("failed to fetch") ||

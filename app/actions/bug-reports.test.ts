@@ -211,6 +211,8 @@ test("rejects invalid inputs, malformed JSON, and forged admin/storage fields", 
     buildValidFormData({ userDetails: JSON.stringify({ mode: "teleport" }) }),
     buildValidFormData({ status: "CLOSED" }),
     buildValidFormData({ screenshot_url: "https://evil.example/a.webp" }),
+    buildValidFormData({ screenshot_object_path: "11111111-1111-4111-8111-111111111111/22222222-2222-4222-8222-222222222222.webp" }),
+    buildValidFormData({ screenshotObjectPath: "forged/path.webp" }),
     buildValidFormData({ screenshot: "not-a-file" }),
   ];
 
@@ -263,10 +265,11 @@ test("submits a valid text-only bug report and route metadata", async () => {
   assert.equal(insertedRows[0]?.payload.status, "OPEN");
   assert.equal(insertedRows[0]?.payload.severity, "MEDIUM");
   assert.equal(insertedRows[0]?.payload.screenshot_url, null);
+  assert.equal(insertedRows[0]?.payload.screenshot_object_path, null);
   assert.deepEqual(revalidatedPaths, ["/admin/bugs", "/admin"]);
 });
 
-test("normalizes valid uploaded screenshot to WebP under bug-reports/<uuid>/<uuid>.webp", async () => {
+test("normalizes valid uploaded screenshot to private bug-report-screenshots bucket as <uuid>/<uuid>.webp", async () => {
   const { submitBugReportAction } = await bugReportsModule;
   const pngFile = await createValidPngFile("capture.png");
 
@@ -278,11 +281,11 @@ test("normalizes valid uploaded screenshot to WebP under bug-reports/<uuid>/<uui
   assert.equal(uploadedObjects.length, 1);
 
   const uploaded = uploadedObjects[0]!;
-  assert.equal(uploaded.bucket, "smartmap-bucket");
+  assert.equal(uploaded.bucket, "bug-report-screenshots");
   assert.match(
     uploaded.path,
     new RegExp(
-      `^bug-reports/${result.data.id}/[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\\.webp$`,
+      `^${result.data.id}/[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\\.webp$`,
       "i",
     ),
   );
@@ -293,10 +296,8 @@ test("normalizes valid uploaded screenshot to WebP under bug-reports/<uuid>/<uui
   assert.equal(uploaded.body.subarray(8, 12).toString("ascii"), "WEBP");
 
   assert.equal(insertedRows.length, 1);
-  assert.equal(
-    insertedRows[0]?.payload.screenshot_url,
-    `https://project.supabase.co/storage/v1/object/public/smartmap-bucket/${uploaded.path}`,
-  );
+  assert.equal(insertedRows[0]?.payload.screenshot_url, null);
+  assert.equal(insertedRows[0]?.payload.screenshot_object_path, uploaded.path);
   assert.equal(quotaCalls[0]?.costBytes, pngFile.size);
 });
 
@@ -334,7 +335,7 @@ test("cleans up uploaded screenshot and returns generic error when DB insert fai
   assert.equal(uploadedObjects.length, 1);
   assert.equal(removedObjects.length, 1);
   assert.deepEqual(removedObjects[0], {
-    bucket: "smartmap-bucket",
+    bucket: "bug-report-screenshots",
     paths: [uploadedObjects[0]!.path],
   });
   assert.equal(revalidatedPaths.length, 0);

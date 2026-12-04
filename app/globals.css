@@ -105,9 +105,10 @@
     /* #EEBB3A — warm VSU gold */
     --accent-foreground: 145 35% 8%;
     /* #0D1B12 */
-    --destructive: 2 68% 48%;
-    /* #CE322B */
-    --destructive-foreground: 0 0% 98%;
+    --destructive: 2 78% 65%;
+    /* #EC6860 — WCAG AA >= 5.8:1 on --card, >= 6.8:1 on --background and --destructive-foreground */
+    --destructive-foreground: 140 20% 9%;
+    /* #121C15 */
     --border: 144 16% 22%;
     --input: 144 16% 22%;
     --ring: 148 56% 52%;

@@ -63,8 +63,19 @@ const StatusBadge = ({ status }: { status: BugStatus }) => {
   );
 };
 
+type BugReportWithPrivateScreenshot = BugReport & {
+  screenshot_object_path?: string | null;
+};
+
+function getBugScreenshotSrc(report: BugReportWithPrivateScreenshot): string | null {
+  if (report.screenshot_object_path) {
+    return `/api/admin/bug-screenshots/${encodeURIComponent(report.id)}`;
+  }
+  return report.screenshot_url || null;
+}
+
 interface BugReportsTableProps {
-  initialReports?: BugReport[];
+  initialReports?: BugReportWithPrivateScreenshot[];
   initialError?: string | null;
 }
 
@@ -72,9 +83,9 @@ export function BugReportsTable({
   initialReports = [],
   initialError = null,
 }: BugReportsTableProps) {
-  const [reports, setReports] = useState<BugReport[]>(initialReports);
-  const [selectedReport, setSelectedReport] = useState<BugReport | null>(null);
-  const [reportToDelete, setReportToDelete] = useState<BugReport | null>(null);
+  const [reports, setReports] = useState<BugReportWithPrivateScreenshot[]>(initialReports);
+  const [selectedReport, setSelectedReport] = useState<BugReportWithPrivateScreenshot | null>(null);
+  const [reportToDelete, setReportToDelete] = useState<BugReportWithPrivateScreenshot | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [updatingIds, setUpdatingIds] = useState<Record<string, boolean>>({});
 
@@ -207,14 +218,17 @@ export function BugReportsTable({
                 {report.description}
               </TableCell>
               <TableCell>
-                {report.screenshot_url ? (
-                  <div className="relative h-8 w-12 rounded border overflow-hidden">
-                    {/* eslint-disable-next-line @next/next/no-img-element */}
-                    <img src={report.screenshot_url} alt="Screenshot" className="object-cover w-full h-full" />
-                  </div>
-                ) : (
-                  <span className="text-xs text-muted-foreground">None</span>
-                )}
+                {(() => {
+                  const screenshotSrc = getBugScreenshotSrc(report);
+                  return screenshotSrc ? (
+                    <div className="relative h-8 w-12 rounded border overflow-hidden">
+                      {/* eslint-disable-next-line @next/next/no-img-element */}
+                      <img src={screenshotSrc} alt="Screenshot" className="object-cover w-full h-full" />
+                    </div>
+                  ) : (
+                    <span className="text-xs text-muted-foreground">None</span>
+                  );
+                })()}
               </TableCell>
               <TableCell>
                 <div className="flex items-center gap-2" onClick={(e) => e.stopPropagation()}>
@@ -300,13 +314,13 @@ export function BugReportsTable({
               </div>
 
               {/* Screenshot Section */}
-              {selectedReport?.screenshot_url && (
+              {selectedReport && getBugScreenshotSrc(selectedReport) && (
                 <div className="space-y-2">
                   <h3 className="text-sm font-medium text-muted-foreground">Screenshot</h3>
                   <div className="relative rounded-lg border overflow-hidden bg-muted/20">
                     {/* eslint-disable-next-line @next/next/no-img-element */}
                     <img
-                      src={selectedReport.screenshot_url}
+                      src={getBugScreenshotSrc(selectedReport)!}
                       alt="Bug report screenshot"
                       className="w-full h-auto max-h-[500px] object-contain"
                     />

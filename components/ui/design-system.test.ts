@@ -109,7 +109,18 @@ test("light and dark palettes satisfy WCAG AA contrast and VSU dark forest theme
   assert.ok(contrastRatio(darkPrimary, darkCard) >= 4.5);
   assert.ok(contrastRatio(darkAccent, darkAccentFg) >= 4.5);
   assert.ok(contrastRatio(darkMutedFg, darkCard) >= 4.5);
-  assert.ok(contrastRatio(darkDestructive, darkDestructiveFg) >= 4.5);
+  assert.ok(
+    contrastRatio(darkDestructive, darkDestructiveFg) >= 4.5,
+    "Dark --destructive button contrast with --destructive-foreground must be >= 4.5:1 (WCAG AA)",
+  );
+  assert.ok(
+    contrastRatio(darkDestructive, darkBg) >= 4.5,
+    "Dark --destructive text contrast on --background must be >= 4.5:1 (WCAG AA)",
+  );
+  assert.ok(
+    contrastRatio(darkDestructive, darkCard) >= 4.5,
+    "Dark --destructive text contrast on --card must be >= 4.5:1 (WCAG AA)",
+  );
 });
 
 test("globals.css uses valid modern hsl() scrollbar alpha syntax and styles dark .rbc-overlay", () => {

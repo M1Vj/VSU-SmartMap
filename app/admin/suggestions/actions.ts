@@ -4,9 +4,7 @@ import { revalidatePath } from "next/cache";
 import { baseFacilitySchema, unifiedFacilitySchema } from "@/lib/validation/facility";
 import { z } from "zod";
 import { roomSchema } from "@/lib/validation/room";
-import { createFacility, updateFacility } from "@/lib/supabase/queries/facilities";
-import { createRoom, updateRoom } from "@/lib/supabase/queries/rooms";
-import { getSuggestionById, updateSuggestion } from "@/lib/supabase/queries/suggestions";
+import { getSuggestionById } from "@/lib/supabase/queries/suggestions";
 import type { FacilityCategory, FacilityInsert, FacilityUpdate } from "@/lib/types/facility";
 import { deleteImage } from "@/lib/supabase/storage";
 import { getFacilityById } from "@/lib/supabase/queries/facilities";
@@ -16,36 +14,74 @@ import { assertAdminAction } from "@/lib/auth/server";
 
 const GENERIC_ERROR = "Unable to process suggestion. Please try again.";
 
-const mapFacilityInsert = (input: FacilityInsert): FacilityInsert => ({
-  code: input.code ?? undefined,
+const mapFacilityInsertPayload = (input: FacilityInsert, auditPayload: unknown) => ({
+  code: input.code ?? null,
   name: input.name,
-  description: input.description ?? undefined,
+  slug: input.slug ?? input.name.toLowerCase().replace(/\s+/g, "-"),
+  description: input.description ?? null,
   category: input.category as FacilityCategory,
-  hasRooms: input.hasRooms,
-  coordinates: input.coordinates,
-  imageUrl: input.imageUrl ?? undefined,
-  imageCredit: input.imageCredit ?? undefined,
-  website: input.website ?? undefined,
-  facebook: input.facebook ?? undefined,
-  phone: input.phone ?? undefined,
-  slug: input.slug,
+  has_rooms: input.hasRooms,
+  latitude: input.coordinates.lat,
+  longitude: input.coordinates.lng,
+  image_url: input.imageUrl ?? null,
+  image_credit: input.imageCredit ?? null,
+  website: input.website ?? null,
+  facebook: input.facebook ?? null,
+  phone: input.phone ?? null,
+  audit_payload: auditPayload,
 });
 
-const mapFacilityUpdate = (input: FacilityUpdate): FacilityUpdate => {
-  const update: FacilityUpdate = {};
-  if (input.code !== undefined) update.code = input.code;
-  if (input.name !== undefined) update.name = input.name;
-  if (input.description !== undefined) update.description = input.description;
-  if (input.category !== undefined) update.category = input.category as FacilityCategory;
-  if (input.hasRooms !== undefined) update.hasRooms = input.hasRooms;
-  if (input.coordinates) update.coordinates = input.coordinates;
-  if (input.imageUrl !== undefined) update.imageUrl = input.imageUrl;
-  if (input.imageCredit !== undefined) update.imageCredit = input.imageCredit;
-  if (input.website !== undefined) update.website = input.website;
-  if (input.facebook !== undefined) update.facebook = input.facebook;
-  if (input.phone !== undefined) update.phone = input.phone;
-  if (input.slug !== undefined) update.slug = input.slug;
-  return update;
+const mapFacilityUpdatePayload = (input: FacilityUpdate, auditPayload: unknown) => {
+  const patch: Record<string, unknown> = {
+    audit_payload: auditPayload,
+  };
+  if (input.code !== undefined) patch.code = input.code ?? null;
+  if (input.name !== undefined) patch.name = input.name;
+  if (input.slug !== undefined) patch.slug = input.slug;
+  if (input.description !== undefined) patch.description = input.description ?? null;
+  if (input.category !== undefined) patch.category = input.category as FacilityCategory;
+  if (input.hasRooms !== undefined) patch.has_rooms = input.hasRooms;
+  if (input.coordinates) {
+    patch.latitude = input.coordinates.lat;
+    patch.longitude = input.coordinates.lng;
+  }
+  if (input.imageUrl !== undefined) patch.image_url = input.imageUrl ?? null;
+  if (input.imageCredit !== undefined) patch.image_credit = input.imageCredit ?? null;
+  if (input.website !== undefined) patch.website = input.website ?? null;
+  if (input.facebook !== undefined) patch.facebook = input.facebook ?? null;
+  if (input.phone !== undefined) patch.phone = input.phone ?? null;
+  return patch;
+};
+
+const mapRoomInsertPayload = (
+  input: z.infer<typeof roomSchema>,
+  auditPayload: unknown,
+) => ({
+  facility_id: input.facilityId,
+  room_code: input.roomCode,
+  name: input.name || null,
+  description: input.description || null,
+  floor: input.floor ?? null,
+  image_url: input.imageUrl || null,
+  image_credit: input.imageCredit || null,
+  audit_payload: auditPayload,
+});
+
+const mapRoomUpdatePayload = (
+  input: Partial<z.infer<typeof roomSchema>>,
+  auditPayload: unknown,
+) => {
+  const patch: Record<string, unknown> = {
+    audit_payload: auditPayload,
+  };
+  if (input.facilityId !== undefined) patch.facility_id = input.facilityId;
+  if (input.roomCode !== undefined) patch.room_code = input.roomCode;
+  if (input.name !== undefined) patch.name = input.name || null;
+  if (input.description !== undefined) patch.description = input.description || null;
+  if (input.floor !== undefined) patch.floor = input.floor;
+  if (input.imageUrl !== undefined) patch.image_url = input.imageUrl || null;
+  if (input.imageCredit !== undefined) patch.image_credit = input.imageCredit || null;
+  return patch;
 };
 
 type SupabaseAdminClient = Exclude<
@@ -119,12 +155,11 @@ async function claimPendingSuggestion(
   return { ok: true as const };
 }
 
-async function rollbackApprovedClaim(client: SupabaseAdminClient, id: string) {
-  await client
-    .from("suggestions")
-    .update({ status: "PENDING" })
-    .eq("id", id)
-    .eq("status", "APPROVED");
+function mapAtomicApprovalError(message?: string | null): string {
+  if (message?.includes("suggestion_already_processed")) {
+    return "Suggestion already processed.";
+  }
+  return message ?? GENERIC_ERROR;
 }
 
 export async function approveSuggestion(id: string, overridePayload?: unknown) {
@@ -143,6 +178,10 @@ export async function approveSuggestion(id: string, overridePayload?: unknown) {
   }
 
   const payloadToUse = overridePayload ?? suggestion.payload;
+  let facilityPayload: Record<string, unknown> | null = null;
+  let roomPayload: Record<string, unknown> | null = null;
+  let targetRoomId: string | null = null;
+  let oldImageUrlToDelete: string | null = null;
 
   switch (suggestion.type) {
     case "ADD_FACILITY": {
@@ -150,21 +189,7 @@ export async function approveSuggestion(id: string, overridePayload?: unknown) {
       if (!parsed.success) {
         return { error: "Suggestion payload is invalid." };
       }
-
-      const claim = await claimPendingSuggestion(client, id, "APPROVED");
-      if (!claim.ok) {
-        return { error: claim.error };
-      }
-
-      const payload = mapFacilityInsert(parsed.data);
-      const { data, error: createError } = await createFacility(payload, client);
-      if (createError || !data) {
-        await rollbackApprovedClaim(client, id);
-        return { error: createError?.message ?? GENERIC_ERROR };
-      }
-
-      await updateSuggestion(id, { status: "APPROVED", targetId: data.id, payload: parsed.data }, client);
-      await revalidateFacilitiesCache();
+      facilityPayload = mapFacilityInsertPayload(parsed.data, parsed.data);
       break;
     }
 
@@ -173,15 +198,17 @@ export async function approveSuggestion(id: string, overridePayload?: unknown) {
         return { error: "Missing target facility for edit." };
       }
 
-      const partialSchema = baseFacilitySchema.extend({ hasRooms: z.boolean().optional() }).partial();
+      const partialSchema = baseFacilitySchema
+        .extend({ hasRooms: z.boolean().optional() })
+        .partial();
       const parsed = partialSchema.safeParse(payloadToUse);
       if (!parsed.success) {
         return { error: "Suggestion payload is invalid." };
       }
 
       const isClearing = parsed.data.imageUrl === null || parsed.data.imageUrl === "";
-      const isReplacing = typeof parsed.data.imageUrl === "string" && Boolean(parsed.data.imageUrl);
-      let oldImageUrlToDelete: string | null = null;
+      const isReplacing =
+        typeof parsed.data.imageUrl === "string" && Boolean(parsed.data.imageUrl);
       if (isClearing || isReplacing) {
         const { data: currentFacility } = await getFacilityById({
           id: suggestion.targetId,
@@ -195,24 +222,7 @@ export async function approveSuggestion(id: string, overridePayload?: unknown) {
         }
       }
 
-      const claim = await claimPendingSuggestion(client, id, "APPROVED");
-      if (!claim.ok) {
-        return { error: claim.error };
-      }
-
-      const updatePayload = mapFacilityUpdate(parsed.data);
-      const { error: updateError } = await updateFacility(suggestion.targetId, updatePayload, client);
-      if (updateError) {
-        await rollbackApprovedClaim(client, id);
-        return { error: updateError.message ?? GENERIC_ERROR };
-      }
-
-      if (oldImageUrlToDelete) {
-        await deleteImage(oldImageUrlToDelete, true);
-      }
-
-      await updateSuggestion(id, { status: "APPROVED", payload: parsed.data }, client);
-      await revalidateFacilitiesCache();
+      facilityPayload = mapFacilityUpdatePayload(parsed.data, parsed.data);
       break;
     }
 
@@ -230,29 +240,7 @@ export async function approveSuggestion(id: string, overridePayload?: unknown) {
         return { error: "Room payload is invalid." };
       }
 
-      const claim = await claimPendingSuggestion(client, id, "APPROVED");
-      if (!claim.ok) {
-        return { error: claim.error };
-      }
-
-      const { data: createdRoom, error: addRoomError } = await createRoom(parsed.data, client);
-      if (addRoomError) {
-        await rollbackApprovedClaim(client, id);
-        return { error: addRoomError.message ?? GENERIC_ERROR };
-      }
-
-      await updateSuggestion(
-        id,
-        {
-          status: "APPROVED",
-          payload: {
-            ...parsed.data,
-            ...(createdRoom?.id ? { roomId: createdRoom.id } : {}),
-          },
-        },
-        client,
-      );
-      await revalidateFacilitiesCache();
+      roomPayload = mapRoomInsertPayload(parsed.data, parsed.data);
       break;
     }
 
@@ -262,18 +250,18 @@ export async function approveSuggestion(id: string, overridePayload?: unknown) {
         return { error: "Room payload is invalid." };
       }
 
-      const { roomId: targetRoomId, currentRoom } = await resolveEditRoomTarget(
+      const { roomId: resolvedRoomId, currentRoom } = await resolveEditRoomTarget(
         suggestion,
         overridePayload,
         client,
       );
-      if (!targetRoomId) {
+      if (!resolvedRoomId) {
         return { error: "Missing target room for edit." };
       }
 
       const isClearing = parsed.data.imageUrl === null || parsed.data.imageUrl === "";
-      const isReplacing = typeof parsed.data.imageUrl === "string" && Boolean(parsed.data.imageUrl);
-      let oldRoomImageUrlToDelete: string | null = null;
+      const isReplacing =
+        typeof parsed.data.imageUrl === "string" && Boolean(parsed.data.imageUrl);
       if (
         (isClearing || isReplacing) &&
         currentRoom &&
@@ -281,36 +269,14 @@ export async function approveSuggestion(id: string, overridePayload?: unknown) {
         currentRoom.image_url &&
         (isClearing || currentRoom.image_url !== parsed.data.imageUrl)
       ) {
-        oldRoomImageUrlToDelete = currentRoom.image_url;
+        oldImageUrlToDelete = currentRoom.image_url;
       }
 
-      const claim = await claimPendingSuggestion(client, id, "APPROVED");
-      if (!claim.ok) {
-        return { error: claim.error };
-      }
-
-      const { error: editRoomError } = await updateRoom(
-        { id: targetRoomId, ...parsed.data },
-        client,
-      );
-      if (editRoomError) {
-        await rollbackApprovedClaim(client, id);
-        return { error: editRoomError.message ?? GENERIC_ERROR };
-      }
-
-      if (oldRoomImageUrlToDelete) {
-        await deleteImage(oldRoomImageUrlToDelete, true);
-      }
-
-      await updateSuggestion(
-        id,
-        {
-          status: "APPROVED",
-          payload: { ...parsed.data, roomId: targetRoomId },
-        },
-        client,
-      );
-      await revalidateFacilitiesCache();
+      targetRoomId = resolvedRoomId;
+      roomPayload = mapRoomUpdatePayload(parsed.data, {
+        ...parsed.data,
+        roomId: resolvedRoomId,
+      });
       break;
     }
 
@@ -318,6 +284,24 @@ export async function approveSuggestion(id: string, overridePayload?: unknown) {
       return { error: "Unsupported suggestion type." };
   }
 
+  const { error: rpcError } = await client.rpc("approve_map_suggestion_atomic", {
+    p_suggestion_id: id,
+    p_reviewer_id: admin.user.id,
+    p_facility_payload: facilityPayload,
+    p_room_payload: roomPayload,
+    p_target_room_id: targetRoomId,
+  });
+
+  if (rpcError) {
+    return { error: mapAtomicApprovalError(rpcError.message) };
+  }
+
+  // Defer image deletion strictly until after the atomic Postgres transaction commits.
+  if (oldImageUrlToDelete) {
+    await deleteImage(oldImageUrlToDelete, true);
+  }
+
+  await revalidateFacilitiesCache();
   revalidatePath("/admin/suggestions");
   revalidatePath(`/admin/suggestions/${id}`);
   revalidatePath("/admin/facilities");

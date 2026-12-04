@@ -13,19 +13,46 @@ let suggestionStore = new Map<string, Suggestion>();
 let facilitiesById = new Map<string, Facility>();
 let roomsById = new Map<string, RoomRow>();
 let callOrder: string[] = [];
-let createFacilityError: { message: string } | null = null;
-let updateFacilityError: { message: string } | null = null;
-let createRoomError: { message: string } | null = null;
-let updateRoomError: { message: string } | null = null;
-let lastFacilityUpdate: { id: string; input: Record<string, unknown> } | null = null;
-let lastRoomUpdate: Record<string, unknown> | null = null;
-let lastSuggestionUpdate: { id: string; input: Record<string, unknown> } | null = null;
+let rpcError: { message: string } | null = null;
+let rpcCalls: Array<{ name: string; args: Record<string, unknown> }> = [];
+let committedCount = 0;
 let deletedImages: Array<{ path: string; useServiceRole: boolean | undefined }> = [];
 let revalidatedFacilitiesCache = 0;
-let createFacilityCount = 0;
 
 function makeServiceClient() {
   return {
+    async rpc(name: string, args: Record<string, unknown>) {
+      assert.equal(name, "approve_map_suggestion_atomic");
+      rpcCalls.push({ name, args });
+      const id = String(args.p_suggestion_id);
+      const existing = suggestionStore.get(id);
+      if (!existing || existing.status !== "PENDING") {
+        return { data: null, error: { message: "suggestion_already_processed" } };
+      }
+      callOrder.push(`rpc:${name}`);
+      if (rpcError) {
+        return { data: null, error: rpcError };
+      }
+      committedCount += 1;
+      const targetId =
+        existing.type === "ADD_FACILITY" ? FACILITY_ID : existing.targetId;
+      suggestionStore.set(id, {
+        ...existing,
+        status: "APPROVED",
+        targetId,
+      });
+      return {
+        data: [
+          {
+            suggestion_id: id,
+            suggestion_type: existing.type,
+            target_id: targetId,
+            created_room_id: existing.type === "ADD_ROOM" ? ROOM_ID : null,
+          },
+        ],
+        error: null,
+      };
+    },
     from(table: string) {
       assert.equal(table, "suggestions");
       return {
@@ -57,22 +84,6 @@ function makeServiceClient() {
                   return { data: { id }, error: null };
                 },
               };
-            },
-            then<TResult1 = unknown, TResult2 = never>(
-              onfulfilled?: ((value: { error: null }) => TResult1 | PromiseLike<TResult1>) | null,
-              onrejected?: ((reason: unknown) => TResult2 | PromiseLike<TResult2>) | null,
-            ) {
-              const id = String(filters.id);
-              const expectedStatus = filters.status;
-              const existing = suggestionStore.get(id);
-              if (existing && (!expectedStatus || existing.status === expectedStatus)) {
-                callOrder.push(`rollback:${String(patch.status)}`);
-                suggestionStore.set(id, {
-                  ...existing,
-                  status: patch.status as Suggestion["status"],
-                });
-              }
-              return Promise.resolve({ error: null }).then(onfulfilled, onrejected);
             },
           };
           return builder;
@@ -106,20 +117,6 @@ mock.module("@/lib/supabase/queries/suggestions", {
     async getSuggestionById(id: string) {
       return { data: suggestionStore.get(id) ?? null, error: null };
     },
-    async updateSuggestion(id: string, input: Record<string, unknown>) {
-      callOrder.push("updateSuggestion");
-      lastSuggestionUpdate = { id, input };
-      const existing = suggestionStore.get(id);
-      if (existing) {
-        suggestionStore.set(id, {
-          ...existing,
-          status: (input.status as Suggestion["status"]) ?? existing.status,
-          targetId: input.targetId !== undefined ? (input.targetId as string | null) : existing.targetId,
-          payload: (input.payload as Record<string, unknown>) ?? existing.payload,
-        });
-      }
-      return { data: suggestionStore.get(id) ?? null, error: null };
-    },
   },
 });
 
@@ -127,21 +124,6 @@ mock.module("@/lib/supabase/queries/facilities", {
   namedExports: {
     async getFacilityById({ id }: { id: string }) {
       return { data: facilitiesById.get(id) ?? null, error: null };
-    },
-    async createFacility(input: Record<string, unknown>) {
-      callOrder.push("createFacility");
-      createFacilityCount += 1;
-      if (createFacilityError) return { data: null, error: createFacilityError };
-      return {
-        data: { id: FACILITY_ID, ...input },
-        error: null,
-      };
-    },
-    async updateFacility(id: string, input: Record<string, unknown>) {
-      callOrder.push("updateFacility");
-      lastFacilityUpdate = { id, input };
-      if (updateFacilityError) return { data: null, error: updateFacilityError };
-      return { data: { id, ...input }, error: null };
     },
   },
 });
@@ -158,17 +140,6 @@ mock.module("@/lib/supabase/queries/rooms", {
   namedExports: {
     async getRoomById({ id }: { id: string }) {
       return { data: roomsById.get(id) ?? null, error: null };
-    },
-    async createRoom(input: Record<string, unknown>) {
-      callOrder.push("createRoom");
-      if (createRoomError) return { data: null, error: createRoomError };
-      return { data: { id: ROOM_ID, facility_id: input.facilityId, room_code: input.roomCode }, error: null };
-    },
-    async updateRoom(input: Record<string, unknown>) {
-      callOrder.push("updateRoom");
-      lastRoomUpdate = input;
-      if (updateRoomError) return { data: null, error: updateRoomError };
-      return { data: { id: input.id, facility_id: FACILITY_ID, room_code: input.roomCode ?? "ICT 101" }, error: null };
     },
   },
 });
@@ -222,19 +193,14 @@ test.beforeEach(() => {
   facilitiesById = new Map();
   roomsById = new Map();
   callOrder = [];
-  createFacilityError = null;
-  updateFacilityError = null;
-  createRoomError = null;
-  updateRoomError = null;
-  lastFacilityUpdate = null;
-  lastRoomUpdate = null;
-  lastSuggestionUpdate = null;
+  rpcError = null;
+  rpcCalls = [];
+  committedCount = 0;
   deletedImages = [];
   revalidatedFacilitiesCache = 0;
-  createFacilityCount = 0;
 });
 
-test("approveSuggestion EDIT_ROOM resolves targetId as roomId and deletes old image AFTER updateRoom succeeds", async () => {
+test("approveSuggestion EDIT_ROOM invokes approve_map_suggestion_atomic and deletes old image strictly AFTER commit", async () => {
   const { approveSuggestion } = await actions;
   const newUrl = "https://example.supabase.co/storage/v1/object/public/smartmap-bucket/suggestion-images/new-room.webp";
   roomsById.set(ROOM_ID, makeRoomRow());
@@ -256,14 +222,18 @@ test("approveSuggestion EDIT_ROOM resolves targetId as roomId and deletes old im
 
   const result = await approveSuggestion(SUGGESTION_ID);
   assert.deepEqual(result, { data: true });
-  assert.equal(lastRoomUpdate?.id, ROOM_ID);
-  assert.equal(lastRoomUpdate?.roomCode, "ICT 101A");
-  assert.equal((lastSuggestionUpdate?.input.payload as Record<string, unknown>)?.roomId, ROOM_ID);
+  assert.equal(rpcCalls.length, 1);
+  assert.equal(rpcCalls[0]?.args.p_suggestion_id, SUGGESTION_ID);
+  assert.equal(rpcCalls[0]?.args.p_reviewer_id, "admin-1");
+  assert.equal(rpcCalls[0]?.args.p_target_room_id, ROOM_ID);
+  const roomPayload = rpcCalls[0]?.args.p_room_payload as Record<string, unknown>;
+  assert.equal(roomPayload.room_code, "ICT 101A");
+  assert.equal(roomPayload.image_url, newUrl);
   assert.equal(revalidatedFacilitiesCache, 1);
 
-  const updateIdx = callOrder.indexOf("updateRoom");
+  const rpcIdx = callOrder.indexOf("rpc:approve_map_suggestion_atomic");
   const deleteIdx = callOrder.findIndex((c) => c.startsWith("deleteImage:"));
-  assert.ok(updateIdx >= 0 && deleteIdx > updateIdx, `Expected deleteImage after updateRoom, got: ${callOrder.join(" -> ")}`);
+  assert.ok(rpcIdx >= 0 && deleteIdx > rpcIdx, `Expected deleteImage after RPC commit, got: ${callOrder.join(" -> ")}`);
   assert.deepEqual(deletedImages, [
     {
       path: "https://example.supabase.co/storage/v1/object/public/smartmap-bucket/rooms/old.webp",
@@ -298,11 +268,12 @@ test("approveSuggestion EDIT_ROOM preserves payload.roomId even when targetId is
   });
 
   assert.deepEqual(result, { data: true });
-  assert.equal(lastRoomUpdate?.id, ROOM_ID);
-  assert.equal(lastRoomUpdate?.name, "Admin Edited Name");
+  assert.equal(rpcCalls[0]?.args.p_target_room_id, ROOM_ID);
+  const roomPayload = rpcCalls[0]?.args.p_room_payload as Record<string, unknown>;
+  assert.equal(roomPayload.name, "Admin Edited Name");
 });
 
-test("approveSuggestion prevents double-approval race and never creates duplicate facilities", async () => {
+test("approveSuggestion prevents double-approval race via atomic RPC and commits only once", async () => {
   const { approveSuggestion } = await actions;
   suggestionStore.set(SUGGESTION_ID, {
     id: SUGGESTION_ID,
@@ -330,13 +301,13 @@ test("approveSuggestion prevents double-approval race and never creates duplicat
   assert.equal(successes.length, 1);
   assert.equal(failures.length, 1);
   assert.equal(failures[0]?.error, "Suggestion already processed.");
-  assert.equal(createFacilityCount, 1);
+  assert.equal(committedCount, 1);
 });
 
-test("approveSuggestion rolls back status to PENDING and skips deleteImage when DB update fails", async () => {
+test("approveSuggestion leaves status PENDING and skips deleteImage when atomic RPC fails", async () => {
   const { approveSuggestion } = await actions;
   facilitiesById.set(FACILITY_ID, makeFacility());
-  updateFacilityError = { message: "DB write failed" };
+  rpcError = { message: "DB write failed" };
   suggestionStore.set(SUGGESTION_ID, {
     id: SUGGESTION_ID,
     type: "EDIT_FACILITY",
@@ -354,10 +325,11 @@ test("approveSuggestion rolls back status to PENDING and skips deleteImage when 
   assert.deepEqual(result, { error: "DB write failed" });
   assert.equal(deletedImages.length, 0);
   assert.equal(suggestionStore.get(SUGGESTION_ID)?.status, "PENDING");
-  assert.equal(lastFacilityUpdate?.input.imageUrl, null);
+  const facilityPayload = rpcCalls[0]?.args.p_facility_payload as Record<string, unknown>;
+  assert.equal(facilityPayload.image_url, null);
 });
 
-test("approveSuggestion EDIT_FACILITY persists imageUrl: null and deletes old image after updateFacility succeeds", async () => {
+test("approveSuggestion EDIT_FACILITY persists image_url: null and deletes old image after atomic RPC succeeds", async () => {
   const { approveSuggestion } = await actions;
   facilitiesById.set(FACILITY_ID, makeFacility());
   suggestionStore.set(SUGGESTION_ID, {
@@ -376,10 +348,38 @@ test("approveSuggestion EDIT_FACILITY persists imageUrl: null and deletes old im
 
   const result = await approveSuggestion(SUGGESTION_ID);
   assert.deepEqual(result, { data: true });
-  assert.equal(lastFacilityUpdate?.input.imageUrl, null);
-  const updateIdx = callOrder.indexOf("updateFacility");
+  const facilityPayload = rpcCalls[0]?.args.p_facility_payload as Record<string, unknown>;
+  assert.equal(facilityPayload.image_url, null);
+  const rpcIdx = callOrder.indexOf("rpc:approve_map_suggestion_atomic");
   const deleteIdx = callOrder.findIndex((c) => c.startsWith("deleteImage:"));
-  assert.ok(updateIdx >= 0 && deleteIdx > updateIdx);
+  assert.ok(rpcIdx >= 0 && deleteIdx > rpcIdx);
+});
+
+test("approveSuggestion ADD_ROOM passes normalized room payload to approve_map_suggestion_atomic", async () => {
+  const { approveSuggestion } = await actions;
+  suggestionStore.set(SUGGESTION_ID, {
+    id: SUGGESTION_ID,
+    type: "ADD_ROOM",
+    status: "PENDING",
+    targetId: FACILITY_ID,
+    payload: {
+      roomCode: "ICT 305",
+      name: "Systems Lab",
+      floor: 3,
+    },
+    adminNote: null,
+    createdAt: "2026-01-01T00:00:00Z",
+    updatedAt: "2026-01-01T00:00:00Z",
+  });
+
+  const result = await approveSuggestion(SUGGESTION_ID);
+  assert.deepEqual(result, { data: true });
+  assert.equal(rpcCalls.length, 1);
+  const roomPayload = rpcCalls[0]?.args.p_room_payload as Record<string, unknown>;
+  assert.equal(roomPayload.facility_id, FACILITY_ID);
+  assert.equal(roomPayload.room_code, "ICT 305");
+  assert.equal(roomPayload.floor, 3);
+  assert.equal(suggestionStore.get(SUGGESTION_ID)?.status, "APPROVED");
 });
 
 test("rejectSuggestion cleans up uploaded image for ADD_ROOM after claiming REJECTED", async () => {

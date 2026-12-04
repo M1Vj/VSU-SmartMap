@@ -13,11 +13,16 @@ let updateResult: { data: { id: string } | null; error: { message: string } | nu
 };
 let updateCalls: Array<{ values: Record<string, unknown>; id: string }> = [];
 let fetchReportResult: {
-  data: { id: string; screenshot_url: string | null } | null;
+  data: {
+    id: string;
+    screenshot_object_path?: string | null;
+    screenshot_url: string | null;
+  } | null;
   error: { message: string } | null;
 } = {
   data: {
     id: VALID_BUG_ID,
+    screenshot_object_path: null,
     screenshot_url: `https://project.supabase.co/storage/v1/object/public/smartmap-bucket/bug-reports/${VALID_BUG_ID}/${VALID_UPLOAD_ID}.webp`,
   },
   error: null,
@@ -122,6 +127,7 @@ function reset() {
   fetchReportResult = {
     data: {
       id: VALID_BUG_ID,
+      screenshot_object_path: null,
       screenshot_url: `https://project.supabase.co/storage/v1/object/public/smartmap-bucket/bug-reports/${VALID_BUG_ID}/${VALID_UPLOAD_ID}.webp`,
     },
     error: null,
@@ -276,6 +282,7 @@ test("deleteBugReportAction enforces auth, removes valid screenshot, and ignores
   fetchReportResult = {
     data: {
       id: VALID_BUG_ID,
+      screenshot_object_path: null,
       screenshot_url:
         "https://evil.example/storage/v1/object/public/smartmap-bucket/facilities/123/hero.webp",
     },
@@ -283,5 +290,38 @@ test("deleteBugReportAction enforces auth, removes valid screenshot, and ignores
   };
   const safeSkipResult = await deleteBugReportAction(VALID_BUG_ID);
   assert.deepEqual(safeSkipResult, { success: true });
+  assert.equal(removedPaths.length, 0);
+
+  // Private screenshot_object_path removes from bug-report-screenshots bucket
+  reset();
+  fetchReportResult = {
+    data: {
+      id: VALID_BUG_ID,
+      screenshot_object_path: `${VALID_BUG_ID}/${VALID_UPLOAD_ID}.webp`,
+      screenshot_url: null,
+    },
+    error: null,
+  };
+  const privateResult = await deleteBugReportAction(VALID_BUG_ID);
+  assert.deepEqual(privateResult, { success: true });
+  assert.deepEqual(removedPaths, [
+    {
+      bucket: "bug-report-screenshots",
+      paths: [`${VALID_BUG_ID}/${VALID_UPLOAD_ID}.webp`],
+    },
+  ]);
+
+  // Malformed private screenshot_object_path is ignored safely
+  reset();
+  fetchReportResult = {
+    data: {
+      id: VALID_BUG_ID,
+      screenshot_object_path: `../${VALID_UPLOAD_ID}.webp`,
+      screenshot_url: null,
+    },
+    error: null,
+  };
+  const malformedPrivateResult = await deleteBugReportAction(VALID_BUG_ID);
+  assert.deepEqual(malformedPrivateResult, { success: true });
   assert.equal(removedPaths.length, 0);
 });

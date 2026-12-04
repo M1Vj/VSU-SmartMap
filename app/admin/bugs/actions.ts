@@ -3,7 +3,11 @@
 import { revalidatePath } from "next/cache";
 import { z } from "zod";
 
-import { getBugScreenshotStoragePath } from "@/app/admin/bugs/screenshot-path";
+import {
+  BUG_SCREENSHOT_BUCKET,
+  getBugScreenshotStoragePath,
+  getPrivateBugScreenshotObjectPath,
+} from "@/app/admin/bugs/screenshot-path";
 import { requireAdminSession } from "@/lib/auth/server";
 import { STORAGE_BUCKETS } from "@/lib/constants/storage";
 import { getSupabaseServiceRoleClient } from "@/lib/supabase/server-client";
@@ -66,7 +70,7 @@ export async function deleteBugReportAction(id: string): Promise<ActionResult> {
   const adminClient = getSupabaseServiceRoleClient();
   const { data: report, error: fetchError } = await adminClient
     .from("bug_reports")
-    .select("id, screenshot_url")
+    .select("id, screenshot_object_path, screenshot_url")
     .eq("id", parsedId.data)
     .maybeSingle();
 
@@ -87,12 +91,25 @@ export async function deleteBugReportAction(id: string): Promise<ActionResult> {
     return { error: "Failed to delete bug report." };
   }
 
-  const screenshotPath = getBugScreenshotStoragePath(report.screenshot_url);
-  if (screenshotPath) {
+  const privateObjectPath = getPrivateBugScreenshotObjectPath(
+    report.screenshot_object_path,
+  );
+  if (privateObjectPath) {
+    try {
+      await adminClient.storage
+        .from(BUG_SCREENSHOT_BUCKET)
+        .remove([privateObjectPath]);
+    } catch {
+      // Best-effort storage cleanup after row deletion.
+    }
+  }
+
+  const legacyScreenshotPath = getBugScreenshotStoragePath(report.screenshot_url);
+  if (legacyScreenshotPath) {
     try {
       await adminClient.storage
         .from(STORAGE_BUCKETS.facilityImages)
-        .remove([screenshotPath]);
+        .remove([legacyScreenshotPath]);
     } catch {
       // Best-effort storage cleanup after row deletion.
     }

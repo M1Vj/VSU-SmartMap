@@ -200,9 +200,13 @@ async function setupUseChatHarness(t: TestContext, streaming = true) {
 function createControllableSseResponse() {
   const encoder = new TextEncoder();
   let controller!: ReadableStreamDefaultController<Uint8Array>;
+  let cancelled = false;
   const stream = new ReadableStream<Uint8Array>({
     start(ctrl) {
       controller = ctrl;
+    },
+    cancel() {
+      cancelled = true;
     },
   });
   return {
@@ -210,14 +214,20 @@ function createControllableSseResponse() {
       status: 200,
       headers: { "Content-Type": "text/event-stream" },
     }),
+    get cancelled() {
+      return cancelled;
+    },
     push(data: unknown) {
+      if (cancelled) return;
       controller.enqueue(encoder.encode(`data: ${JSON.stringify(data)}\n\n`));
     },
     close() {
+      if (cancelled) return;
       controller.enqueue(encoder.encode("data: [DONE]\n\n"));
       controller.close();
     },
     closeRaw() {
+      if (cancelled) return;
       controller.close();
     },
   };
@@ -407,4 +417,80 @@ test("useChat protects against out-of-order responses when a newer message abort
     false,
   );
   assert.equal(harness.state.messages.at(-1)?.content, "Fresh second answer");
+});
+
+test("useChat stopGeneration mid-stream never persists partial assistant text to localStorage or sends it in history", async (t) => {
+  const harness = await setupUseChatHarness(t, true);
+  const firstSse = createControllableSseResponse();
+  const secondSse = createControllableSseResponse();
+  const capturedBodies: Array<{
+    message: string;
+    history: Array<{ role: string; content: string }>;
+    summary?: string;
+  }> = [];
+  let callCount = 0;
+
+  t.mock.method(globalThis, "fetch", async (_input: string | URL | Request, init?: RequestInit) => {
+    callCount += 1;
+    if (typeof init?.body === "string") {
+      capturedBodies.push(JSON.parse(init.body));
+    }
+    return callCount === 1 ? firstSse.response : secondSse.response;
+  });
+
+  let firstPromise!: Promise<boolean>;
+  await act(async () => {
+    firstPromise = harness.state.sendMessage("Where is the Main Library?");
+  });
+
+  await act(async () => {
+    firstSse.push({ type: "chunk", content: "Partial unverified text" });
+    await Promise.resolve();
+  });
+
+  assert.equal(harness.state.isLoading, true);
+  assert.equal(harness.state.messages[1]?.content, "Partial unverified text");
+  assert.equal(
+    (harness.state.messages[1] as { isStreaming?: boolean } | undefined)?.isStreaming,
+    true,
+  );
+  const storedWhileStreaming = localStorage.getItem("vsu-smartmap-chat") ?? "";
+  assert.equal(storedWhileStreaming.includes("Partial unverified text"), false);
+
+  await act(async () => {
+    harness.state.stopGeneration();
+    const firstResult = await firstPromise;
+    assert.equal(firstResult, false);
+  });
+
+  assert.equal(harness.state.isLoading, false);
+  assert.equal(
+    harness.state.messages.some((m) => m.content.includes("Partial unverified text")),
+    false,
+  );
+  const storedAfterStop = localStorage.getItem("vsu-smartmap-chat") ?? "";
+  assert.equal(storedAfterStop.includes("Partial unverified text"), false);
+
+  let secondPromise!: Promise<boolean>;
+  await act(async () => {
+    secondPromise = harness.state.sendMessage("Where is CET?");
+  });
+  await act(async () => {
+    secondSse.push({ type: "chunk", content: "CET is on Lower Campus." });
+    secondSse.push({ type: "final", content: "CET is on Lower Campus." });
+    secondSse.close();
+    const secondResult = await secondPromise;
+    assert.equal(secondResult, true);
+  });
+
+  assert.equal(capturedBodies.length, 2);
+  const secondHistory = capturedBodies[1]?.history ?? [];
+  assert.equal(
+    secondHistory.some((entry) => entry.content.includes("Partial unverified text")),
+    false,
+  );
+  assert.equal(
+    (capturedBodies[1]?.summary ?? "").includes("Partial unverified text"),
+    false,
+  );
 });

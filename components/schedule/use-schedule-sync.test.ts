@@ -17,10 +17,21 @@ let liveConflicts: StoredScheduleConflict[] | null = null;
 mock.module("@/lib/schedule/sync/dexie-sync-store", {
   namedExports: {
     createDexieScheduleSyncLocalStore: () => { throw new Error("Not used"); },
-    resolveDexieScheduleReview: async (_db: unknown, _scope: unknown, key: string) => {
+    resolveDexieScheduleReview: async (
+      _db: unknown,
+      _scope: unknown,
+      key: string,
+      _choice: string,
+      expectedServerRevision: number,
+    ) => {
       if (liveConflicts) {
+        const current = liveConflicts.find((row) => row.key === key);
+        if (!current || current.serverRevision !== expectedServerRevision) {
+          return { resolved: false as const, reason: "stale-review" as const };
+        }
         liveConflicts = liveConflicts.filter((row) => row.key !== key);
       }
+      return { resolved: true as const };
     },
   },
 });
@@ -201,6 +212,74 @@ test("review feedback stays with the committed schedule view", async(t)=>{
 
       await act(async () => clickButton("Resolve"));
       assert.equal(document.querySelector("output")?.textContent, "0:none");
+    } finally {
+      liveConflicts = null;
+      await act(async () => root.unmount());
+    }
+  });
+
+  await t.test("resolveReview rejects stale serverRevision, refreshes conflict from Dexie, and surfaces a notice", async () => {
+    liveConflicts = [
+      { key: "conflict-1", scope: A, courseId: "c1", serverRevision: 1, reviewKind: "conflict" },
+    ];
+    const root = createRoot(document.getElementById("app")!);
+    function Panel() {
+      const result = useScheduleSync({
+        enabled: false,
+        scope: A,
+        authenticated: true,
+        offlineVerified: false,
+        consentEnabled: false,
+        reconciliationVersion: 0,
+      });
+      return createElement(
+        "div",
+        null,
+        createElement(
+          "output",
+          null,
+          `${result.review?.key ?? "none"}@${result.review?.serverRevision ?? 0}|${result.error}`,
+        ),
+        createElement("button", { type: "button", onClick: result.openReview }, "Open"),
+        createElement(
+          "button",
+          {
+            type: "button",
+            onClick: () => {
+              if (result.review) {
+                void result.resolveReview("remote", result.review.serverRevision);
+              }
+            },
+          },
+          "Resolve",
+        ),
+      );
+    }
+    const clickButton = (label: string) => {
+      const button = [...document.querySelectorAll("button")].find(
+        (entry) => entry.textContent === label,
+      );
+      assert(button);
+      button.click();
+    };
+    try {
+      await act(async () => root.render(createElement(Panel)));
+      await act(async () => clickButton("Open"));
+      assert.equal(document.querySelector("output")?.textContent, "conflict-1@1|");
+
+      // Simulate a background sync advancing serverRevision to 2 underneath the open dialog
+      liveConflicts = [
+        { key: "conflict-1", scope: A, courseId: "c1", serverRevision: 2, reviewKind: "conflict" },
+      ];
+
+      await act(async () => clickButton("Resolve"));
+      const afterStale = document.querySelector("output")?.textContent ?? "";
+      assert.match(afterStale, /^conflict-1@2\|/);
+      assert.match(afterStale, /updated by a newer cloud sync/i);
+
+      // Confirming the refreshed revision 2 now succeeds and clears the conflict
+      await act(async () => clickButton("Resolve"));
+      assert.equal(document.querySelector("output")?.textContent, "none@0|");
     } finally {
       liveConflicts = null;
       await act(async () => root.unmount());
