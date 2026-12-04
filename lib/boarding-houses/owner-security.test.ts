@@ -454,6 +454,18 @@ function createMockServiceClient() {
     async rpc(name: string, args: Record<string, unknown>) {
       actionState.events.push(`rpc:${name}`);
       actionState.rpcCalls.push({ name, args });
+      if (name === "cancel_pending_owner_application_atomic") {
+        return {
+          data: actionState.verificationDocInserts.map((doc) => ({
+            id: doc.id,
+            storage_path: doc.storage_path,
+          })),
+          error: null,
+        };
+      }
+      if (name === "confirm_owner_verification_document_atomic") {
+        return { data: null, error: null };
+      }
       if (actionState.onRpcCall) {
         actionState.onRpcCall(args);
       }
@@ -505,6 +517,15 @@ function createMockServiceClient() {
       let inFilters: Record<string, unknown[]> = {};
 
       const execute = () => {
+        if (table === "owner_listing_write_operations") {
+          if (op === "select") {
+            if (actionState.readbackError) {
+              return { data: null, error: actionState.readbackError };
+            }
+            return { data: null, error: null };
+          }
+          return { data: null, error: null };
+        }
         if (table === "owner_profiles") {
           return { data: { id: "owner-profile-1" }, error: null };
         }
@@ -829,7 +850,7 @@ test("updateOwnerListing invokes update_owner_listing_atomic with optimistic con
   assert.ok(actionState.removedPaths.includes(VALID_ROOM_PATH));
 });
 
-test("submitOwnerApplication constrains failure cleanup to id, user_id, and pending status", async () => {
+test("submitOwnerApplication serializes failure rollback via locked cancel_pending_owner_application_atomic before storage cleanup", async () => {
   resetActionState({ failStorageUploadOnIndex: 1 });
   const { submitOwnerApplication } = await ownerActionsModule;
 
@@ -844,13 +865,16 @@ test("submitOwnerApplication constrains failure cleanup to id, user_id, and pend
 
   const result = await submitOwnerApplication(formData);
   assert.ok(result.error);
-  assert.deepEqual(actionState.applicationDeleteFilters, [
-    {
-      id: APPLICATION_ID,
-      user_id: OWNER_USER_ID,
-      status: "pending",
-    },
-  ]);
+  const cancelCall = actionState.rpcCalls.find(
+    (call) => call.name === "cancel_pending_owner_application_atomic",
+  );
+  assert.ok(cancelCall, "Expected cancel_pending_owner_application_atomic RPC call");
+  assert.equal(cancelCall.args.p_application_id, APPLICATION_ID);
+  assert.equal(cancelCall.args.p_user_id, OWNER_USER_ID);
+  const cancelIdx = actionState.events.indexOf("rpc:cancel_pending_owner_application_atomic");
+  const removeIdx = actionState.events.findIndex((event) => event.startsWith("storage:remove:"));
+  assert.ok(cancelIdx >= 0);
+  assert.ok(removeIdx > cancelIdx, "Storage cleanup must happen strictly after locked cancel RPC");
 });
 
 test("submitListingForReview only allows draft, rejected, and unpublished source statuses", async () => {
@@ -923,7 +947,7 @@ test("updateOwnerListing skips rollback deletion when DB readback fails after un
   assert.deepEqual(actionState.removedPaths, []);
 });
 
-test("submitOwnerApplication inserts verification docs with uploaded_at: null and confirms uploaded_at strictly after Storage upload", async () => {
+test("submitOwnerApplication inserts verification docs with uploaded_at: null and confirms via locked RPC strictly after Storage upload", async () => {
   resetActionState();
   const { submitOwnerApplication } = await ownerActionsModule;
 
@@ -942,15 +966,16 @@ test("submitOwnerApplication inserts verification docs with uploaded_at: null an
   for (const row of actionState.verificationDocInserts) {
     assert.equal(row.uploaded_at, null);
   }
-  assert.equal(actionState.verificationDocUpdates.length, 2);
+  const confirmCalls = actionState.rpcCalls.filter(
+    (call) => call.name === "confirm_owner_verification_document_atomic",
+  );
+  assert.equal(confirmCalls.length, 2);
   for (let i = 0; i < 2; i += 1) {
+    assert.equal(confirmCalls[i]?.args.p_application_id, APPLICATION_ID);
+    assert.equal(confirmCalls[i]?.args.p_user_id, OWNER_USER_ID);
     assert.equal(
-      actionState.verificationDocUpdates[i]?.eq.id,
+      confirmCalls[i]?.args.p_document_id,
       actionState.verificationDocInserts[i]?.id,
-    );
-    assert.equal(
-      typeof actionState.verificationDocUpdates[i]?.payload.uploaded_at,
-      "string",
     );
   }
 });

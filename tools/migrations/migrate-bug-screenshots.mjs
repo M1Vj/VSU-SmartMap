@@ -1,20 +1,27 @@
 #!/usr/bin/env node
 
 import { createHash } from "node:crypto";
+import { mkdir, open, readFile } from "node:fs/promises";
+import path from "node:path";
 import { pathToFileURL } from "node:url";
 
 import { createClient } from "@supabase/supabase-js";
 
 const MAX_BYTES = 5 * 1024 * 1024;
 const INVENTORY_PAGE_SIZE = 200;
+const STORAGE_LIST_PAGE_SIZE = 100;
+const MAX_STORAGE_LIST_DEPTH = 8;
 const LEGACY_BUCKET = "smartmap-bucket";
 const PRIVATE_BUCKET = "bug-report-screenshots";
+const LEGACY_PREFIX = "bug-reports";
 const CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/;
 const UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}";
 const UUID_PATTERN = new RegExp(`^${UUID}$`, "i");
+const UUID_WEBP_FILENAME = new RegExp(`^(${UUID})\\.webp$`, "i");
+const SAFE_LEGACY_WEBP_FILENAME = /^[a-z0-9][a-z0-9._-]*\.webp$/i;
 const DIRECT_PRIVATE_PATH = new RegExp(`^(${UUID})/(${UUID})\\.webp$`, "i");
-const PREFIXED_UUID_WEBP = new RegExp(`^bug-reports/(${UUID})/(${UUID})\\.webp$`, "i");
-const PREFIXED_LEGACY_WEBP = /^bug-reports\/(?=[0-9a-f-]*[0-9a-f])[0-9a-f-]+\/([^/]+)\.webp$/i;
+const SHA256_PATTERN = /^[0-9a-f]{64}$/;
+const STORAGE_OBJECT_URL_PREFIX = /^\/storage\/v1\/object\/(?:public|authenticated|sign)\/([^/]+)\/(.+)$/;
 
 function deterministicUuid(seed) {
   const hex = createHash("sha256").update(seed).digest("hex");
@@ -31,6 +38,220 @@ function isAllowedProtocol(value, project) {
     return true;
   }
   return false;
+}
+
+function hasUnsafePathSegments(objectPath) {
+  if (
+    !objectPath ||
+    CONTROL_CHAR_PATTERN.test(objectPath) ||
+    objectPath.includes("\\") ||
+    objectPath.includes("..") ||
+    objectPath.includes("//")
+  ) {
+    return true;
+  }
+  const segments = objectPath.split("/");
+  return segments.some((segment) => segment === "" || segment === "." || segment === "..");
+}
+
+function sourceKey(bucket, objectPath) {
+  return `${bucket}:${objectPath}`;
+}
+
+function receiptKey({ reportId, sourceBucket, sourcePath, destinationPath }) {
+  return `${reportId.toLowerCase()}\0${sourceBucket}\0${sourcePath}\0${destinationPath.toLowerCase()}`;
+}
+
+function normalizeReceipt(entry) {
+  return {
+    reportId: entry.reportId.toLowerCase(),
+    sourceBucket: entry.sourceBucket,
+    sourcePath: entry.sourcePath,
+    destinationPath: entry.destinationPath.toLowerCase(),
+    sha256: entry.sha256.toLowerCase(),
+    byteLength: entry.byteLength,
+    verifiedAt: entry.verifiedAt,
+  };
+}
+
+export function isValidReceipt(entry) {
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) return false;
+  if (typeof entry.reportId !== "string" || !UUID_PATTERN.test(entry.reportId)) return false;
+  if (entry.sourceBucket !== LEGACY_BUCKET && entry.sourceBucket !== PRIVATE_BUCKET) return false;
+  if (typeof entry.sourcePath !== "string" || hasUnsafePathSegments(entry.sourcePath)) return false;
+  if (
+    typeof entry.destinationPath !== "string" ||
+    !DIRECT_PRIVATE_PATH.test(entry.destinationPath) ||
+    !entry.destinationPath.toLowerCase().startsWith(`${entry.reportId.toLowerCase()}/`)
+  ) {
+    return false;
+  }
+  if (typeof entry.sha256 !== "string" || !SHA256_PATTERN.test(entry.sha256.toLowerCase())) {
+    return false;
+  }
+  if (
+    !Number.isInteger(entry.byteLength) ||
+    entry.byteLength < 1 ||
+    entry.byteLength > MAX_BYTES
+  ) {
+    return false;
+  }
+  if (typeof entry.verifiedAt !== "string" || Number.isNaN(Date.parse(entry.verifiedAt))) {
+    return false;
+  }
+  return true;
+}
+
+export function createMemoryReceiptStore(initialReceipts = []) {
+  const byKey = new Map();
+  const bySource = new Map();
+
+  function indexReceipt(entry) {
+    if (!isValidReceipt(entry)) {
+      throw new Error("Invalid verified-copy receipt.");
+    }
+    const normalized = normalizeReceipt(entry);
+    const key = receiptKey(normalized);
+    byKey.set(key, normalized);
+    const sKey = sourceKey(normalized.sourceBucket, normalized.sourcePath);
+    let sourceReceipts = bySource.get(sKey);
+    if (!sourceReceipts) {
+      sourceReceipts = new Map();
+      bySource.set(sKey, sourceReceipts);
+    }
+    sourceReceipts.set(key, normalized);
+  }
+
+  for (const entry of initialReceipts) {
+    indexReceipt(entry);
+  }
+
+  return {
+    async get(query) {
+      if (!query || typeof query.reportId !== "string") return null;
+      const found = byKey.get(receiptKey(query));
+      return found ? { ...found } : null;
+    },
+    async set(entry) {
+      indexReceipt(entry);
+    },
+    async findBySource(sourceBucket, sourcePath) {
+      const sourceReceipts = bySource.get(sourceKey(sourceBucket, sourcePath));
+      if (!sourceReceipts) return [];
+      return Array.from(sourceReceipts.values(), (entry) => ({ ...entry }));
+    },
+  };
+}
+
+export function createFileReceiptStore(filePath) {
+  if (typeof filePath !== "string" || !filePath.trim()) {
+    throw new Error("Receipt file path is required.");
+  }
+
+  let loaded = false;
+  const memory = createMemoryReceiptStore();
+
+  async function ensureLoaded() {
+    if (loaded) return;
+    try {
+      const raw = await readFile(filePath, "utf8");
+      const lines = raw.split(/\r?\n/);
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        let parsed;
+        try {
+          parsed = JSON.parse(trimmed);
+        } catch {
+          throw new Error(`Corrupt receipt entry in ${filePath}.`);
+        }
+        if (!isValidReceipt(parsed)) {
+          throw new Error(`Invalid receipt schema in ${filePath}.`);
+        }
+        await memory.set(parsed);
+      }
+    } catch (error) {
+      if (error && typeof error === "object" && error.code === "ENOENT") {
+        loaded = true;
+        return;
+      }
+      throw error;
+    }
+    loaded = true;
+  }
+
+  return {
+    async get(query) {
+      await ensureLoaded();
+      return memory.get(query);
+    },
+    async set(entry) {
+      await ensureLoaded();
+      if (!isValidReceipt(entry)) {
+        throw new Error("Invalid verified-copy receipt.");
+      }
+      const normalized = normalizeReceipt(entry);
+      await mkdir(path.dirname(filePath), { recursive: true });
+      const handle = await open(filePath, "a", 0o600);
+      try {
+        await handle.writeFile(`${JSON.stringify(normalized)}\n`, "utf8");
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
+      await memory.set(normalized);
+    },
+    async findBySource(sourceBucket, sourcePath) {
+      await ensureLoaded();
+      return memory.findBySource(sourceBucket, sourcePath);
+    },
+  };
+}
+
+export function extractLegacySourceRef(rawUrl, projectUrl) {
+  if (typeof rawUrl !== "string" || CONTROL_CHAR_PATTERN.test(rawUrl)) {
+    return null;
+  }
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+
+  let bucket = LEGACY_BUCKET;
+  let rawObjectPath = null;
+
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed) || trimmed.startsWith("//")) {
+    try {
+      const value = new URL(trimmed);
+      const project = new URL(projectUrl);
+      if (!isAllowedProtocol(value, project) || value.origin !== project.origin) {
+        return null;
+      }
+      const match = STORAGE_OBJECT_URL_PREFIX.exec(value.pathname);
+      if (!match) return null;
+      bucket = match[1];
+      rawObjectPath = match[2];
+    } catch {
+      return null;
+    }
+  } else {
+    if (trimmed.startsWith("/") || trimmed.includes("//")) {
+      return null;
+    }
+    rawObjectPath = trimmed.split(/[?#]/, 1)[0];
+  }
+
+  if (bucket !== LEGACY_BUCKET || !rawObjectPath) return null;
+
+  let objectPath = rawObjectPath;
+  if (rawObjectPath.includes("%")) {
+    try {
+      objectPath = decodeURIComponent(rawObjectPath);
+    } catch {
+      return null;
+    }
+  }
+
+  if (hasUnsafePathSegments(objectPath)) return null;
+  return { bucket: LEGACY_BUCKET, objectPath };
 }
 
 export function parseLegacyBugScreenshotUrl(rawUrl, projectUrl, reportId) {
@@ -87,28 +308,32 @@ export function parseLegacyBugScreenshotUrl(rawUrl, projectUrl, reportId) {
     objectPath = rawUrl;
   }
 
-  if (!objectPath || objectPath.includes("//")) return null;
+  if (hasUnsafePathSegments(objectPath)) return null;
   const segments = objectPath.split("/");
-  if (segments.some((segment) => segment === "" || segment === "." || segment === "..")) {
-    return null;
-  }
 
   if (bucket === LEGACY_BUCKET) {
-    const exactMatch = PREFIXED_UUID_WEBP.exec(objectPath);
-    if (exactMatch && exactMatch[1].toLowerCase() === normalizedReportId) {
+    if (segments.length !== 3) return null;
+    const [rootSegment, folderSegment, fileSegment] = segments;
+    if (rootSegment !== LEGACY_PREFIX) return null;
+    if (folderSegment.toLowerCase() !== normalizedReportId) return null;
+
+    const uuidMatch = UUID_WEBP_FILENAME.exec(fileSegment);
+    if (uuidMatch) {
       return {
         bucket,
         objectPath,
-        destinationPath: `${normalizedReportId}/${exactMatch[2].toLowerCase()}.webp`,
+        destinationPath: `${normalizedReportId}/${uuidMatch[1].toLowerCase()}.webp`,
       };
     }
-    if (PREFIXED_LEGACY_WEBP.test(objectPath)) {
+
+    if (SAFE_LEGACY_WEBP_FILENAME.test(fileSegment)) {
       return {
         bucket,
         objectPath,
         destinationPath: `${normalizedReportId}/${deterministicUuid(objectPath)}.webp`,
       };
     }
+
     return null;
   }
 
@@ -135,56 +360,176 @@ function isMissingObjectError(error) {
     error && (
       error.status === 404 ||
       error.statusCode === 404 ||
+      error.statusCode === "404" ||
       error.code?.toLowerCase() === "not_found" ||
       error.message?.toLowerCase().includes("not found")
     ),
   );
 }
 
-async function readObject(client, bucket, objectPath) {
+function isAlreadyExistsError(error) {
+  return Boolean(
+    error && (
+      error.status === 409 ||
+      error.statusCode === 409 ||
+      error.statusCode === "409" ||
+      error.message?.toLowerCase().includes("already exists") ||
+      error.message?.toLowerCase().includes("duplicate")
+    ),
+  );
+}
+
+async function readObjectDetailed(client, bucket, objectPath) {
   const { data, error } = await client.storage.from(bucket).download(objectPath);
-  if (error || !data) return null;
+  if (error) {
+    if (isMissingObjectError(error)) {
+      return { status: "missing" };
+    }
+    return { status: "error", error };
+  }
+  if (!data) {
+    return { status: "error", error: new Error("Missing object payload.") };
+  }
   const bytes = Buffer.from(await data.arrayBuffer());
-  if (bytes.length < 1 || bytes.length > MAX_BYTES) return null;
+  if (bytes.length < 1 || bytes.length > MAX_BYTES) {
+    return { status: "invalid" };
+  }
   return {
+    status: "ok",
     bytes,
     hash: digest(bytes),
     contentType: data.type || "image/webp",
   };
 }
 
-async function verifiedTransfer(client, source) {
-  const original = await readObject(client, source.bucket, source.objectPath);
-  if (!original) return false;
+async function verifyDestinationMatchesReceipt(client, receipt) {
+  if (!isValidReceipt(receipt)) return false;
+  const destRead = await readObjectDetailed(client, PRIVATE_BUCKET, receipt.destinationPath);
+  return (
+    destRead.status === "ok" &&
+    destRead.bytes.length === receipt.byteLength &&
+    destRead.hash === receipt.sha256
+  );
+}
 
+async function ensureVerifiedCopy({ client, reportId, source, existingObjectPath, receiptStore }) {
+  const normalizedReportId = reportId.toLowerCase();
+  const receiptQuery = {
+    reportId: normalizedReportId,
+    sourceBucket: source.bucket,
+    sourcePath: source.objectPath,
+    destinationPath: source.destinationPath,
+  };
   const alreadyPrivate =
     source.bucket === PRIVATE_BUCKET && source.objectPath === source.destinationPath;
-  if (!alreadyPrivate) {
+
+  const sourceRead = await readObjectDetailed(client, source.bucket, source.objectPath);
+
+  if (sourceRead.status === "ok") {
+    if (alreadyPrivate) {
+      const receipt = normalizeReceipt({
+        ...receiptQuery,
+        sha256: sourceRead.hash,
+        byteLength: sourceRead.bytes.length,
+        verifiedAt: new Date().toISOString(),
+      });
+      await receiptStore.set(receipt);
+      return { ok: true, receipt };
+    }
+
+    let destinationExisted = false;
+    if (existingObjectPath === source.destinationPath) {
+      const existingDest = await readObjectDetailed(
+        client,
+        PRIVATE_BUCKET,
+        source.destinationPath,
+      );
+      if (existingDest.status === "ok") {
+        if (
+          existingDest.bytes.length !== sourceRead.bytes.length ||
+          existingDest.hash !== sourceRead.hash
+        ) {
+          return { ok: false, reason: "unverified_resume" };
+        }
+        const receipt = normalizeReceipt({
+          ...receiptQuery,
+          sha256: sourceRead.hash,
+          byteLength: sourceRead.bytes.length,
+          verifiedAt: new Date().toISOString(),
+        });
+        await receiptStore.set(receipt);
+        return { ok: true, receipt };
+      }
+      if (existingDest.status === "invalid") {
+        return { ok: false, reason: "unverified_resume" };
+      }
+      if (existingDest.status === "error") {
+        return { ok: false, reason: "retry" };
+      }
+    }
+
     const { error: uploadError } = await client.storage.from(PRIVATE_BUCKET).upload(
       source.destinationPath,
-      original.bytes,
+      sourceRead.bytes,
       {
         upsert: false,
-        contentType: original.contentType,
+        contentType: sourceRead.contentType,
         cacheControl: "3600",
       },
     );
-    // Allow idempotent continuation if the exact bytes already exist at destinationPath,
-    // verified strictly via readback hash comparison below.
-    if (uploadError && !uploadError.message?.toLowerCase().includes("already exists")) {
-      const existing = await readObject(client, PRIVATE_BUCKET, source.destinationPath);
-      if (!existing || existing.bytes.length !== original.bytes.length || existing.hash !== original.hash) {
-        return false;
+
+    if (uploadError) {
+      if (isAlreadyExistsError(uploadError)) {
+        destinationExisted = true;
+      } else {
+        return { ok: false, reason: "retry" };
       }
     }
+
+    const copied = await readObjectDetailed(client, PRIVATE_BUCKET, source.destinationPath);
+    if (
+      copied.status !== "ok" ||
+      copied.bytes.length !== sourceRead.bytes.length ||
+      copied.hash !== sourceRead.hash
+    ) {
+      return {
+        ok: false,
+        reason: destinationExisted ? "unverified_resume" : "retry",
+      };
+    }
+
+    const receipt = normalizeReceipt({
+      ...receiptQuery,
+      sha256: sourceRead.hash,
+      byteLength: sourceRead.bytes.length,
+      verifiedAt: new Date().toISOString(),
+    });
+    await receiptStore.set(receipt);
+    return { ok: true, receipt };
   }
 
-  const copied = alreadyPrivate
-    ? original
-    : await readObject(client, PRIVATE_BUCKET, source.destinationPath);
-  return Boolean(
-    copied && copied.bytes.length === original.bytes.length && copied.hash === original.hash,
-  );
+  if (sourceRead.status === "missing") {
+    const receipt = await receiptStore.get(receiptQuery);
+    if (receipt && isValidReceipt(receipt)) {
+      const matches = await verifyDestinationMatchesReceipt(client, receipt);
+      if (matches) {
+        return { ok: true, receipt };
+      }
+      return { ok: false, reason: "unverified_resume" };
+    }
+
+    if (existingObjectPath === source.destinationPath) {
+      return { ok: false, reason: "unverified_resume" };
+    }
+
+    const destRead = await readObjectDetailed(client, PRIVATE_BUCKET, source.destinationPath);
+    if (destRead.status === "ok" || destRead.status === "invalid") {
+      return { ok: false, reason: "unverified_resume" };
+    }
+    return { ok: false, reason: "retry" };
+  }
+
+  return { ok: false, reason: "retry" };
 }
 
 async function inventoryBugReports(client) {
@@ -195,11 +540,60 @@ async function inventoryBugReports(client) {
       .select("id,screenshot_url,screenshot_object_path")
       .order("id", { ascending: true })
       .range(from, from + INVENTORY_PAGE_SIZE - 1);
-    if (error) throw new Error("Unable to inventory legacy bug report screenshots.");
-    const page = data ?? [];
-    rows.push(...page);
-    if (page.length < INVENTORY_PAGE_SIZE) return rows;
+    if (error || !Array.isArray(data)) {
+      throw new Error("Unable to inventory legacy bug report screenshots.");
+    }
+    rows.push(...data);
+    if (data.length < INVENTORY_PAGE_SIZE) return rows;
   }
+}
+
+async function inventoryStorageObjects(client, bucket, rootPrefix = "") {
+  const objects = new Set();
+  const visitedPrefixes = new Set();
+
+  async function walk(prefix, depth) {
+    if (depth > MAX_STORAGE_LIST_DEPTH) {
+      throw new Error(`Storage inventory exceeded maximum depth for ${bucket}.`);
+    }
+    if (visitedPrefixes.has(prefix)) return;
+    visitedPrefixes.add(prefix);
+
+    for (let offset = 0; ; offset += STORAGE_LIST_PAGE_SIZE) {
+      const { data, error } = await client.storage.from(bucket).list(prefix, {
+        limit: STORAGE_LIST_PAGE_SIZE,
+        offset,
+        sortBy: { column: "name", order: "asc" },
+      });
+      if (error || !Array.isArray(data)) {
+        throw new Error(`Unable to inventory storage objects for ${bucket}.`);
+      }
+
+      for (const entry of data) {
+        if (
+          !entry ||
+          typeof entry.name !== "string" ||
+          !entry.name ||
+          entry.name === "." ||
+          entry.name === ".."
+        ) {
+          continue;
+        }
+        const fullPath = prefix ? `${prefix}/${entry.name}` : entry.name;
+        const isFile = entry.id != null || entry.metadata != null;
+        if (isFile) {
+          objects.add(fullPath);
+        } else {
+          await walk(fullPath, depth + 1);
+        }
+      }
+
+      if (data.length < STORAGE_LIST_PAGE_SIZE) break;
+    }
+  }
+
+  await walk(rootPrefix, 0);
+  return objects;
 }
 
 async function setBugScreenshotObjectPath(client, id, originalUrl, destinationPath) {
@@ -227,109 +621,338 @@ export async function runBugScreenshotMigration({
   projectUrl,
   execute = false,
   logger = console,
+  receiptStore = createMemoryReceiptStore(),
 }) {
-  const reportRows = await inventoryBugReports(client);
-  const candidates = [];
+  const [reportRows, legacyObjects, privateObjects] = await Promise.all([
+    inventoryBugReports(client),
+    inventoryStorageObjects(client, LEGACY_BUCKET, LEGACY_PREFIX),
+    inventoryStorageObjects(client, PRIVATE_BUCKET, ""),
+  ]);
+
+  const rowsById = new Map();
+  const sourceReferences = new Map();
+  const parsedCandidates = [];
   let alreadyPrivate = 0;
   let invalidScreenshotUrls = 0;
+  let quarantined = 0;
+
+  function addSourceReference(sKey, reportId) {
+    let refs = sourceReferences.get(sKey);
+    if (!refs) {
+      refs = new Set();
+      sourceReferences.set(sKey, refs);
+    }
+    refs.add(reportId);
+  }
 
   for (const row of reportRows) {
+    if (typeof row.id === "string") {
+      rowsById.set(row.id.toLowerCase(), row);
+    }
+
     if (!row.screenshot_url) {
       if (row.screenshot_object_path) alreadyPrivate += 1;
       continue;
     }
+
+    const legacyRef = extractLegacySourceRef(row.screenshot_url, projectUrl);
+    if (legacyRef) {
+      addSourceReference(sourceKey(legacyRef.bucket, legacyRef.objectPath), row.id);
+    }
+
     const source = parseLegacyBugScreenshotUrl(row.screenshot_url, projectUrl, row.id);
     if (!source) {
       invalidScreenshotUrls += 1;
+      quarantined += 1;
       continue;
     }
-    candidates.push({ row, source });
+
+    if (source.bucket === LEGACY_BUCKET) {
+      addSourceReference(sourceKey(source.bucket, source.objectPath), row.id);
+    }
+
+    if (
+      row.screenshot_object_path &&
+      row.screenshot_object_path !== source.destinationPath
+    ) {
+      quarantined += 1;
+      continue;
+    }
+
+    parsedCandidates.push({ row, source });
   }
 
-  const result = {
-    execute,
-    candidates: candidates.length,
-    migrated: 0,
-    alreadyPrivate,
-    invalidScreenshotUrls,
-    retry: 0,
+  const ambiguousSourceKeys = new Set();
+  for (const [sKey, refs] of sourceReferences.entries()) {
+    if (refs.size > 1) {
+      ambiguousSourceKeys.add(sKey);
+    }
+  }
+
+  const candidates = [];
+  for (const candidate of parsedCandidates) {
+    const sKey = sourceKey(candidate.source.bucket, candidate.source.objectPath);
+    if (ambiguousSourceKeys.has(sKey)) {
+      continue;
+    }
+    candidates.push(candidate);
+  }
+
+  // Reconcile legacy storage objects against DB rows and durable receipts.
+  const leftoverVerifiedRetirements = [];
+  let unreconciledLegacyObjects = 0;
+  for (const objectPath of legacyObjects) {
+    const sKey = sourceKey(LEGACY_BUCKET, objectPath);
+    if (sourceReferences.has(sKey)) continue;
+
+    const receipts =
+      typeof receiptStore.findBySource === "function"
+        ? await receiptStore.findBySource(LEGACY_BUCKET, objectPath)
+        : [];
+    const matchingReceipt = receipts.find((receipt) => {
+      if (!isValidReceipt(receipt)) return false;
+      const matchedRow = rowsById.get(receipt.reportId.toLowerCase());
+      return Boolean(
+        matchedRow &&
+          !matchedRow.screenshot_url &&
+          matchedRow.screenshot_object_path === receipt.destinationPath,
+      );
+    });
+
+    if (matchingReceipt) {
+      leftoverVerifiedRetirements.push({
+        sKey,
+        source: {
+          bucket: LEGACY_BUCKET,
+          objectPath,
+          destinationPath: matchingReceipt.destinationPath,
+        },
+        receipt: matchingReceipt,
+      });
+    } else {
+      unreconciledLegacyObjects += 1;
+    }
+  }
+
+  const ambiguousReferences = ambiguousSourceKeys.size;
+  let unverifiedResume = 0;
+  let retry = 0;
+  let migrated = 0;
+  let retiredSources = 0;
+  let pendingLeftoverRetirements = leftoverVerifiedRetirements.length;
+
+  const buildResult = () => {
+    const unresolved = {
+      quarantined,
+      ambiguousReferences,
+      unreconciledLegacyObjects,
+      unverifiedResume,
+      retry,
+      total:
+        quarantined +
+        ambiguousReferences +
+        unreconciledLegacyObjects +
+        unverifiedResume +
+        retry,
+    };
+    const complete =
+      unresolved.total === 0 &&
+      migrated === candidates.length &&
+      pendingLeftoverRetirements === 0;
+
+    return {
+      execute,
+      complete,
+      candidates: candidates.length,
+      migrated,
+      retiredSources,
+      alreadyPrivate,
+      invalidScreenshotUrls,
+      quarantined,
+      ambiguousReferences,
+      unreconciledLegacyObjects,
+      retry,
+      inventory: {
+        totalRows: reportRows.length,
+        legacyObjects: legacyObjects.size,
+        privateObjects: privateObjects.size,
+      },
+      unresolved,
+    };
   };
 
   if (!execute) {
+    const result = buildResult();
     logger.info("Bug screenshot migration dry-run counts", result);
     return result;
   }
 
+  const remainingSourceRefs = new Map(
+    Array.from(sourceReferences.entries(), ([sKey, refs]) => [sKey, new Set(refs)]),
+  );
+  const retirementQueue = new Map();
+
+  // Phase 1: Copy + byte-verify + durable receipt + update DB rows.
   for (const { row, source } of candidates) {
     try {
-      if (
-        row.screenshot_object_path &&
-        row.screenshot_object_path !== source.destinationPath
-      ) {
-        result.retry += 1;
-        continue;
-      }
-
-      const existingDestination = row.screenshot_object_path
-        ? await readObject(client, PRIVATE_BUCKET, source.destinationPath)
-        : null;
-      if (!existingDestination && !(await verifiedTransfer(client, source))) {
-        result.retry += 1;
+      const sKey = sourceKey(source.bucket, source.objectPath);
+      const copyResult = await ensureVerifiedCopy({
+        client,
+        reportId: row.id,
+        source,
+        existingObjectPath: row.screenshot_object_path,
+        receiptStore,
+      });
+      if (!copyResult.ok) {
+        if (copyResult.reason === "unverified_resume") {
+          unverifiedResume += 1;
+        } else {
+          retry += 1;
+        }
         continue;
       }
 
       if (!row.screenshot_object_path) {
-        if (
-          !(await setBugScreenshotObjectPath(
-            client,
-            row.id,
-            row.screenshot_url,
-            source.destinationPath,
-          ))
-        ) {
-          result.retry += 1;
-          continue;
-        }
-      }
-
-      const sourceIsDestination =
-        source.bucket === PRIVATE_BUCKET && source.objectPath === source.destinationPath;
-      if (!sourceIsDestination) {
-        const { error: removeError } = await client.storage
-          .from(source.bucket)
-          .remove([source.objectPath]);
-        if (removeError && !isMissingObjectError(removeError)) {
-          result.retry += 1;
-          continue;
-        }
-      }
-
-      if (
-        !(await clearBugLegacyUrl(
+        const pathUpdated = await setBugScreenshotObjectPath(
           client,
           row.id,
           row.screenshot_url,
           source.destinationPath,
-        ))
-      ) {
-        result.retry += 1;
+        );
+        if (!pathUpdated) {
+          retry += 1;
+          continue;
+        }
+      }
+
+      const urlCleared = await clearBugLegacyUrl(
+        client,
+        row.id,
+        row.screenshot_url,
+        source.destinationPath,
+      );
+      if (!urlCleared) {
+        retry += 1;
         continue;
       }
-      result.migrated += 1;
+
+      const refs = remainingSourceRefs.get(sKey);
+      if (refs) {
+        refs.delete(row.id);
+      }
+      migrated += 1;
+
+      const sourceIsDestination =
+        source.bucket === PRIVATE_BUCKET && source.objectPath === source.destinationPath;
+      if (!sourceIsDestination && legacyObjects.has(source.objectPath)) {
+        retirementQueue.set(sKey, {
+          sKey,
+          source,
+          receipt: copyResult.receipt,
+          fromLeftover: false,
+        });
+      }
     } catch {
-      result.retry += 1;
+      retry += 1;
     }
   }
 
+  for (const leftover of leftoverVerifiedRetirements) {
+    if (!retirementQueue.has(leftover.sKey)) {
+      retirementQueue.set(leftover.sKey, {
+        ...leftover,
+        fromLeftover: true,
+      });
+    }
+  }
+
+  // Phase 2: Retire legacy sources ONLY after complete reference reconciliation
+  // and durable receipt + live destination SHA-256 verification.
+  for (const item of retirementQueue.values()) {
+    try {
+      const remainingRefs = remainingSourceRefs.get(item.sKey);
+      if (
+        ambiguousSourceKeys.has(item.sKey) ||
+        (remainingRefs && remainingRefs.size > 0)
+      ) {
+        continue;
+      }
+
+      const persistedReceipt = await receiptStore.get({
+        reportId: item.receipt.reportId,
+        sourceBucket: item.source.bucket,
+        sourcePath: item.source.objectPath,
+        destinationPath: item.source.destinationPath,
+      });
+      if (
+        !persistedReceipt ||
+        persistedReceipt.sha256 !== item.receipt.sha256 ||
+        persistedReceipt.byteLength !== item.receipt.byteLength ||
+        !(await verifyDestinationMatchesReceipt(client, persistedReceipt))
+      ) {
+        unverifiedResume += 1;
+        continue;
+      }
+
+      const { error: removeError } = await client.storage
+        .from(item.source.bucket)
+        .remove([item.source.objectPath]);
+      if (removeError && !isMissingObjectError(removeError)) {
+        retry += 1;
+        continue;
+      }
+
+      retiredSources += 1;
+      if (item.fromLeftover) {
+        pendingLeftoverRetirements -= 1;
+      }
+    } catch {
+      retry += 1;
+    }
+  }
+
+  const result = buildResult();
   logger.info("Bug screenshot migration execute counts", result);
   return result;
 }
 
-async function main() {
-  const args = process.argv.slice(2);
-  if (args.some((argument) => argument !== "--execute")) {
-    throw new Error("Usage: node tools/migrations/migrate-bug-screenshots.mjs [--execute]");
+export function parseCliArgs(args) {
+  let execute = false;
+  let receiptFile = null;
+
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === "--execute") {
+      execute = true;
+    } else if (arg.startsWith("--receipt-file=")) {
+      const value = arg.slice("--receipt-file=".length).trim();
+      if (!value) {
+        throw new Error(
+          "Usage: node tools/migrations/migrate-bug-screenshots.mjs [--execute] [--receipt-file <path>]",
+        );
+      }
+      receiptFile = value;
+    } else if (arg === "--receipt-file") {
+      const value = args[i + 1]?.trim();
+      if (!value || value.startsWith("--")) {
+        throw new Error(
+          "Usage: node tools/migrations/migrate-bug-screenshots.mjs [--execute] [--receipt-file <path>]",
+        );
+      }
+      receiptFile = value;
+      i += 1;
+    } else {
+      throw new Error(
+        "Usage: node tools/migrations/migrate-bug-screenshots.mjs [--execute] [--receipt-file <path>]",
+      );
+    }
   }
+
+  return { execute, receiptFile };
+}
+
+async function main() {
+  const { execute, receiptFile } = parseCliArgs(process.argv.slice(2));
   const projectUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
   const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
   if (!projectUrl || !serviceRoleKey) {
@@ -339,11 +962,19 @@ async function main() {
   const client = createClient(projectUrl, serviceRoleKey, {
     auth: { persistSession: false, autoRefreshToken: false },
   });
-  await runBugScreenshotMigration({
+  const receiptStore = receiptFile
+    ? createFileReceiptStore(receiptFile)
+    : createMemoryReceiptStore();
+  const result = await runBugScreenshotMigration({
     client,
     projectUrl,
-    execute: args.includes("--execute"),
+    execute,
+    receiptStore,
   });
+
+  if (execute && !result.complete) {
+    process.exitCode = 1;
+  }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

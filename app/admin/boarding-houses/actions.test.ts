@@ -8,7 +8,7 @@ let listings = new Map<string, { id: string; slug: string }>();
 let applications = new Map<string, { id: string; status: string }>();
 let reports = new Map<string, { id: string; status: string }>();
 let rpcCalls: Array<{ fn: string; args: Record<string, unknown> }> = [];
-let rpcError: { message: string } | null = null;
+let rpcError: { code?: string; message: string } | null = null;
 let lastReportUpdate: Record<string, unknown> | null = null;
 
 function makeServiceClient() {
@@ -149,11 +149,15 @@ test.beforeEach(() => {
   lastReportUpdate = null;
 });
 
+const LISTING_REVISION = "2026-12-04T07:00:00.123456+00:00";
+
 test("publishBoardingHouseListingResult revalidates cache, /owner, and /boarding-houses/[slug]", async () => {
   const { publishBoardingHouseListingResult } = await actions;
   listings.set("bh-1", { id: "bh-1", slug: "sunshine-dorm" });
 
-  const result = await publishBoardingHouseListingResult(makeForm({ id: "bh-1" }));
+  const result = await publishBoardingHouseListingResult(
+    makeForm({ id: "bh-1", expectedUpdatedAt: LISTING_REVISION }),
+  );
   assert.deepEqual(result, { message: "Listing published." });
   assert.equal(revalidatedBoardingCache, 1);
   assert.ok(revalidatedPaths.includes("/admin/boarding-houses"));
@@ -163,9 +167,27 @@ test("publishBoardingHouseListingResult revalidates cache, /owner, and /boarding
   assert.ok(revalidatedPaths.includes("/"));
 });
 
+test("moderate listing rejects missing or blank expectedUpdatedAt before touching DB or RPC", async () => {
+  const { publishBoardingHouseListingResult, suspendBoardingHouseListingResult } = await actions;
+  listings.set("bh-1", { id: "bh-1", slug: "sunshine-dorm" });
+
+  const missing = await publishBoardingHouseListingResult(makeForm({ id: "bh-1" }));
+  assert.match(missing.error ?? "", /missing listing revision token.*reload/i);
+  assert.equal(rpcCalls.length, 0);
+  assert.equal(revalidatedBoardingCache, 0);
+
+  const blank = await suspendBoardingHouseListingResult(
+    makeForm({ id: "bh-1", expectedUpdatedAt: "   " }),
+  );
+  assert.match(blank.error ?? "", /missing listing revision token.*reload/i);
+  assert.equal(rpcCalls.length, 0);
+});
+
 test("moderate listing returns error when listing ID does not exist", async () => {
   const { suspendBoardingHouseListingResult } = await actions;
-  const result = await suspendBoardingHouseListingResult(makeForm({ id: "missing-bh" }));
+  const result = await suspendBoardingHouseListingResult(
+    makeForm({ id: "missing-bh", expectedUpdatedAt: LISTING_REVISION }),
+  );
   assert.deepEqual(result, { error: "Listing not found." });
   assert.equal(rpcCalls.length, 0);
   assert.equal(revalidatedBoardingCache, 0);
@@ -232,20 +254,19 @@ test("publishBoardingHouseListingResult forwards expectedUpdatedAt revision toke
   const bad = await publishBoardingHouseListingResult(
     makeForm({ id: "bh-1", expectedUpdatedAt: "not-a-timestamp" }),
   );
-  assert.deepEqual(bad, { error: "Invalid listing revision timestamp." });
+  assert.match(bad.error ?? "", /invalid listing revision timestamp.*reload/i);
   assert.equal(rpcCalls.length, 0);
 
-  // Conflict raised by moderate_boarding_house_listing aborts revalidation.
+  // Conflict raised by moderate_boarding_house_listing aborts revalidation and provides reload guidance.
   revalidatedBoardingCache = 0;
   rpcError = {
+    code: "40001",
     message: "Listing changed while review was open; reload and review again.",
   };
   const conflict = await publishBoardingHouseListingResult(
     makeForm({ id: "bh-1", expectedUpdatedAt: revision }),
   );
-  assert.deepEqual(conflict, {
-    error: "Listing changed while review was open; reload and review again.",
-  });
+  assert.match(conflict.error ?? "", /changed while your review was open.*reload/i);
   assert.equal(revalidatedBoardingCache, 0);
 });
 

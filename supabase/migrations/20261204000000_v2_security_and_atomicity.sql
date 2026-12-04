@@ -43,6 +43,37 @@ ALTER TABLE public.bug_reports
 ALTER TABLE public.owner_verification_documents
   ADD COLUMN IF NOT EXISTS uploaded_at TIMESTAMPTZ;
 
+-- Reconcile pre-existing pending owner applications ONLY when a real,
+-- non-empty, correctly path-bound object is retained in storage.objects.
+-- Missing, expired, or unbound metadata stays NULL so approval remains blocked
+-- and the applicant can safely withdraw and re-submit.
+UPDATE public.owner_verification_documents AS doc
+SET uploaded_at = COALESCE(obj.created_at, doc.created_at, pg_catalog.now())
+FROM public.owner_applications AS app
+JOIN storage.objects AS obj
+  ON obj.bucket_id = 'boarding-house-verification'
+WHERE doc.application_id = app.id
+  AND app.status = 'pending'::public.owner_application_status
+  AND doc.user_id = app.user_id
+  AND doc.storage_bucket = 'boarding-house-verification'
+  AND doc.storage_path IS NOT NULL
+  AND pg_catalog.btrim(doc.storage_path) <> ''
+  AND obj.name = doc.storage_path
+  AND doc.uploaded_at IS NULL
+  AND doc.deletion_started_at IS NULL
+  AND (doc.delete_after IS NULL OR doc.delete_after > pg_catalog.now())
+  AND doc.storage_path ~* (
+    '^' || app.user_id::TEXT || '/' || app.id::TEXT
+    || '/(identity|authority)-[0-9]{1,16}-[a-z0-9.-]*$'
+  )
+  AND (
+    (obj.metadata->>'size') IS NULL
+    OR (
+      (obj.metadata->>'size') ~ '^[0-9]+$'
+      AND (obj.metadata->>'size')::BIGINT > 0
+    )
+  );
+
 -- Verification document registration and Storage uploads must go strictly
 -- through server-side service_role actions so uploaded_at is server-confirmed.
 DROP POLICY IF EXISTS "Users can create their own verification document rows"
@@ -171,6 +202,113 @@ REVOKE ALL ON FUNCTION public.approve_owner_application(UUID, UUID, TEXT)
 GRANT EXECUTE ON FUNCTION public.approve_owner_application(UUID, UUID, TEXT)
   TO service_role;
 
+CREATE OR REPLACE FUNCTION public.confirm_owner_verification_document_atomic(
+  p_application_id UUID,
+  p_user_id UUID,
+  p_document_id UUID
+)
+RETURNS VOID
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+  app public.owner_applications%ROWTYPE;
+  v_updated INTEGER;
+BEGIN
+  IF p_application_id IS NULL OR p_user_id IS NULL OR p_document_id IS NULL THEN
+    RAISE EXCEPTION 'invalid_verification_document_confirmation' USING ERRCODE = '22023';
+  END IF;
+
+  SELECT * INTO app
+  FROM public.owner_applications
+  WHERE id = p_application_id
+  FOR UPDATE;
+
+  IF NOT FOUND OR app.user_id <> p_user_id THEN
+    RAISE EXCEPTION 'application_not_found' USING ERRCODE = 'P0002';
+  END IF;
+
+  IF app.status <> 'pending'::public.owner_application_status THEN
+    RAISE EXCEPTION 'application_not_pending' USING ERRCODE = 'P0002';
+  END IF;
+
+  UPDATE public.owner_verification_documents
+  SET uploaded_at = pg_catalog.now()
+  WHERE id = p_document_id
+    AND application_id = p_application_id
+    AND user_id = p_user_id
+    AND deletion_started_at IS NULL;
+
+  GET DIAGNOSTICS v_updated = ROW_COUNT;
+  IF v_updated <> 1 THEN
+    RAISE EXCEPTION 'verification_document_not_found' USING ERRCODE = 'P0002';
+  END IF;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.confirm_owner_verification_document_atomic(UUID, UUID, UUID)
+  FROM PUBLIC, anon, authenticated, service_role;
+GRANT EXECUTE ON FUNCTION public.confirm_owner_verification_document_atomic(UUID, UUID, UUID)
+  TO service_role;
+
+CREATE OR REPLACE FUNCTION public.cancel_pending_owner_application_atomic(
+  p_application_id UUID,
+  p_user_id UUID,
+  p_reason TEXT DEFAULT NULL
+)
+RETURNS TABLE (
+  id UUID,
+  storage_path TEXT
+)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+  app public.owner_applications%ROWTYPE;
+BEGIN
+  IF p_application_id IS NULL OR p_user_id IS NULL THEN
+    RAISE EXCEPTION 'invalid_application_cancellation' USING ERRCODE = '22023';
+  END IF;
+
+  SELECT * INTO app
+  FROM public.owner_applications
+  WHERE public.owner_applications.id = p_application_id
+  FOR UPDATE;
+
+  IF NOT FOUND OR app.user_id <> p_user_id THEN
+    RAISE EXCEPTION 'application_not_found' USING ERRCODE = 'P0002';
+  END IF;
+
+  IF app.status <> 'pending'::public.owner_application_status THEN
+    RAISE EXCEPTION 'application_not_pending' USING ERRCODE = 'P0002';
+  END IF;
+
+  UPDATE public.owner_applications
+  SET status = 'withdrawn'::public.owner_application_status,
+      decided_at = pg_catalog.now(),
+      reviewer_note = COALESCE(
+        NULLIF(pg_catalog.btrim(p_reason), ''),
+        'Withdrawn by applicant before verification completed'
+      )
+  WHERE public.owner_applications.id = p_application_id;
+
+  RETURN QUERY
+  UPDATE public.owner_verification_documents AS doc
+  SET uploaded_at = NULL,
+      delete_after = LEAST(COALESCE(doc.delete_after, pg_catalog.now()), pg_catalog.now())
+  WHERE doc.application_id = p_application_id
+    AND doc.user_id = p_user_id
+  RETURNING doc.id, doc.storage_path;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.cancel_pending_owner_application_atomic(UUID, UUID, TEXT)
+  FROM PUBLIC, anon, authenticated, service_role;
+GRANT EXECUTE ON FUNCTION public.cancel_pending_owner_application_atomic(UUID, UUID, TEXT)
+  TO service_role;
+
 -- ============================================================================
 -- 3. DB-enforced owner moderation & atomic listing/offering/photo update
 -- ============================================================================
@@ -237,6 +375,31 @@ DROP POLICY IF EXISTS "Owners can manage their boarding house listing photos"
 DROP POLICY IF EXISTS "Owners can delete their boarding house listing photos"
   ON storage.objects;
 
+CREATE TABLE IF NOT EXISTS public.owner_listing_write_operations (
+  operation_id UUID PRIMARY KEY,
+  listing_id UUID NOT NULL REFERENCES public.boarding_house_listings(id) ON DELETE CASCADE,
+  actor_id UUID NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('committed', 'reconciled')),
+  staged_paths TEXT[] NOT NULL DEFAULT '{}'::TEXT[],
+  retired_paths TEXT[] NOT NULL DEFAULT '{}'::TEXT[],
+  created_at TIMESTAMPTZ NOT NULL DEFAULT pg_catalog.now(),
+  reconciled_at TIMESTAMPTZ
+);
+
+CREATE INDEX IF NOT EXISTS idx_owner_listing_write_operations_listing
+  ON public.owner_listing_write_operations (listing_id, created_at DESC);
+
+ALTER TABLE public.owner_listing_write_operations ENABLE ROW LEVEL SECURITY;
+
+REVOKE ALL ON TABLE public.owner_listing_write_operations
+  FROM PUBLIC, anon, authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.owner_listing_write_operations
+  TO service_role;
+
+DROP FUNCTION IF EXISTS public.update_owner_listing_atomic(
+  UUID, UUID, UUID, TEXT, TIMESTAMPTZ, BOOLEAN, JSONB, JSONB, JSONB, TEXT
+);
+
 CREATE OR REPLACE FUNCTION public.update_owner_listing_atomic(
   p_listing_id UUID,
   p_owner_id UUID,
@@ -247,7 +410,10 @@ CREATE OR REPLACE FUNCTION public.update_owner_listing_atomic(
   p_listing_patch JSONB,
   p_offerings JSONB,
   p_photos JSONB,
-  p_moderation_event_type TEXT
+  p_moderation_event_type TEXT,
+  p_operation_id UUID DEFAULT NULL,
+  p_staged_paths TEXT[] DEFAULT '{}'::TEXT[],
+  p_retired_paths TEXT[] DEFAULT '{}'::TEXT[]
 )
 RETURNS TABLE (
   listing_id UUID,
@@ -507,27 +673,55 @@ BEGIN
     NULL
   );
 
+  IF p_operation_id IS NOT NULL THEN
+    INSERT INTO public.owner_listing_write_operations (
+      operation_id,
+      listing_id,
+      actor_id,
+      status,
+      staged_paths,
+      retired_paths
+    )
+    VALUES (
+      p_operation_id,
+      p_listing_id,
+      p_actor_id,
+      'committed',
+      COALESCE(p_staged_paths, ARRAY[]::TEXT[]),
+      COALESCE(p_retired_paths, ARRAY[]::TEXT[])
+    )
+    ON CONFLICT (operation_id) DO NOTHING;
+  END IF;
+
   RETURN QUERY SELECT p_listing_id, v_next_status, v_next_updated_at;
 END;
 $$;
 
 REVOKE ALL ON FUNCTION public.update_owner_listing_atomic(
-  UUID, UUID, UUID, TEXT, TIMESTAMPTZ, BOOLEAN, JSONB, JSONB, JSONB, TEXT
+  UUID, UUID, UUID, TEXT, TIMESTAMPTZ, BOOLEAN, JSONB, JSONB, JSONB, TEXT, UUID, TEXT[], TEXT[]
 ) FROM PUBLIC, anon, authenticated, service_role;
 GRANT EXECUTE ON FUNCTION public.update_owner_listing_atomic(
-  UUID, UUID, UUID, TEXT, TIMESTAMPTZ, BOOLEAN, JSONB, JSONB, JSONB, TEXT
+  UUID, UUID, UUID, TEXT, TIMESTAMPTZ, BOOLEAN, JSONB, JSONB, JSONB, TEXT, UUID, TEXT[], TEXT[]
 ) TO service_role;
 
 -- ============================================================================
 -- 4. Atomic map suggestion approval (ADD/EDIT FACILITY & ADD/EDIT ROOM)
 -- ============================================================================
 
+DROP FUNCTION IF EXISTS public.approve_map_suggestion_atomic(
+  UUID, UUID, JSONB, JSONB, UUID
+);
+
 CREATE OR REPLACE FUNCTION public.approve_map_suggestion_atomic(
   p_suggestion_id UUID,
   p_reviewer_id UUID,
-  p_facility_payload JSONB DEFAULT NULL,
-  p_room_payload JSONB DEFAULT NULL,
-  p_target_room_id UUID DEFAULT NULL
+  p_facility_payload JSONB,
+  p_room_payload JSONB,
+  p_target_room_id UUID,
+  p_expected_suggestion_type public.suggestion_type,
+  p_expected_suggestion_revision TIMESTAMPTZ,
+  p_expected_parent_facility_id UUID,
+  p_expected_target_updated_at TIMESTAMPTZ
 )
 RETURNS TABLE (
   suggestion_id UUID,
@@ -541,15 +735,21 @@ SET search_path = ''
 AS $$
 DECLARE
   v_suggestion public.suggestions%ROWTYPE;
+  v_facility public.facilities%ROWTYPE;
+  v_room public.rooms%ROWTYPE;
   v_target_id UUID;
   v_created_room_id UUID := NULL;
-  v_room_id UUID;
   v_facility_id UUID;
+  v_payload_facility_id UUID;
   v_slug TEXT;
   v_audit_payload JSONB;
 BEGIN
-  IF p_suggestion_id IS NULL OR p_reviewer_id IS NULL THEN
-    RAISE EXCEPTION 'invalid_suggestion_approval_parameters' USING ERRCODE = '22023';
+  IF p_suggestion_id IS NULL
+     OR p_reviewer_id IS NULL
+     OR p_expected_suggestion_type IS NULL
+     OR p_expected_suggestion_revision IS NULL
+  THEN
+    RAISE EXCEPTION 'missing_review_binding' USING ERRCODE = '22023';
   END IF;
 
   SELECT * INTO v_suggestion
@@ -562,7 +762,21 @@ BEGIN
     RAISE EXCEPTION 'suggestion_already_processed' USING ERRCODE = 'P0002';
   END IF;
 
+  IF v_suggestion.type <> p_expected_suggestion_type
+     OR COALESCE(v_suggestion.updated_at, v_suggestion.created_at)
+        IS DISTINCT FROM p_expected_suggestion_revision
+  THEN
+    RAISE EXCEPTION 'suggestion_stale_review' USING ERRCODE = '40001';
+  END IF;
+
   IF v_suggestion.type = 'ADD_FACILITY'::public.suggestion_type THEN
+    IF p_expected_parent_facility_id IS NOT NULL
+       OR p_target_room_id IS NOT NULL
+       OR p_expected_target_updated_at IS NOT NULL
+    THEN
+      RAISE EXCEPTION 'target_binding_mismatch' USING ERRCODE = '40001';
+    END IF;
+
     IF p_facility_payload IS NULL
        OR pg_catalog.jsonb_typeof(p_facility_payload) <> 'object'
     THEN
@@ -617,11 +831,40 @@ BEGIN
     );
 
   ELSIF v_suggestion.type = 'EDIT_FACILITY'::public.suggestion_type THEN
+    IF p_expected_parent_facility_id IS NULL
+       OR p_expected_target_updated_at IS NULL
+    THEN
+      RAISE EXCEPTION 'missing_review_binding' USING ERRCODE = '22023';
+    END IF;
+
+    IF p_target_room_id IS NOT NULL THEN
+      RAISE EXCEPTION 'target_binding_mismatch' USING ERRCODE = '40001';
+    END IF;
+
     IF v_suggestion.target_id IS NULL
        OR p_facility_payload IS NULL
        OR pg_catalog.jsonb_typeof(p_facility_payload) <> 'object'
     THEN
       RAISE EXCEPTION 'invalid_facility_payload' USING ERRCODE = '22023';
+    END IF;
+
+    IF v_suggestion.target_id <> p_expected_parent_facility_id THEN
+      RAISE EXCEPTION 'target_facility_mismatch' USING ERRCODE = '40001';
+    END IF;
+
+    SELECT * INTO v_facility
+    FROM public.facilities
+    WHERE id = v_suggestion.target_id
+    FOR UPDATE;
+
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'target_facility_not_found' USING ERRCODE = 'P0002';
+    END IF;
+
+    IF COALESCE(v_facility.updated_at, v_facility.created_at)
+       IS DISTINCT FROM p_expected_target_updated_at
+    THEN
+      RAISE EXCEPTION 'target_modified_since_review' USING ERRCODE = '40001';
     END IF;
 
     UPDATE public.facilities
@@ -691,38 +934,61 @@ BEGIN
           THEN NULLIF(p_facility_payload->>'phone', '')
         ELSE phone
       END
-    WHERE id = v_suggestion.target_id;
+    WHERE id = v_facility.id;
 
-    IF NOT FOUND THEN
-      RAISE EXCEPTION 'target_facility_not_found' USING ERRCODE = 'P0002';
-    END IF;
-
-    v_target_id := v_suggestion.target_id;
+    v_target_id := v_facility.id;
     v_audit_payload := COALESCE(
       p_facility_payload->'audit_payload',
       v_suggestion.payload
     );
 
   ELSIF v_suggestion.type = 'ADD_ROOM'::public.suggestion_type THEN
+    IF p_expected_parent_facility_id IS NULL THEN
+      RAISE EXCEPTION 'missing_review_binding' USING ERRCODE = '22023';
+    END IF;
+
+    IF p_target_room_id IS NOT NULL THEN
+      RAISE EXCEPTION 'target_binding_mismatch' USING ERRCODE = '40001';
+    END IF;
+
     IF p_room_payload IS NULL
        OR pg_catalog.jsonb_typeof(p_room_payload) <> 'object'
     THEN
       RAISE EXCEPTION 'invalid_room_payload' USING ERRCODE = '22023';
     END IF;
 
+    v_payload_facility_id := NULLIF(p_room_payload->>'facility_id', '')::UUID;
+
     IF v_suggestion.target_id IS NOT NULL
-       AND NULLIF(p_room_payload->>'facility_id', '')::UUID IS NOT NULL
-       AND NULLIF(p_room_payload->>'facility_id', '')::UUID <> v_suggestion.target_id
+       AND v_payload_facility_id IS NOT NULL
+       AND v_payload_facility_id <> v_suggestion.target_id
     THEN
-      RAISE EXCEPTION 'target_facility_mismatch' USING ERRCODE = '22023';
+      RAISE EXCEPTION 'target_facility_mismatch' USING ERRCODE = '40001';
     END IF;
 
-    v_facility_id := COALESCE(
-      v_suggestion.target_id,
-      NULLIF(p_room_payload->>'facility_id', '')::UUID
-    );
+    v_facility_id := COALESCE(v_suggestion.target_id, v_payload_facility_id);
     IF v_facility_id IS NULL THEN
       RAISE EXCEPTION 'missing_target_facility' USING ERRCODE = '22023';
+    END IF;
+
+    IF v_facility_id <> p_expected_parent_facility_id THEN
+      RAISE EXCEPTION 'target_facility_mismatch' USING ERRCODE = '40001';
+    END IF;
+
+    SELECT * INTO v_facility
+    FROM public.facilities
+    WHERE id = v_facility_id
+    FOR UPDATE;
+
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'target_facility_not_found' USING ERRCODE = 'P0002';
+    END IF;
+
+    IF p_expected_target_updated_at IS NOT NULL
+       AND COALESCE(v_facility.updated_at, v_facility.created_at)
+           IS DISTINCT FROM p_expected_target_updated_at
+    THEN
+      RAISE EXCEPTION 'target_modified_since_review' USING ERRCODE = '40001';
     END IF;
 
     INSERT INTO public.rooms (
@@ -735,7 +1001,7 @@ BEGIN
       image_credit
     )
     VALUES (
-      v_facility_id,
+      v_facility.id,
       p_room_payload->>'room_code',
       NULLIF(p_room_payload->>'name', ''),
       NULLIF(p_room_payload->>'description', ''),
@@ -745,31 +1011,61 @@ BEGIN
     )
     RETURNING id INTO v_created_room_id;
 
-    v_target_id := COALESCE(v_suggestion.target_id, v_facility_id);
+    v_target_id := COALESCE(v_suggestion.target_id, v_facility.id);
     v_audit_payload := COALESCE(
       p_room_payload->'audit_payload',
       v_suggestion.payload
     ) || pg_catalog.jsonb_build_object('roomId', v_created_room_id);
 
   ELSIF v_suggestion.type = 'EDIT_ROOM'::public.suggestion_type THEN
+    IF p_target_room_id IS NULL
+       OR p_expected_parent_facility_id IS NULL
+       OR p_expected_target_updated_at IS NULL
+    THEN
+      RAISE EXCEPTION 'missing_review_binding' USING ERRCODE = '22023';
+    END IF;
+
     IF p_room_payload IS NULL
        OR pg_catalog.jsonb_typeof(p_room_payload) <> 'object'
     THEN
       RAISE EXCEPTION 'invalid_room_payload' USING ERRCODE = '22023';
     END IF;
 
-    v_room_id := COALESCE(p_target_room_id, v_suggestion.target_id);
-    IF v_room_id IS NULL THEN
-      RAISE EXCEPTION 'missing_target_room' USING ERRCODE = '22023';
+    SELECT * INTO v_room
+    FROM public.rooms
+    WHERE id = p_target_room_id
+    FOR UPDATE;
+
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'target_room_not_found' USING ERRCODE = 'P0002';
+    END IF;
+
+    IF v_room.facility_id <> p_expected_parent_facility_id THEN
+      RAISE EXCEPTION 'target_facility_mismatch' USING ERRCODE = '40001';
+    END IF;
+
+    IF v_suggestion.target_id IS NOT NULL
+       AND v_suggestion.target_id <> v_room.id
+       AND v_suggestion.target_id <> v_room.facility_id
+    THEN
+      RAISE EXCEPTION 'target_binding_mismatch' USING ERRCODE = '40001';
+    END IF;
+
+    IF p_room_payload ? 'facility_id'
+       AND NULLIF(p_room_payload->>'facility_id', '')::UUID
+           IS DISTINCT FROM v_room.facility_id
+    THEN
+      RAISE EXCEPTION 'target_facility_mismatch' USING ERRCODE = '40001';
+    END IF;
+
+    IF COALESCE(v_room.updated_at, v_room.created_at)
+       IS DISTINCT FROM p_expected_target_updated_at
+    THEN
+      RAISE EXCEPTION 'target_modified_since_review' USING ERRCODE = '40001';
     END IF;
 
     UPDATE public.rooms
     SET
-      facility_id = CASE
-        WHEN p_room_payload ? 'facility_id'
-          THEN (p_room_payload->>'facility_id')::UUID
-        ELSE facility_id
-      END,
       room_code = CASE
         WHEN p_room_payload ? 'room_code'
           THEN p_room_payload->>'room_code'
@@ -800,17 +1096,13 @@ BEGIN
           THEN NULLIF(p_room_payload->>'image_credit', '')
         ELSE image_credit
       END
-    WHERE id = v_room_id;
+    WHERE id = v_room.id;
 
-    IF NOT FOUND THEN
-      RAISE EXCEPTION 'target_room_not_found' USING ERRCODE = 'P0002';
-    END IF;
-
-    v_target_id := COALESCE(v_suggestion.target_id, v_room_id);
+    v_target_id := COALESCE(v_suggestion.target_id, v_room.id);
     v_audit_payload := COALESCE(
       p_room_payload->'audit_payload',
       v_suggestion.payload
-    ) || pg_catalog.jsonb_build_object('roomId', v_room_id);
+    ) || pg_catalog.jsonb_build_object('roomId', v_room.id);
 
   ELSE
     RAISE EXCEPTION 'unsupported_suggestion_type' USING ERRCODE = '22023';
@@ -836,10 +1128,10 @@ END;
 $$;
 
 REVOKE ALL ON FUNCTION public.approve_map_suggestion_atomic(
-  UUID, UUID, JSONB, JSONB, UUID
+  UUID, UUID, JSONB, JSONB, UUID, public.suggestion_type, TIMESTAMPTZ, UUID, TIMESTAMPTZ
 ) FROM PUBLIC, anon, authenticated, service_role;
 GRANT EXECUTE ON FUNCTION public.approve_map_suggestion_atomic(
-  UUID, UUID, JSONB, JSONB, UUID
+  UUID, UUID, JSONB, JSONB, UUID, public.suggestion_type, TIMESTAMPTZ, UUID, TIMESTAMPTZ
 ) TO service_role;
 
 -- ============================================================================
@@ -893,13 +1185,14 @@ GRANT EXECUTE ON FUNCTION public.cleanup_security_rate_limit_buckets(INTERVAL, I
 -- ============================================================================
 
 DROP FUNCTION IF EXISTS public.moderate_boarding_house_listing(UUID, TEXT, UUID, TEXT);
+DROP FUNCTION IF EXISTS public.moderate_boarding_house_listing(UUID, TEXT, UUID, TEXT, TIMESTAMPTZ);
 
 CREATE OR REPLACE FUNCTION public.moderate_boarding_house_listing(
   p_listing_id UUID,
   p_action TEXT,
   p_actor_id UUID,
-  p_note TEXT DEFAULT NULL,
-  p_expected_updated_at TIMESTAMPTZ DEFAULT NULL
+  p_note TEXT,
+  p_expected_updated_at TIMESTAMPTZ
 )
 RETURNS VOID
 LANGUAGE plpgsql
@@ -913,6 +1206,11 @@ BEGIN
     RAISE EXCEPTION 'Invalid moderation parameters' USING ERRCODE = '22023';
   END IF;
 
+  IF p_expected_updated_at IS NULL THEN
+    RAISE EXCEPTION 'Missing listing review revision token; reload and review again.'
+      USING ERRCODE = '22023';
+  END IF;
+
   SELECT * INTO listing
   FROM public.boarding_house_listings
   WHERE id = p_listing_id
@@ -922,9 +1220,7 @@ BEGIN
     RAISE EXCEPTION 'Listing not found';
   END IF;
 
-  IF p_expected_updated_at IS NOT NULL
-     AND listing.updated_at <> p_expected_updated_at
-  THEN
+  IF listing.updated_at IS DISTINCT FROM p_expected_updated_at THEN
     RAISE EXCEPTION 'Listing changed while review was open; reload and review again.'
       USING ERRCODE = '40001';
   END IF;

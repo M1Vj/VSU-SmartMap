@@ -1,22 +1,26 @@
 "use client";
 
-import { useState, type ReactNode } from "react";
+import { useRouter } from "next/navigation";
+import { useState, useTransition, type ReactNode } from "react";
 import {
+  AlertTriangle,
   CalendarClock,
   Clock,
   Coins,
   Eye,
   MapPin,
+  RefreshCw,
   Star,
   Users,
   Wallet,
 } from "lucide-react";
 
 import {
-  publishBoardingHouseListing,
-  rejectBoardingHouseListing,
-  suspendBoardingHouseListing,
-  unpublishBoardingHouseListing,
+  publishBoardingHouseListingResult,
+  rejectBoardingHouseListingResult,
+  suspendBoardingHouseListingResult,
+  unpublishBoardingHouseListingResult,
+  type ModerationResult,
 } from "@/app/admin/boarding-houses/actions";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -300,60 +304,149 @@ export function ListingDetailDialog({
 
 export function ListingModerationActions({ listing }: { listing: AdminListing }) {
   const { id, status, updatedAt } = listing;
+  const router = useRouter();
+  const [isPending, startTransition] = useTransition();
+  const [error, setError] = useState<string | null>(null);
+  const [message, setMessage] = useState<string | null>(null);
+
+  const runModerationAction = (
+    action: (formData: FormData) => Promise<ModerationResult>,
+    formData: FormData,
+  ) => {
+    setError(null);
+    setMessage(null);
+    startTransition(async () => {
+      const result = await action(formData);
+      if (result.error) {
+        setError(result.error);
+        return;
+      }
+      setMessage(result.message ?? "Moderation decision applied.");
+      router.refresh();
+    });
+  };
+
+  const feedback = (
+    <>
+      {error && (
+        <div
+          role="alert"
+          className="mb-3 flex flex-col gap-2 rounded-xl border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive sm:flex-row sm:items-center sm:justify-between"
+        >
+          <div className="flex items-start gap-2">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+            <span>{error}</span>
+          </div>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            className="h-7 shrink-0 rounded-full text-xs"
+            onClick={() => {
+              setError(null);
+              router.refresh();
+            }}
+          >
+            <RefreshCw className="mr-1.5 h-3 w-3" aria-hidden="true" />
+            Reload queue
+          </Button>
+        </div>
+      )}
+      {message && (
+        <div
+          role="status"
+          className="mb-3 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950 dark:text-emerald-200"
+        >
+          {message}
+        </div>
+      )}
+    </>
+  );
 
   if (status === "pending_review") {
     return (
-      <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
-        <form action={publishBoardingHouseListing}>
-          <input type="hidden" name="id" value={id} />
-          <input type="hidden" name="expectedUpdatedAt" value={updatedAt} />
-          <Button size="sm" className="w-full rounded-full sm:w-auto">
-            Publish
-          </Button>
-        </form>
-        <form action={rejectBoardingHouseListing} className="flex flex-1 gap-2">
-          <input type="hidden" name="id" value={id} />
-          <input type="hidden" name="expectedUpdatedAt" value={updatedAt} />
-          <Input name="note" placeholder="Reason for rejection" className="h-9" />
-          <Button size="sm" variant="outline" className="rounded-full">
-            Reject
-          </Button>
-        </form>
+      <div>
+        {feedback}
+        <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+          <form
+            action={(formData) =>
+              runModerationAction(publishBoardingHouseListingResult, formData)
+            }
+          >
+            <input type="hidden" name="id" value={id} />
+            <input type="hidden" name="expectedUpdatedAt" value={updatedAt} />
+            <Button size="sm" className="w-full rounded-full sm:w-auto" disabled={isPending}>
+              {isPending ? "Saving..." : "Publish"}
+            </Button>
+          </form>
+          <form
+            action={(formData) =>
+              runModerationAction(rejectBoardingHouseListingResult, formData)
+            }
+            className="flex flex-1 gap-2"
+          >
+            <input type="hidden" name="id" value={id} />
+            <input type="hidden" name="expectedUpdatedAt" value={updatedAt} />
+            <Input name="note" placeholder="Reason for rejection" className="h-9" disabled={isPending} />
+            <Button size="sm" variant="outline" className="rounded-full" disabled={isPending}>
+              Reject
+            </Button>
+          </form>
+        </div>
       </div>
     );
   }
 
   if (status === "published") {
     return (
-      <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
-        <form action={unpublishBoardingHouseListing}>
-          <input type="hidden" name="id" value={id} />
-          <input type="hidden" name="expectedUpdatedAt" value={updatedAt} />
-          <Button size="sm" variant="outline" className="w-full rounded-full sm:w-auto">
-            Unpublish
-          </Button>
-        </form>
-        <form action={suspendBoardingHouseListing} className="flex flex-1 gap-2">
-          <input type="hidden" name="id" value={id} />
-          <input type="hidden" name="expectedUpdatedAt" value={updatedAt} />
-          <Input name="note" placeholder="Reason for suspension" className="h-9" />
-          <Button size="sm" variant="destructive" className="rounded-full">
-            Suspend
-          </Button>
-        </form>
+      <div>
+        {feedback}
+        <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+          <form
+            action={(formData) =>
+              runModerationAction(unpublishBoardingHouseListingResult, formData)
+            }
+          >
+            <input type="hidden" name="id" value={id} />
+            <input type="hidden" name="expectedUpdatedAt" value={updatedAt} />
+            <Button size="sm" variant="outline" className="w-full rounded-full sm:w-auto" disabled={isPending}>
+              Unpublish
+            </Button>
+          </form>
+          <form
+            action={(formData) =>
+              runModerationAction(suspendBoardingHouseListingResult, formData)
+            }
+            className="flex flex-1 gap-2"
+          >
+            <input type="hidden" name="id" value={id} />
+            <input type="hidden" name="expectedUpdatedAt" value={updatedAt} />
+            <Input name="note" placeholder="Reason for suspension" className="h-9" disabled={isPending} />
+            <Button size="sm" variant="destructive" className="rounded-full" disabled={isPending}>
+              Suspend
+            </Button>
+          </form>
+        </div>
       </div>
     );
   }
 
   if (status === "unpublished" || status === "suspended" || status === "draft") {
     return (
-      <form action={publishBoardingHouseListing}>
-        <input type="hidden" name="id" value={id} />
-        <input type="hidden" name="expectedUpdatedAt" value={updatedAt} />
-        <Button size="sm" className="rounded-full">
-          Publish
-        </Button>
-      </form>
+      <div>
+        {feedback}
+        <form
+          action={(formData) =>
+            runModerationAction(publishBoardingHouseListingResult, formData)
+          }
+        >
+          <input type="hidden" name="id" value={id} />
+          <input type="hidden" name="expectedUpdatedAt" value={updatedAt} />
+          <Button size="sm" className="rounded-full" disabled={isPending}>
+            {isPending ? "Saving..." : "Publish"}
+          </Button>
+        </form>
+      </div>
     );
   }
 
@@ -363,17 +456,24 @@ export function ListingModerationActions({ listing }: { listing: AdminListing })
     // and moves the listing into 'unpublished', which IS in the publish
     // allow-list — this is the only unblocked path back to reconsideration.
     return (
-      <div className="flex flex-col gap-1.5">
-        <form action={unpublishBoardingHouseListing}>
-          <input type="hidden" name="id" value={id} />
-          <input type="hidden" name="expectedUpdatedAt" value={updatedAt} />
-          <Button size="sm" variant="outline" className="rounded-full">
-            Reconsider (move to unpublished)
-          </Button>
-        </form>
-        <p className="text-xs text-muted-foreground">
-          Moves this listing to Unpublished so it can be reviewed and published again.
-        </p>
+      <div>
+        {feedback}
+        <div className="flex flex-col gap-1.5">
+          <form
+            action={(formData) =>
+              runModerationAction(unpublishBoardingHouseListingResult, formData)
+            }
+          >
+            <input type="hidden" name="id" value={id} />
+            <input type="hidden" name="expectedUpdatedAt" value={updatedAt} />
+            <Button size="sm" variant="outline" className="rounded-full" disabled={isPending}>
+              Reconsider (move to unpublished)
+            </Button>
+          </form>
+          <p className="text-xs text-muted-foreground">
+            Moves this listing to Unpublished so it can be reviewed and published again.
+          </p>
+        </div>
       </div>
     );
   }

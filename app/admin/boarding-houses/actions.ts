@@ -16,6 +16,13 @@ const ADMIN_PATH = "/admin/boarding-houses";
 const REPORT_STATUSES = ["open", "reviewing", "resolved", "dismissed"] as const;
 const reportStatusSchema = z.enum(REPORT_STATUSES);
 
+const MISSING_REVISION_ERROR =
+  "Missing listing revision token. Reload the queue and review the latest version before applying a decision.";
+const INVALID_REVISION_ERROR =
+  "Invalid listing revision timestamp. Reload the queue and review the latest version before applying a decision.";
+const STALE_LISTING_REVIEW_ERROR =
+  "This listing changed while your review was open. Reload the queue to inspect the latest version before trying again.";
+
 export async function approveOwnerApplicationResult(formData: FormData): Promise<ModerationResult> {
   const admin = await assertAdminAction();
   if ("error" in admin) return { error: admin.error };
@@ -83,6 +90,16 @@ async function moderateListingResult(
   const id = String(formData.get("id") ?? "").trim();
   if (!id) return { error: "Missing listing id." };
 
+  const rawExpectedUpdatedAt = formData.get("expectedUpdatedAt");
+  const expectedUpdatedAt =
+    typeof rawExpectedUpdatedAt === "string" ? rawExpectedUpdatedAt.trim() : "";
+  if (!expectedUpdatedAt) {
+    return { error: MISSING_REVISION_ERROR };
+  }
+  if (Number.isNaN(Date.parse(expectedUpdatedAt))) {
+    return { error: INVALID_REVISION_ERROR };
+  }
+
   const { data: listingRow, error: lookupError } = await admin.serviceClient
     .from("boarding_house_listings")
     .select("id, slug")
@@ -93,15 +110,6 @@ async function moderateListingResult(
   if (!listingRow) return { error: "Listing not found." };
 
   const note = String(formData.get("note") ?? "").trim() || null;
-  const rawExpectedUpdatedAt = formData.get("expectedUpdatedAt");
-  let expectedUpdatedAt: string | null = null;
-  if (typeof rawExpectedUpdatedAt === "string" && rawExpectedUpdatedAt.trim()) {
-    const trimmed = rawExpectedUpdatedAt.trim();
-    if (Number.isNaN(Date.parse(trimmed))) {
-      return { error: "Invalid listing revision timestamp." };
-    }
-    expectedUpdatedAt = trimmed;
-  }
 
   const { error } = await admin.serviceClient.rpc("moderate_boarding_house_listing", {
     p_listing_id: id,
@@ -111,7 +119,19 @@ async function moderateListingResult(
     p_expected_updated_at: expectedUpdatedAt,
   });
 
-  if (error) return { error: error.message };
+  if (error) {
+    const rpcCode = (error as { code?: string | null }).code;
+    if (
+      rpcCode === "40001" ||
+      error.message?.includes("Listing changed while review was open")
+    ) {
+      return { error: STALE_LISTING_REVIEW_ERROR };
+    }
+    if (error.message?.includes("Missing listing review revision token")) {
+      return { error: MISSING_REVISION_ERROR };
+    }
+    return { error: error.message };
+  }
 
   await revalidateBoardingHousesCache();
   revalidatePath(ADMIN_PATH);

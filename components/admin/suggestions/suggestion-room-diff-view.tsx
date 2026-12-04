@@ -10,9 +10,13 @@ import type { Suggestion } from "@/lib/types/suggestion";
 import type { RoomFormValues } from "@/lib/validation/room";
 import { cn } from "@/lib/utils";
 import { formatDatePH } from "@/lib/utils/date";
-import { approveSuggestion, rejectSuggestion } from "@/app/admin/suggestions/actions";
+import {
+  approveSuggestion,
+  rejectSuggestion,
+  type SuggestionReviewBinding,
+} from "@/app/admin/suggestions/actions";
 import { ConfirmDialog } from "@/components/admin/confirm-dialog";
-import { Pencil } from "lucide-react";
+import { Pencil, RefreshCw } from "lucide-react";
 import { toast } from "sonner";
 import {
   Dialog,
@@ -45,6 +49,7 @@ interface RoomRow {
 interface SuggestionRoomDiffViewProps {
   suggestion: Suggestion;
   payload: Partial<RoomFormValues>;
+  reviewBinding: SuggestionReviewBinding;
   currentRoom: RoomRow | null;
   targetFacility: Facility | null;
 }
@@ -93,6 +98,7 @@ const hasDifference = (
 export function SuggestionRoomDiffView({
   suggestion,
   payload,
+  reviewBinding,
   currentRoom,
   targetFacility,
 }: SuggestionRoomDiffViewProps) {
@@ -136,7 +142,7 @@ export function SuggestionRoomDiffView({
   const executeApprove = () => {
     setShowApproveDialog(false);
     startTransition(async () => {
-      const result = await approveSuggestion(suggestion.id, editedPayload);
+      const result = await approveSuggestion(suggestion.id, editedPayload, reviewBinding);
       if (result?.error) {
         setError(result.error);
         toast.error("Failed to approve room suggestion");
@@ -206,8 +212,24 @@ export function SuggestionRoomDiffView({
         </div>
       )}
       {error && (
-        <div className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive">
-          {error}
+        <div
+          role="alert"
+          className="flex flex-col gap-3 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-3 text-sm text-destructive sm:flex-row sm:items-center sm:justify-between"
+        >
+          <span>{error}</span>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            className="w-fit shrink-0 gap-1.5"
+            onClick={() => {
+              setError(null);
+              router.refresh();
+            }}
+          >
+            <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+            Reload review
+          </Button>
         </div>
       )}
 

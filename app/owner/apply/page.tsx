@@ -6,17 +6,59 @@ import { getAuthorizedSession } from "@/lib/auth/server";
 import { canAccessOwnerArea } from "@/lib/auth/roles";
 import { getSupabaseServiceRoleClient } from "@/lib/supabase/server-client";
 import { OwnerApplicationForm } from "@/components/owner/owner-application-form";
+import { WithdrawApplicationButton } from "@/components/owner/withdraw-application-button";
+import { VERIFICATION_DOCUMENT_BUCKET } from "@/lib/storage/verification-document-path";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 
 type ApplicationRow = {
   id: string;
-  status: "pending" | "approved" | "rejected";
+  status: "pending" | "approved" | "rejected" | "withdrawn";
   reviewer_note: string | null;
   created_at: string;
   decided_at: string | null;
 };
+
+type VerificationDocumentRow = {
+  id: string;
+  storage_bucket: string;
+  storage_path: string;
+  uploaded_at: string | null;
+  deletion_started_at: string | null;
+  delete_after: string | null;
+};
+
+function hasConfirmedVerificationDocuments(
+  docs: VerificationDocumentRow[],
+  userId: string,
+  applicationId: string,
+): boolean {
+  const nowMs = Date.now();
+  const escapedPrefix = `${userId}/${applicationId}/`.replace(
+    /[.*+?^${}()|[\]\\]/g,
+    "\\$&",
+  );
+  const identityPattern = new RegExp(
+    `^${escapedPrefix}identity-[0-9]{1,16}-[a-z0-9.-]*$`,
+    "i",
+  );
+  const authorityPattern = new RegExp(
+    `^${escapedPrefix}authority-[0-9]{1,16}-[a-z0-9.-]*$`,
+    "i",
+  );
+
+  let hasIdentity = false;
+  let hasAuthority = false;
+  for (const doc of docs) {
+    if (doc.storage_bucket !== VERIFICATION_DOCUMENT_BUCKET) continue;
+    if (!doc.uploaded_at || doc.deletion_started_at) continue;
+    if (doc.delete_after && Date.parse(doc.delete_after) <= nowMs) continue;
+    if (identityPattern.test(doc.storage_path)) hasIdentity = true;
+    if (authorityPattern.test(doc.storage_path)) hasAuthority = true;
+  }
+  return hasIdentity && hasAuthority;
+}
 
 export default async function OwnerApplyPage() {
   const session = await getAuthorizedSession();
@@ -33,6 +75,20 @@ export default async function OwnerApplyPage() {
     .maybeSingle();
 
   const application = latestApplication as ApplicationRow | null;
+
+  let pendingDocumentsConfirmed = true;
+  if (application?.status === "pending") {
+    const { data: docRows } = await serviceClient
+      .from("owner_verification_documents")
+      .select("id, storage_bucket, storage_path, uploaded_at, deletion_started_at, delete_after")
+      .eq("application_id", application.id)
+      .eq("user_id", session.user.id);
+    pendingDocumentsConfirmed = hasConfirmedVerificationDocuments(
+      (docRows ?? []) as VerificationDocumentRow[],
+      session.user.id,
+      application.id,
+    );
+  }
 
   return (
     <div className="px-4 py-6">
@@ -57,24 +113,65 @@ export default async function OwnerApplyPage() {
                 Pending
               </Badge>
             </CardHeader>
-            <CardContent className="space-y-2 text-sm text-amber-900 dark:text-amber-200">
-              <p>
-                We received your owner verification application on{" "}
-                {new Date(application.created_at).toLocaleDateString("en-PH", {
-                  month: "short",
-                  day: "numeric",
-                  year: "numeric",
-                })}
-                . An administrator is reviewing your documents and will approve access once verified.
-              </p>
-              {application.reviewer_note?.trim() ? (
-                <p className="rounded-xl border border-amber-300/70 bg-background/70 p-3 text-foreground">
-                  <span className="font-semibold">Admin note: </span>
-                  {application.reviewer_note}
-                </p>
-              ) : null}
+            <CardContent className="space-y-3 text-sm text-amber-900 dark:text-amber-200">
+              {pendingDocumentsConfirmed ? (
+                <>
+                  <p>
+                    We received your owner verification application on{" "}
+                    {new Date(application.created_at).toLocaleDateString("en-PH", {
+                      month: "short",
+                      day: "numeric",
+                      year: "numeric",
+                    })}
+                    . An administrator is reviewing your documents and will approve access once verified.
+                  </p>
+                  {application.reviewer_note?.trim() ? (
+                    <p className="rounded-xl border border-amber-300/70 bg-background/70 p-3 text-foreground">
+                      <span className="font-semibold">Admin note: </span>
+                      {application.reviewer_note}
+                    </p>
+                  ) : null}
+                  <div className="pt-1">
+                    <WithdrawApplicationButton
+                      applicationId={application.id}
+                      label="Cancel & Re-submit Application"
+                      variant="outline"
+                    />
+                  </div>
+                </>
+              ) : (
+                <div
+                  role="alert"
+                  className="space-y-3 rounded-xl border border-red-300 bg-red-50/90 p-4 text-red-900 dark:border-red-900 dark:bg-red-950/40 dark:text-red-100"
+                >
+                  <p className="flex items-center gap-2 font-semibold">
+                    <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
+                    Verification documents are incomplete or unconfirmed
+                  </p>
+                  <p className="leading-relaxed">
+                    Your pending application is missing confirmed identity or proof-of-authority files and cannot be approved until complete documents are uploaded. Cancel this pending application below so you can re-submit fresh documents.
+                  </p>
+                  <WithdrawApplicationButton
+                    applicationId={application.id}
+                    label="Cancel & Re-submit Application"
+                    variant="destructive"
+                  />
+                </div>
+              )}
             </CardContent>
           </Card>
+        )}
+
+        {application?.status === "withdrawn" && (
+          <div
+            role="status"
+            className="rounded-2xl border border-border bg-muted/40 p-4 text-sm text-muted-foreground"
+          >
+            <p className="font-semibold text-foreground">Previous application was cancelled</p>
+            <p className="mt-1">
+              You can submit a new owner verification application with updated documents below.
+            </p>
+          </div>
         )}
 
         {application?.status === "approved" && (

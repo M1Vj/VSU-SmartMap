@@ -96,6 +96,7 @@ async function main() {
     "owner_profiles",
     "owner_applications",
     "owner_verification_documents",
+    "owner_listing_write_operations",
     "boarding_house_moderation_events",
   ]) {
     const { data, error } = await anon.from(table).select("*").limit(1);
@@ -199,6 +200,42 @@ async function main() {
     .from("event-images")
     .upload("rls-test/must-not-exist.txt", new Blob(["blocked"], { type: "text/plain" }));
   check("authenticated users cannot write legacy event-images", Boolean(legacyWriteError));
+
+  // Service-role-only durable operation table and transactional RPCs must remain inaccessible to authenticated callers.
+  for (const [roleName, client] of [["student", student], ["owner", owner]]) {
+    const { data: opRows, error: opError } = await client
+      .from("owner_listing_write_operations")
+      .select("*")
+      .limit(1);
+    check(
+      `${roleName} cannot read owner_listing_write_operations`,
+      Boolean(opError) || (opRows ?? []).length === 0,
+    );
+  }
+
+  for (const [rpcName, rpcArgs] of [
+    [
+      "confirm_owner_verification_document_atomic",
+      { p_application_id: ZERO_UUID, p_user_id: ZERO_UUID, p_document_id: ZERO_UUID },
+    ],
+    [
+      "cancel_pending_owner_application_atomic",
+      { p_application_id: ZERO_UUID, p_user_id: ZERO_UUID, p_reason: "probe" },
+    ],
+    [
+      "moderate_boarding_house_listing",
+      {
+        p_listing_id: ZERO_UUID,
+        p_action: "publish",
+        p_actor_id: ZERO_UUID,
+        p_note: null,
+        p_expected_updated_at: "2026-01-01T00:00:00Z",
+      },
+    ],
+  ]) {
+    const { error: rpcError } = await owner.rpc(rpcName, rpcArgs);
+    check(`owner cannot directly invoke ${rpcName}`, Boolean(rpcError));
+  }
 
   console.log(`\n${passed} passed, ${failed} failed`);
   process.exit(failed > 0 ? 1 : 0);

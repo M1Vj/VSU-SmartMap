@@ -10,11 +10,15 @@ import type { Suggestion } from "@/lib/types/suggestion";
 import type { UnifiedFacilityFormValues } from "@/lib/validation/facility";
 import { cn } from "@/lib/utils";
 import { formatDatePH } from "@/lib/utils/date";
-import { approveSuggestion, rejectSuggestion } from "@/app/admin/suggestions/actions";
+import {
+  approveSuggestion,
+  rejectSuggestion,
+  type SuggestionReviewBinding,
+} from "@/app/admin/suggestions/actions";
 import { FacilityDialog } from "@/components/admin/facility-dialog";
 import { uploadFacilityHeroClient } from "@/lib/supabase/storage-client";
 import { ImageZoomDialog } from "@/components/ui/image-zoom-dialog";
-import { Pencil, MapPin } from "lucide-react";
+import { Pencil, MapPin, RefreshCw } from "lucide-react";
 import { toast } from "sonner";
 import { LocationPreviewDialog } from "@/components/admin/location-preview-dialog";
 import type { LatLng } from "@/lib/types/common";
@@ -36,6 +40,7 @@ import { Label } from "@/components/ui/label";
 interface SuggestionDiffViewProps {
   suggestion: Suggestion;
   payload: Partial<UnifiedFacilityFormValues>;
+  reviewBinding: SuggestionReviewBinding;
   currentFacility: Facility | null;
 }
 
@@ -102,7 +107,12 @@ const hasDifference = (
   return JSON.stringify(currentValue) !== JSON.stringify(nextValue);
 };
 
-export function SuggestionDiffView({ suggestion, payload, currentFacility }: SuggestionDiffViewProps) {
+export function SuggestionDiffView({
+  suggestion,
+  payload,
+  reviewBinding,
+  currentFacility,
+}: SuggestionDiffViewProps) {
   const currentValues: Partial<UnifiedFacilityFormValues> | null = currentFacility
     ? {
       code: currentFacility.code ?? null,
@@ -144,7 +154,7 @@ export function SuggestionDiffView({ suggestion, payload, currentFacility }: Sug
   const executeApprove = () => {
     setShowApproveDialog(false);
     startTransition(async () => {
-      const result = await approveSuggestion(suggestion.id, editedPayload);
+      const result = await approveSuggestion(suggestion.id, editedPayload, reviewBinding);
       if (result?.error) {
         setError(result.error);
         toast.error("Failed to approve suggestion");
@@ -237,8 +247,24 @@ export function SuggestionDiffView({ suggestion, payload, currentFacility }: Sug
         </div>
       )}
       {error && (
-        <div className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive">
-          {error}
+        <div
+          role="alert"
+          className="flex flex-col gap-3 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-3 text-sm text-destructive sm:flex-row sm:items-center sm:justify-between"
+        >
+          <span>{error}</span>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            className="w-fit shrink-0 gap-1.5"
+            onClick={() => {
+              setError(null);
+              router.refresh();
+            }}
+          >
+            <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+            Reload review
+          </Button>
         </div>
       )}
 

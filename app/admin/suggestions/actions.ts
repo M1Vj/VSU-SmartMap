@@ -6,6 +6,7 @@ import { z } from "zod";
 import { roomSchema } from "@/lib/validation/room";
 import { getSuggestionById } from "@/lib/supabase/queries/suggestions";
 import type { FacilityCategory, FacilityInsert, FacilityUpdate } from "@/lib/types/facility";
+import { SUGGESTION_TYPES, type SuggestionType } from "@/lib/types/suggestion";
 import { deleteImage } from "@/lib/supabase/storage";
 import { getFacilityById } from "@/lib/supabase/queries/facilities";
 import { getRoomById } from "@/lib/supabase/queries/rooms";
@@ -74,7 +75,7 @@ const mapRoomUpdatePayload = (
   const patch: Record<string, unknown> = {
     audit_payload: auditPayload,
   };
-  if (input.facilityId !== undefined) patch.facility_id = input.facilityId;
+  // Never allow EDIT_ROOM payloads to reassign a room's parent facility_id.
   if (input.roomCode !== undefined) patch.room_code = input.roomCode;
   if (input.name !== undefined) patch.name = input.name || null;
   if (input.description !== undefined) patch.description = input.description || null;
@@ -122,10 +123,29 @@ async function resolveEditRoomTarget(
   return { roomId: resolvedId, currentRoom, payloadRoomId };
 }
 
-export type ExpectedSuggestionTarget = {
-  expectedTargetId?: string | null;
+export type SuggestionReviewBinding = {
+  expectedSuggestionType: SuggestionType;
+  expectedSuggestionRevision: string;
+  expectedParentFacilityId?: string | null;
   expectedRoomId?: string | null;
+  expectedTargetUpdatedAt?: string | null;
 };
+
+const FORBIDDEN_PAYLOAD_BINDING_KEYS = [
+  "expectedTargetId",
+  "expectedRoomId",
+  "expectedParentFacilityId",
+  "expectedSuggestionRevision",
+  "expectedTargetUpdatedAt",
+  "expectedSuggestionType",
+] as const;
+
+const STALE_REVIEW_ERROR =
+  "This suggestion or its target changed while your review was open. Reload the suggestions queue to review the latest version before approving.";
+const MISSING_REVIEW_BINDING_ERROR =
+  "Missing review binding details. Reload the suggestions queue to review the latest version before approving.";
+const SEPARATE_BINDING_ERROR =
+  "Review binding fields must be supplied separately from the editable payload. Reload the suggestions queue and try again.";
 
 function readNonEmptyString(value: unknown): string | null {
   if (typeof value !== "string") return null;
@@ -133,67 +153,94 @@ function readNonEmptyString(value: unknown): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
-function resolveExpectedTargetBinding(
-  overridePayload: unknown,
-  expectedTarget?: ExpectedSuggestionTarget,
+function readValidTimestamp(value: unknown): string | null {
+  const trimmed = readNonEmptyString(value);
+  if (!trimmed || Number.isNaN(Date.parse(trimmed))) return null;
+  return trimmed;
+}
+
+function hasSmuggledReviewBindingKey(overridePayload: unknown): boolean {
+  if (
+    !overridePayload ||
+    typeof overridePayload !== "object" ||
+    Array.isArray(overridePayload)
+  ) {
+    return false;
+  }
+  const record = overridePayload as Record<string, unknown>;
+  return FORBIDDEN_PAYLOAD_BINDING_KEYS.some(
+    (key) => Object.prototype.hasOwnProperty.call(record, key) && record[key] !== undefined,
+  );
+}
+
+function validateReviewBindingEnvelope(
+  reviewBinding: unknown,
 ):
-  | { ok: true; expectedTargetId: string | null; expectedRoomId: string | null }
+  | {
+      ok: true;
+      expectedSuggestionType: SuggestionType;
+      expectedSuggestionRevision: string;
+      expectedParentFacilityId: string | null;
+      expectedRoomId: string | null;
+      expectedTargetUpdatedAt: string | null;
+    }
   | { ok: false; error: string } {
-  const overrideObj =
-    overridePayload && typeof overridePayload === "object" && !Array.isArray(overridePayload)
-      ? (overridePayload as Record<string, unknown>)
-      : {};
-
-  const argTargetId = readNonEmptyString(expectedTarget?.expectedTargetId);
-  const payloadTargetId = readNonEmptyString(overrideObj.expectedTargetId);
   if (
-    expectedTarget?.expectedTargetId !== undefined &&
-    expectedTarget?.expectedTargetId !== null &&
-    !argTargetId
+    !reviewBinding ||
+    typeof reviewBinding !== "object" ||
+    Array.isArray(reviewBinding)
   ) {
-    return { ok: false, error: "Invalid target binding." };
-  }
-  if (
-    overrideObj.expectedTargetId !== undefined &&
-    overrideObj.expectedTargetId !== null &&
-    !payloadTargetId
-  ) {
-    return { ok: false, error: "Invalid target binding." };
-  }
-  if (argTargetId && payloadTargetId && argTargetId !== payloadTargetId) {
-    return {
-      ok: false,
-      error: "Target does not match this suggestion. Please reload and review again.",
-    };
+    return { ok: false, error: MISSING_REVIEW_BINDING_ERROR };
   }
 
-  const argRoomId = readNonEmptyString(expectedTarget?.expectedRoomId);
-  const payloadRoomId = readNonEmptyString(overrideObj.expectedRoomId);
+  const raw = reviewBinding as Record<string, unknown>;
+  const expectedSuggestionType = readNonEmptyString(raw.expectedSuggestionType);
   if (
-    expectedTarget?.expectedRoomId !== undefined &&
-    expectedTarget?.expectedRoomId !== null &&
-    !argRoomId
+    !expectedSuggestionType ||
+    !(SUGGESTION_TYPES as readonly string[]).includes(expectedSuggestionType)
   ) {
-    return { ok: false, error: "Invalid room target binding." };
+    return { ok: false, error: MISSING_REVIEW_BINDING_ERROR };
   }
+
+  const expectedSuggestionRevision = readValidTimestamp(raw.expectedSuggestionRevision);
+  if (!expectedSuggestionRevision) {
+    return { ok: false, error: MISSING_REVIEW_BINDING_ERROR };
+  }
+
+  const expectedParentFacilityId = readNonEmptyString(raw.expectedParentFacilityId);
   if (
-    overrideObj.expectedRoomId !== undefined &&
-    overrideObj.expectedRoomId !== null &&
-    !payloadRoomId
+    raw.expectedParentFacilityId !== undefined &&
+    raw.expectedParentFacilityId !== null &&
+    !expectedParentFacilityId
   ) {
-    return { ok: false, error: "Invalid room target binding." };
+    return { ok: false, error: MISSING_REVIEW_BINDING_ERROR };
   }
-  if (argRoomId && payloadRoomId && argRoomId !== payloadRoomId) {
-    return {
-      ok: false,
-      error: "Target room does not match this suggestion. Please reload and review again.",
-    };
+
+  const expectedRoomId = readNonEmptyString(raw.expectedRoomId);
+  if (
+    raw.expectedRoomId !== undefined &&
+    raw.expectedRoomId !== null &&
+    !expectedRoomId
+  ) {
+    return { ok: false, error: MISSING_REVIEW_BINDING_ERROR };
+  }
+
+  const expectedTargetUpdatedAt = readValidTimestamp(raw.expectedTargetUpdatedAt);
+  if (
+    raw.expectedTargetUpdatedAt !== undefined &&
+    raw.expectedTargetUpdatedAt !== null &&
+    !expectedTargetUpdatedAt
+  ) {
+    return { ok: false, error: MISSING_REVIEW_BINDING_ERROR };
   }
 
   return {
     ok: true,
-    expectedTargetId: argTargetId ?? payloadTargetId,
-    expectedRoomId: argRoomId ?? payloadRoomId,
+    expectedSuggestionType: expectedSuggestionType as SuggestionType,
+    expectedSuggestionRevision,
+    expectedParentFacilityId,
+    expectedRoomId,
+    expectedTargetUpdatedAt,
   };
 }
 
@@ -225,30 +272,50 @@ async function claimPendingSuggestion(
   return { ok: true as const };
 }
 
-function mapAtomicApprovalError(message?: string | null): string {
-  if (message?.includes("suggestion_already_processed")) {
-    return "Suggestion already processed.";
+function mapAtomicApprovalError(error?: { code?: string | null; message?: string | null } | null): string {
+  const message = error?.message ?? "";
+  if (message.includes("suggestion_already_processed")) {
+    return "Suggestion already processed. Reload the suggestions queue to see its latest status.";
   }
-  if (message?.includes("target_facility_mismatch")) {
-    return "Target facility does not match this suggestion. Please reload and review again.";
+  if (
+    error?.code === "40001" ||
+    message.includes("suggestion_stale_review") ||
+    message.includes("target_modified_since_review") ||
+    message.includes("target_facility_mismatch") ||
+    message.includes("target_binding_mismatch")
+  ) {
+    return STALE_REVIEW_ERROR;
   }
-  return message ?? GENERIC_ERROR;
+  if (message.includes("missing_review_binding")) {
+    return MISSING_REVIEW_BINDING_ERROR;
+  }
+  return message || GENERIC_ERROR;
 }
 
 export async function approveSuggestion(
   id: string,
-  overridePayload?: unknown,
-  expectedTarget?: ExpectedSuggestionTarget,
+  overridePayload: unknown,
+  reviewBinding: SuggestionReviewBinding,
 ) {
   const admin = await assertAdminAction();
   if ("error" in admin) return { error: admin.error };
   const client = admin.serviceClient;
 
-  const binding = resolveExpectedTargetBinding(overridePayload, expectedTarget);
+  if (hasSmuggledReviewBindingKey(overridePayload)) {
+    return { error: SEPARATE_BINDING_ERROR };
+  }
+
+  const binding = validateReviewBindingEnvelope(reviewBinding);
   if (!binding.ok) {
     return { error: binding.error };
   }
-  const { expectedTargetId, expectedRoomId } = binding;
+  const {
+    expectedSuggestionType,
+    expectedSuggestionRevision,
+    expectedParentFacilityId,
+    expectedRoomId,
+    expectedTargetUpdatedAt,
+  } = binding;
 
   const { data: suggestion, error } = await getSuggestionById(id, client);
 
@@ -257,7 +324,17 @@ export async function approveSuggestion(
   }
 
   if (suggestion.status !== "PENDING") {
-    return { error: "Suggestion already processed." };
+    return {
+      error: "Suggestion already processed. Reload the suggestions queue to see its latest status.",
+    };
+  }
+
+  const currentSuggestionRevision = suggestion.updatedAt || suggestion.createdAt;
+  if (
+    suggestion.type !== expectedSuggestionType ||
+    currentSuggestionRevision !== expectedSuggestionRevision
+  ) {
+    return { error: STALE_REVIEW_ERROR };
   }
 
   const originalPayloadObj =
@@ -277,10 +354,12 @@ export async function approveSuggestion(
 
   switch (suggestion.type) {
     case "ADD_FACILITY": {
-      if (expectedTargetId !== null || expectedRoomId !== null) {
-        return {
-          error: "Target does not match this suggestion. Please reload and review again.",
-        };
+      if (
+        expectedParentFacilityId !== null ||
+        expectedRoomId !== null ||
+        expectedTargetUpdatedAt !== null
+      ) {
+        return { error: STALE_REVIEW_ERROR };
       }
       const parsed = unifiedFacilitySchema.safeParse(payloadToUse);
       if (!parsed.success) {
@@ -295,12 +374,13 @@ export async function approveSuggestion(
         return { error: "Missing target facility for edit." };
       }
       if (expectedRoomId !== null) {
-        return { error: "Unexpected room target for facility edit." };
+        return { error: STALE_REVIEW_ERROR };
       }
-      if (expectedTargetId !== null && expectedTargetId !== suggestion.targetId) {
-        return {
-          error: "Target facility does not match this suggestion. Please reload and review again.",
-        };
+      if (!expectedParentFacilityId || !expectedTargetUpdatedAt) {
+        return { error: MISSING_REVIEW_BINDING_ERROR };
+      }
+      if (expectedParentFacilityId !== suggestion.targetId) {
+        return { error: STALE_REVIEW_ERROR };
       }
 
       const partialSchema = baseFacilitySchema
@@ -311,20 +391,27 @@ export async function approveSuggestion(
         return { error: "Suggestion payload is invalid." };
       }
 
+      const { data: currentFacility } = await getFacilityById({
+        id: suggestion.targetId,
+        client,
+      });
+      if (currentFacility) {
+        const currentFacilityRevision =
+          currentFacility.updatedAt || currentFacility.createdAt;
+        if (currentFacilityRevision !== expectedTargetUpdatedAt) {
+          return { error: STALE_REVIEW_ERROR };
+        }
+      }
+
       const isClearing = parsed.data.imageUrl === null || parsed.data.imageUrl === "";
       const isReplacing =
         typeof parsed.data.imageUrl === "string" && Boolean(parsed.data.imageUrl);
-      if (isClearing || isReplacing) {
-        const { data: currentFacility } = await getFacilityById({
-          id: suggestion.targetId,
-          client,
-        });
-        if (
-          currentFacility?.imageUrl &&
-          (isClearing || currentFacility.imageUrl !== parsed.data.imageUrl)
-        ) {
-          oldImageUrlToDelete = currentFacility.imageUrl;
-        }
+      if (
+        (isClearing || isReplacing) &&
+        currentFacility?.imageUrl &&
+        (isClearing || currentFacility.imageUrl !== parsed.data.imageUrl)
+      ) {
+        oldImageUrlToDelete = currentFacility.imageUrl;
       }
 
       facilityPayload = mapFacilityUpdatePayload(parsed.data, parsed.data);
@@ -333,23 +420,22 @@ export async function approveSuggestion(
 
     case "ADD_ROOM": {
       if (expectedRoomId !== null) {
-        return { error: "Unexpected room target for room addition." };
+        return { error: STALE_REVIEW_ERROR };
       }
       const originalFacilityId = readNonEmptyString(originalPayloadObj.facilityId);
       const canonicalFacilityId = suggestion.targetId ?? originalFacilityId;
       if (!canonicalFacilityId) {
         return { error: "Missing target facility for room." };
       }
-      if (expectedTargetId !== null && expectedTargetId !== canonicalFacilityId) {
-        return {
-          error: "Target facility does not match this suggestion. Please reload and review again.",
-        };
+      if (!expectedParentFacilityId) {
+        return { error: MISSING_REVIEW_BINDING_ERROR };
+      }
+      if (expectedParentFacilityId !== canonicalFacilityId) {
+        return { error: STALE_REVIEW_ERROR };
       }
       const overrideFacilityId = readNonEmptyString(overrideObj.facilityId);
       if (overrideFacilityId !== null && overrideFacilityId !== canonicalFacilityId) {
-        return {
-          error: "Target facility does not match this suggestion. Please reload and review again.",
-        };
+        return { error: STALE_REVIEW_ERROR };
       }
 
       const roomInput =
@@ -372,6 +458,10 @@ export async function approveSuggestion(
         return { error: "Room payload is invalid." };
       }
 
+      if (!expectedRoomId || !expectedParentFacilityId || !expectedTargetUpdatedAt) {
+        return { error: MISSING_REVIEW_BINDING_ERROR };
+      }
+
       const {
         roomId: resolvedRoomId,
         currentRoom,
@@ -381,16 +471,12 @@ export async function approveSuggestion(
         return { error: "Missing target room for edit." };
       }
 
-      if (expectedRoomId !== null && expectedRoomId !== resolvedRoomId) {
-        return {
-          error: "Target room does not match this suggestion. Please reload and review again.",
-        };
+      if (expectedRoomId !== resolvedRoomId) {
+        return { error: STALE_REVIEW_ERROR };
       }
       const overrideRoomId = readNonEmptyString(overrideObj.roomId);
       if (overrideRoomId !== null && overrideRoomId !== resolvedRoomId) {
-        return {
-          error: "Target room does not match this suggestion. Please reload and review again.",
-        };
+        return { error: STALE_REVIEW_ERROR };
       }
 
       const originalFacilityId = readNonEmptyString(originalPayloadObj.facilityId);
@@ -400,22 +486,23 @@ export async function approveSuggestion(
         (originalPayloadRoomId ? suggestion.targetId : null);
 
       if (
-        expectedTargetId !== null &&
         canonicalFacilityId !== null &&
-        expectedTargetId !== canonicalFacilityId
+        expectedParentFacilityId !== canonicalFacilityId
       ) {
-        return {
-          error: "Target facility does not match this suggestion. Please reload and review again.",
-        };
+        return { error: STALE_REVIEW_ERROR };
       }
       if (
         parsed.data.facilityId !== undefined &&
         canonicalFacilityId !== null &&
         parsed.data.facilityId !== canonicalFacilityId
       ) {
-        return {
-          error: "Target facility does not match this suggestion. Please reload and review again.",
-        };
+        return { error: STALE_REVIEW_ERROR };
+      }
+      if (currentRoom) {
+        const currentRoomRevision = currentRoom.updated_at || currentRoom.created_at;
+        if (currentRoomRevision !== expectedTargetUpdatedAt) {
+          return { error: STALE_REVIEW_ERROR };
+        }
       }
 
       const isClearing = parsed.data.imageUrl === null || parsed.data.imageUrl === "";
@@ -449,10 +536,14 @@ export async function approveSuggestion(
     p_facility_payload: facilityPayload,
     p_room_payload: roomPayload,
     p_target_room_id: targetRoomId,
+    p_expected_suggestion_type: expectedSuggestionType,
+    p_expected_suggestion_revision: expectedSuggestionRevision,
+    p_expected_parent_facility_id: expectedParentFacilityId,
+    p_expected_target_updated_at: expectedTargetUpdatedAt,
   });
 
   if (rpcError) {
-    return { error: mapAtomicApprovalError(rpcError.message) };
+    return { error: mapAtomicApprovalError(rpcError) };
   }
 
   // Defer image deletion strictly until after the atomic Postgres transaction commits.

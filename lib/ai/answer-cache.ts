@@ -8,6 +8,30 @@ import { AI_RELEASE_ID } from "@/lib/ai/ops/release";
 export type CachedFacilityRef = {
   facilityId: string;
   name: string;
+  factHash?: string;
+};
+
+export type FacilityFactRoomInput = {
+  roomCode?: string | null;
+  name?: string | null;
+  floor?: number | null;
+};
+
+export type FacilityFactHashInput = {
+  id: string;
+  code?: string | null;
+  name: string;
+  slug?: string | null;
+  category?: string | null;
+  description?: string | null;
+  coordinates?: { lat?: number | null; lng?: number | null } | null;
+  latitude?: number | null;
+  longitude?: number | null;
+  phone?: string | null;
+  website?: string | null;
+  facebook?: string | null;
+  updatedAt?: string | null;
+  rooms?: readonly FacilityFactRoomInput[] | null;
 };
 
 export type CachedBoardingHouseRef = {
@@ -57,7 +81,51 @@ export function normalizeChatQuestion(question: string): string {
 
 // Bump when prompt/behavior changes make previously cached answers wrong;
 // old rows simply stop matching and expire on their own TTL.
-export const CHAT_ANSWER_CACHE_BEHAVIOR_VERSION = "v3";
+export const CHAT_ANSWER_CACHE_BEHAVIOR_VERSION = "v4";
+
+function compareStrings(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+export function computeFacilityFactHash(facility: FacilityFactHashInput): string {
+  const canonical = {
+    id: facility.id,
+    code: facility.code ?? null,
+    name: facility.name,
+    slug: facility.slug ?? null,
+    category: facility.category ?? null,
+    description: facility.description ?? null,
+    latitude: facility.coordinates?.lat ?? facility.latitude ?? null,
+    longitude: facility.coordinates?.lng ?? facility.longitude ?? null,
+    phone: facility.phone ?? null,
+    website: facility.website ?? null,
+    facebook: facility.facebook ?? null,
+    updatedAt: facility.updatedAt ?? null,
+    rooms: Array.isArray(facility.rooms)
+      ? facility.rooms
+          .map((room) => ({
+            roomCode: room.roomCode ?? null,
+            name: room.name ?? null,
+            floor: room.floor ?? null,
+          }))
+          .sort(
+            (a, b) =>
+              compareStrings(a.roomCode ?? "", b.roomCode ?? "") ||
+              compareStrings(a.name ?? "", b.name ?? "") ||
+              (a.floor ?? Number.NEGATIVE_INFINITY) -
+                (b.floor ?? Number.NEGATIVE_INFINITY),
+          )
+      : [],
+  };
+
+  return createHash("sha256").update(JSON.stringify(canonical)).digest("hex");
+}
+
+export function shouldBypassAnswerCacheForPayload(payload: {
+  boardingHouses?: readonly unknown[] | null;
+}): boolean {
+  return (payload.boardingHouses?.length ?? 0) > 0;
+}
 
 const SENSITIVE_CACHE_PATTERNS = [
   /\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/i,
@@ -133,6 +201,9 @@ export async function getCachedChatAnswer(
 
     const row = data as ChatAnswerCacheRow;
     if (!row.content.trim()) return null;
+    if (shouldBypassAnswerCacheForPayload({ boardingHouses: row.boarding_houses })) {
+      return null;
+    }
     return {
       questionHash: row.question_hash,
       question: row.question,
@@ -155,6 +226,7 @@ export async function upsertCachedChatAnswer(
   client?: ChatAnswerCacheClient,
 ): Promise<void> {
   if (!payload.content.trim()) return;
+  if (shouldBypassAnswerCacheForPayload(payload)) return;
   const expiresAt = computeChatAnswerCacheExpiresAt(payload.events, now);
   if (!expiresAt) return;
 

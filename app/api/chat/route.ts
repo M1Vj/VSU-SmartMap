@@ -4,10 +4,13 @@ import {
 } from "@/lib/ai/flows/find-location";
 import { findFallbackFacilityRefs } from "@/lib/ai/facility-fallback-match";
 import {
+  computeFacilityFactHash,
   getCachedChatAnswer,
   getChatQuestionHash,
   isChatAnswerCacheEligible,
+  shouldBypassAnswerCacheForPayload,
   upsertCachedChatAnswer,
+  type CachedFacilityRef,
   type ChatAnswerCacheHit,
 } from "@/lib/ai/answer-cache";
 import { consumeDurableChatRateLimit } from "@/lib/ai/rate-limit";
@@ -54,7 +57,7 @@ type FinalChatPayload = {
   followUp?: string | null;
   followUps?: string[];
   cacheRefs?: {
-    facilities?: Array<{ facilityId: string; name: string }>;
+    facilities?: CachedFacilityRef[];
     events?: EventMatch[];
     boardingHouses?: BoardingHouseRef[];
   };
@@ -385,6 +388,7 @@ async function resolveEventMatches(
     title: string;
     startTime: string;
     endTime: string;
+    locationId?: string;
     locationText?: string;
     category: string;
   }> | undefined,
@@ -402,7 +406,9 @@ async function resolveEventMatches(
       current.title !== event.title ||
       current.startTime !== event.startTime ||
       current.endTime !== event.endTime ||
-      (current.locationText ?? undefined) !== event.locationText ||
+      (event.locationId !== undefined &&
+        (current.locationId ?? undefined) !== (event.locationId ?? undefined)) ||
+      (current.locationText ?? undefined) !== (event.locationText ?? undefined) ||
       current.category !== event.category
     ) {
       return [];
@@ -502,18 +508,25 @@ async function buildCachedFinalPayload(
   cacheHit: ChatAnswerCacheHit,
   requestTime: Date,
 ): Promise<FinalChatPayload | null> {
-  const facilities = await resolveFacilityMatches(cacheHit.facilities);
-  const boardingHouses = await resolveBoardingHouseMatches(cacheHit.boardingHouses);
-  const events = await resolveEventMatches(cacheHit.events, requestTime);
-
-  const resolvedFacilityIds = new Set(facilities.map((match) => match.facility.id));
-  if ((cacheHit.facilities ?? []).some((ref) => !resolvedFacilityIds.has(ref.facilityId))) {
+  if (shouldBypassAnswerCacheForPayload(cacheHit)) {
     return null;
   }
 
-  const resolvedBoardingHouseIds = new Set(boardingHouses.map((match) => match.listingId));
+  const facilities = await resolveFacilityMatches(cacheHit.facilities);
+  const events = await resolveEventMatches(cacheHit.events, requestTime);
+
+  const liveFacilitiesById = new Map(
+    facilities.map((match) => [match.facility.id, match.facility]),
+  );
   if (
-    (cacheHit.boardingHouses ?? []).some((ref) => !resolvedBoardingHouseIds.has(ref.listingId))
+    (cacheHit.facilities ?? []).some((ref) => {
+      const liveFacility = liveFacilitiesById.get(ref.facilityId);
+      if (!liveFacility) return true;
+      if (typeof ref.factHash !== "string" || ref.factHash.length === 0) {
+        return true;
+      }
+      return ref.factHash !== computeFacilityFactHash(liveFacility);
+    })
   ) {
     return null;
   }
@@ -528,19 +541,19 @@ async function buildCachedFinalPayload(
     ? storedFollowUps
     : normalizeFollowUps(
         undefined,
-        deriveContextualFollowUps({ facilities, events, boardingHouses }),
+        deriveContextualFollowUps({ facilities, events }),
       );
 
   return {
     content: cacheHit.content,
     facilities: facilities.length > 0 ? facilities : undefined,
     events: events.length > 0 ? events : undefined,
-    boardingHouses: boardingHouses.length > 0 ? boardingHouses : undefined,
+    boardingHouses: undefined,
     ...followUpFields,
     cacheRefs: {
       facilities: cacheHit.facilities,
-      events: cacheHit.events,
-      boardingHouses: cacheHit.boardingHouses,
+      events: events.length > 0 ? events : undefined,
+      boardingHouses: undefined,
     },
     cachedModel: cacheHit.model,
     requestTime,
@@ -562,6 +575,20 @@ async function buildFinalChatPayload(
   const eventMatches = await resolveEventMatches(result.events, requestTime);
   const boardingHouseMatches = await resolveBoardingHouseMatches(result.boardingHouses);
   const followUpFields = normalizeFollowUps(result.followUp, result.followUps);
+  const resolvedFacilitiesById = new Map(
+    matches.map((match) => [match.facility.id, match.facility]),
+  );
+  const facilityCacheRefs: CachedFacilityRef[] | undefined = result.facilities?.map((ref) => {
+    const resolvedFacility = resolvedFacilitiesById.get(ref.facilityId);
+    if (!resolvedFacility) {
+      return { facilityId: ref.facilityId, name: ref.name };
+    }
+    return {
+      facilityId: ref.facilityId,
+      name: ref.name,
+      factHash: computeFacilityFactHash(resolvedFacility),
+    };
+  });
 
   return {
     content: result.response,
@@ -570,8 +597,8 @@ async function buildFinalChatPayload(
     boardingHouses: boardingHouseMatches.length > 0 ? boardingHouseMatches : undefined,
     ...followUpFields,
     cacheRefs: {
-      facilities: result.facilities,
-      events: result.events,
+      facilities: facilityCacheRefs,
+      events: eventMatches.length > 0 ? eventMatches : undefined,
       boardingHouses: result.boardingHouses,
     },
     operations,
@@ -606,6 +633,12 @@ async function cacheSuccessfulFinalPayload(
   payload: FinalChatPayload
 ) {
   if (payload.operations && payload.operations.grounding.outcome !== "pass") {
+    return;
+  }
+  if (
+    shouldBypassAnswerCacheForPayload({ boardingHouses: payload.cacheRefs?.boardingHouses }) ||
+    shouldBypassAnswerCacheForPayload({ boardingHouses: payload.boardingHouses })
+  ) {
     return;
   }
   await upsertCachedChatAnswer(

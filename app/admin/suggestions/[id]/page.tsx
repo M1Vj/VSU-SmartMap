@@ -1,4 +1,5 @@
 import { notFound } from "next/navigation";
+import type { SuggestionReviewBinding } from "@/app/admin/suggestions/actions";
 import { AdminBreadcrumbs } from "@/components/admin/admin-breadcrumbs";
 import { SuggestionDiffView } from "@/components/admin/suggestions/suggestion-diff-view";
 import { SuggestionRoomDiffView } from "@/components/admin/suggestions/suggestion-room-diff-view";
@@ -65,17 +66,25 @@ export default async function SuggestionDetailPage(props: { params: Promise<{ id
 
   if (isRoomSuggestion) {
     const parsedPayload = roomSchema.partial().safeParse(suggestion.payload);
-    const expectedTargetId = targetFacility?.id ?? resolvedFacilityId ?? null;
+    const expectedParentFacilityId =
+      currentRoom?.facility_id ?? targetFacility?.id ?? resolvedFacilityId ?? null;
     const expectedRoomId =
       suggestion.type === "EDIT_ROOM"
         ? (currentRoom?.id ?? payloadRoomId ?? suggestion.targetId ?? null)
         : null;
     const payload = {
       ...(parsedPayload.success ? parsedPayload.data : {}),
-      ...(expectedTargetId
-        ? { facilityId: expectedTargetId, expectedTargetId }
-        : {}),
-      ...(expectedRoomId ? { roomId: expectedRoomId, expectedRoomId } : {}),
+      ...(expectedParentFacilityId ? { facilityId: expectedParentFacilityId } : {}),
+    };
+    const reviewBinding: SuggestionReviewBinding = {
+      expectedSuggestionType: suggestion.type,
+      expectedSuggestionRevision: suggestion.updatedAt || suggestion.createdAt,
+      expectedParentFacilityId,
+      expectedRoomId,
+      expectedTargetUpdatedAt:
+        suggestion.type === "EDIT_ROOM"
+          ? (currentRoom?.updated_at ?? currentRoom?.created_at ?? null)
+          : (targetFacility?.updatedAt ?? targetFacility?.createdAt ?? null),
     };
 
     return (
@@ -93,6 +102,7 @@ export default async function SuggestionDetailPage(props: { params: Promise<{ id
         <SuggestionRoomDiffView
           suggestion={suggestion}
           payload={payload}
+          reviewBinding={reviewBinding}
           currentRoom={currentRoom}
           targetFacility={targetFacility}
         />
@@ -103,13 +113,20 @@ export default async function SuggestionDetailPage(props: { params: Promise<{ id
   if (isFacilitySuggestion) {
     const partialSchema = baseFacilitySchema.extend({ hasRooms: z.boolean().optional() }).partial();
     const parsedPayload = partialSchema.safeParse(suggestion.payload);
-    const expectedTargetId =
+    const expectedParentFacilityId =
       suggestion.type === "EDIT_FACILITY"
         ? (currentFacility?.id ?? suggestion.targetId ?? null)
         : null;
-    const payload = {
-      ...(parsedPayload.success ? parsedPayload.data : {}),
-      ...(expectedTargetId ? { expectedTargetId } : {}),
+    const payload = parsedPayload.success ? parsedPayload.data : {};
+    const reviewBinding: SuggestionReviewBinding = {
+      expectedSuggestionType: suggestion.type,
+      expectedSuggestionRevision: suggestion.updatedAt || suggestion.createdAt,
+      expectedParentFacilityId,
+      expectedRoomId: null,
+      expectedTargetUpdatedAt:
+        suggestion.type === "EDIT_FACILITY"
+          ? (currentFacility?.updatedAt ?? currentFacility?.createdAt ?? null)
+          : null,
     };
 
     return (
@@ -127,6 +144,7 @@ export default async function SuggestionDetailPage(props: { params: Promise<{ id
         <SuggestionDiffView
           suggestion={suggestion}
           payload={payload}
+          reviewBinding={reviewBinding}
           currentFacility={currentFacility}
         />
       </div>

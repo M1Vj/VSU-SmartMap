@@ -3,6 +3,10 @@ import test, { mock } from "node:test";
 import { apiKeyManager } from "@/lib/ai/api-key-manager";
 import { runWithKeyRotation } from "@/lib/ai/gemini";
 import { validateGroundedLocationResponse } from "@/lib/ai/ops/grounding";
+import {
+  computeFacilityFactHash,
+  shouldBypassAnswerCacheForPayload,
+} from "../../../lib/ai/answer-cache.ts";
 
 let executeCalls = 0;
 let lastExecuteAbortSignal: AbortSignal | undefined;
@@ -10,11 +14,13 @@ let generationError: Error | null = null;
 let generationFailure: ((abortSignal?: AbortSignal) => Promise<never>) | undefined;
 let generationWaiter: ((abortSignal?: AbortSignal) => Promise<void>) | undefined;
 let generatedContent = "Verified campus answer";
+let generatedFacilities: Array<{ facilityId: string; name: string }> | undefined = undefined;
 let generatedEvents: Array<{
   eventId: string;
   title: string;
   startTime: string;
   endTime: string;
+  locationId?: string;
   locationText?: string;
   category: string;
 }> | undefined = undefined;
@@ -30,12 +36,13 @@ let mockCacheHit: {
   questionHash: string;
   question: string;
   content: string;
-  facilities?: Array<{ facilityId: string; name: string }>;
+  facilities?: Array<{ facilityId: string; name: string; factHash?: string }>;
   events?: Array<{
     eventId: string;
     title: string;
     startTime: string;
     endTime: string;
+    locationId?: string;
     locationText?: string;
     category: string;
   }>;
@@ -45,8 +52,22 @@ let mockCacheHit: {
   model?: string;
 } | null = null;
 let alertCalls: Array<Record<string, unknown>> = [];
-const registrar = { id: "baybay-registrar", name: "Registrar", category: "office" };
-let fallbackFacilities: Array<typeof registrar> = [];
+type MockFacilityFixture = {
+  id: string;
+  name: string;
+  category: string;
+  code?: string;
+  slug?: string;
+  description?: string;
+  coordinates?: { lat: number; lng: number };
+  phone?: string;
+  website?: string;
+  facebook?: string;
+  updatedAt?: string;
+  rooms?: Array<{ roomCode: string; name?: string; floor?: number }>;
+};
+const registrar: MockFacilityFixture = { id: "baybay-registrar", name: "Registrar", category: "office" };
+let fallbackFacilities: MockFacilityFixture[] = [];
 let mockEventsData: Array<{
   id: string;
   title: string;
@@ -82,13 +103,13 @@ mock.module("@/lib/ai/flows/find-location", {
       const grounding = validateGroundedLocationResponse(
         {
           response: generatedContent,
-          facilities: [],
+          facilities: generatedFacilities ?? [],
           ...(generatedEvents ? { events: generatedEvents } : {}),
           ...(generatedBoardingHouses ? { boardingHouses: generatedBoardingHouses } : {}),
           ...(generatedFollowUps ? { followUps: generatedFollowUps } : {}),
         },
         {
-          facilities: [],
+          facilities: fallbackFacilities.map(({ id, name }) => ({ id, name })),
           events: mockEventsData.map(({ id, title, startTime, endTime, locationText, category }) => ({
             id,
             title,
@@ -121,6 +142,8 @@ mock.module("@/lib/ai/flows/find-location", {
 
 mock.module("@/lib/ai/answer-cache", {
   namedExports: {
+    computeFacilityFactHash,
+    shouldBypassAnswerCacheForPayload,
     async getCachedChatAnswer() {
       cacheReads += 1;
       return mockCacheHit;
@@ -230,6 +253,7 @@ test.beforeEach(() => {
   generationFailure = undefined;
   generationWaiter = undefined;
   generatedContent = "Verified campus answer";
+  generatedFacilities = undefined;
   generatedEvents = undefined;
   generatedBoardingHouses = undefined;
   generatedFollowUps = undefined;
@@ -583,7 +607,7 @@ test("failed provider generation records real attemptCount in finalizeTurn", asy
 });
 
 for (const streaming of [false, true]) {
-  test(`cache hit hydrates facilities, events, boarding houses, and contextual follow-ups (${streaming ? "SSE" : "JSON"})`, async () => {
+  test(`cache hit hydrates facilities with matching factHash, events, and contextual follow-ups (${streaming ? "SSE" : "JSON"})`, async () => {
     fallbackFacilities = [registrar];
     mockEventsData = [
       {
@@ -596,39 +620,34 @@ for (const streaming of [false, true]) {
         category: "academic",
       },
     ];
-    mockBoardingData = [
-      {
-        id: "bh-cache-1",
-        name: "Green Gate Residence",
-        slug: "green-gate",
-        priceMin: 2500,
-        priceMax: 3000,
-        availableSlots: 2,
-        walkingMinutesToCampusGate: 5,
-      },
-    ];
     mockCacheHit = {
       questionHash: "question-hash",
-      question: "Where is the Registrar and nearby boarding houses?",
+      question: "Where is the Registrar and enrollment briefing?",
       content: "Cached verified campus answer.",
-      facilities: [{ facilityId: registrar.id, name: registrar.name }],
+      facilities: [
+        {
+          facilityId: registrar.id,
+          name: registrar.name,
+          factHash: computeFacilityFactHash(registrar),
+        },
+      ],
       events: [
         {
           eventId: "ev-cache-1",
           title: "Enrollment Briefing",
           startTime: "2026-12-06T01:00:00.000Z",
           endTime: "2026-12-06T03:00:00.000Z",
+          locationId: "facility-gym-1",
           locationText: "VSU Gymnasium",
           category: "academic",
         },
       ],
-      boardingHouses: [{ listingId: "bh-cache-1", name: "Green Gate Residence" }],
       model: "gemini-2.5-flash",
     };
 
     const { POST } = await routeModule;
     const response = await POST(
-      request("Where is the Registrar and nearby boarding houses?", streaming),
+      request("Where is the Registrar and enrollment briefing?", streaming),
     );
     assert.equal(response.status, 200);
     assert.equal(executeCalls, 0);
@@ -654,14 +673,6 @@ for (const streaming of [false, true]) {
     assert.equal((payload.facilities as Array<{ facility: { id: string } }>)[0]?.facility.id, registrar.id);
     assert.equal((payload.events as Array<{ eventId: string; locationId?: string }>)[0]?.eventId, "ev-cache-1");
     assert.equal((payload.events as Array<{ eventId: string; locationId?: string }>)[0]?.locationId, "facility-gym-1");
-    assert.equal(
-      (payload.boardingHouses as Array<{ listingId: string; slug: string }>)[0]?.listingId,
-      "bh-cache-1",
-    );
-    assert.equal(
-      (payload.boardingHouses as Array<{ listingId: string; slug: string }>)[0]?.slug,
-      "green-gate",
-    );
     const followUps = payload.followUps as string[] | undefined;
     assert.ok(Array.isArray(followUps) && followUps.length > 0 && followUps.length <= 3);
     assert.equal(payload.followUp, followUps[0]);
@@ -746,14 +757,20 @@ for (const streaming of [false, true]) {
 test("missing cached facility or boarding house ID triggers a cache miss and fresh live generation", async () => {
   const { POST } = await routeModule;
 
-  // Missing facility ID
+  // Missing facility ID (even with a valid factHash)
   fallbackFacilities = [];
   generatedContent = "Fresh facility answer.";
   mockCacheHit = {
     questionHash: "question-hash",
     question: "Where is the Registrar?",
     content: "Stale cached facility answer.",
-    facilities: [{ facilityId: registrar.id, name: registrar.name }],
+    facilities: [
+      {
+        facilityId: registrar.id,
+        name: registrar.name,
+        factHash: computeFacilityFactHash(registrar),
+      },
+    ],
     model: "gemini-2.5-flash",
   };
   const facilityRes = await POST(request("Where is the Registrar?", false));
@@ -900,4 +917,274 @@ test("aborting request.signal during SSE aborts generation signal and skips cach
   assert.equal(finalizations.length, 1);
   assert.equal(finalizations[0]?.outcome, "error");
   assert.equal(finalizations[0]?.errorClass, "request_aborted");
+});
+
+for (const streaming of [false, true]) {
+  test(`same-ID boarding-house edit bypasses cache reads/writes and serves fresh prose with updated price/slots (${streaming ? "SSE" : "JSON"})`, async () => {
+    mockBoardingData = [
+      {
+        id: "bh-same-id",
+        name: "Green Gate Residence",
+        slug: "green-gate",
+        priceMin: 2500,
+        priceMax: 3000,
+        availableSlots: 4,
+        walkingMinutesToCampusGate: 5,
+      },
+    ];
+    generatedBoardingHouses = [{ listingId: "bh-same-id", name: "Green Gate Residence" }];
+    generatedContent = "Green Gate Residence is ₱2,500–₱3,000/month with 4 available slots.";
+
+    const { POST } = await routeModule;
+    const initialRes = await POST(request("Boarding houses near VSU gate?", streaming));
+    assert.equal(initialRes.status, 200);
+    await initialRes.text();
+    assert.equal(executeCalls, 1);
+    assert.equal(cacheWrites.length, 0);
+
+    // Same listing ID edited in place (price + availableSlots changed), with a pre-existing stale cache row
+    executeCalls = 0;
+    finalizations = [];
+    mockBoardingData = [
+      {
+        id: "bh-same-id",
+        name: "Green Gate Residence",
+        slug: "green-gate",
+        priceMin: 3200,
+        priceMax: 3600,
+        availableSlots: 1,
+        walkingMinutesToCampusGate: 5,
+      },
+    ];
+    mockCacheHit = {
+      questionHash: "question-hash",
+      question: "Boarding houses near VSU gate?",
+      content: "STALE: Green Gate Residence is ₱2,500/month with 4 available slots.",
+      boardingHouses: [{ listingId: "bh-same-id", name: "Green Gate Residence" }],
+      model: "gemini-2.5-flash",
+    };
+    generatedContent = "Green Gate Residence is now ₱3,200–₱3,600/month with 1 slot left.";
+
+    const updatedRes = await POST(request("Boarding houses near VSU gate?", streaming));
+    assert.equal(updatedRes.status, 200);
+
+    let payload: Record<string, unknown>;
+    if (streaming) {
+      const text = await updatedRes.text();
+      const finalLine = text.split("\n").find((line) => line.startsWith('data: {"type":"final"'));
+      assert.ok(finalLine, text);
+      payload = JSON.parse(finalLine.slice(6));
+    } else {
+      payload = await updatedRes.json();
+    }
+
+    assert.equal(payload.content, "Green Gate Residence is now ₱3,200–₱3,600/month with 1 slot left.");
+    const cards = payload.boardingHouses as Array<{ listingId: string; priceMin: number; availableSlots: number }>;
+    assert.equal(cards[0]?.listingId, "bh-same-id");
+    assert.equal(cards[0]?.priceMin, 3200);
+    assert.equal(cards[0]?.availableSlots, 1);
+    assert.equal(executeCalls, 1);
+    assert.equal(finalizations[0]?.outcome, "live");
+    assert.equal(finalizations[0]?.cacheState, "miss");
+    assert.equal(cacheWrites.length, 0);
+  });
+}
+
+test("same-ID facility edit invalidates factHash cache hit while unchanged snapshot serves cache hit without LLM", async () => {
+  const originalFacility: MockFacilityFixture = {
+    id: "fac-registrar",
+    code: "REG",
+    name: "Office of the University Registrar",
+    slug: "registrar",
+    category: "office",
+    description: "Located on the 1st floor of the Administration Building.",
+    coordinates: { lat: 10.7455, lng: 124.7945 },
+    phone: "+63-53-565-0600",
+    updatedAt: "2026-12-01T08:00:00.000Z",
+  };
+  fallbackFacilities = [originalFacility];
+  generatedFacilities = [{ facilityId: originalFacility.id, name: originalFacility.name }];
+  generatedContent = "The Registrar is on the 1st floor of the Administration Building.";
+
+  const { POST } = await routeModule;
+  const firstRes = await POST(request("Where is the Registrar?", false));
+  assert.equal(firstRes.status, 200);
+  await firstRes.json();
+  assert.equal(executeCalls, 1);
+  assert.equal(cacheWrites.length, 1);
+
+  const cachedPayload = cacheWrites[0]?.payload as {
+    facilities?: Array<{ facilityId: string; name: string; factHash?: string }>;
+  };
+  const persistedHash = cachedPayload.facilities?.[0]?.factHash;
+  assert.equal(persistedHash, computeFacilityFactHash(originalFacility));
+
+  // Unchanged facility snapshot with matching factHash -> cache HIT without calling LLM
+  executeCalls = 0;
+  finalizations = [];
+  cacheWrites = [];
+  mockCacheHit = {
+    questionHash: "question-hash",
+    question: "Where is the Registrar?",
+    content: "The Registrar is on the 1st floor of the Administration Building.",
+    facilities: cachedPayload.facilities,
+    model: "gemini-2.5-flash",
+  };
+
+  const hitRes = await POST(request("Where is the Registrar?", false));
+  const hitBody = await hitRes.json();
+  assert.equal(hitRes.status, 200);
+  assert.equal(hitBody.content, "The Registrar is on the 1st floor of the Administration Building.");
+  assert.equal(executeCalls, 0);
+  assert.equal(finalizations[0]?.outcome, "cached");
+  assert.equal(finalizations[0]?.cacheState, "hit");
+  assert.equal(cacheWrites.length, 0);
+
+  // Same facility ID edited in place (description + updatedAt changed) -> factHash mismatch forces cache MISS
+  const editedFacility: MockFacilityFixture = {
+    ...originalFacility,
+    description: "Relocated to the 2nd floor of the Student Services Annex.",
+    updatedAt: "2026-12-04T08:30:00.000Z",
+  };
+  fallbackFacilities = [editedFacility];
+  generatedFacilities = [{ facilityId: editedFacility.id, name: editedFacility.name }];
+  generatedContent = "The Registrar moved to the 2nd floor of the Student Services Annex.";
+  finalizations = [];
+
+  const missRes = await POST(request("Where is the Registrar?", false));
+  const missBody = await missRes.json();
+  assert.equal(missRes.status, 200);
+  assert.equal(missBody.content, "The Registrar moved to the 2nd floor of the Student Services Annex.");
+  assert.equal(executeCalls, 1);
+  assert.equal(finalizations[0]?.outcome, "live");
+  assert.equal(finalizations[0]?.cacheState, "miss");
+  assert.equal(cacheWrites.length, 1);
+  const refreshedPayload = cacheWrites[0]?.payload as {
+    facilities?: Array<{ facilityId: string; name: string; factHash?: string }>;
+  };
+  assert.equal(refreshedPayload.facilities?.[0]?.factHash, computeFacilityFactHash(editedFacility));
+  assert.notEqual(refreshedPayload.facilities?.[0]?.factHash, persistedHash);
+
+  // Legacy cache row lacking factHash also forces cache MISS
+  executeCalls = 0;
+  finalizations = [];
+  cacheWrites = [];
+  mockCacheHit = {
+    questionHash: "question-hash",
+    question: "Where is the Registrar?",
+    content: "Legacy unhashed cached facility prose.",
+    facilities: [{ facilityId: editedFacility.id, name: editedFacility.name }],
+    model: "gemini-2.5-flash",
+  };
+
+  const legacyRes = await POST(request("Where is the Registrar?", false));
+  const legacyBody = await legacyRes.json();
+  assert.equal(legacyRes.status, 200);
+  assert.equal(legacyBody.content, "The Registrar moved to the 2nd floor of the Student Services Annex.");
+  assert.equal(executeCalls, 1);
+  assert.equal(finalizations[0]?.outcome, "live");
+  assert.equal(finalizations[0]?.cacheState, "miss");
+});
+
+test("same-ID event edit (title, startTime, locationText, or locationId) forces cache miss and regenerates fresh prose", async () => {
+  const originalEvent = {
+    id: "ev-same-id",
+    title: "Campus Orientation",
+    startTime: "2026-12-06T01:00:00.000Z",
+    endTime: "2026-12-06T03:00:00.000Z",
+    locationText: "VSU Gymnasium",
+    locationId: "facility-gym-1",
+    category: "academic",
+  };
+  mockEventsData = [originalEvent];
+  generatedEvents = [
+    {
+      eventId: originalEvent.id,
+      title: originalEvent.title,
+      startTime: originalEvent.startTime,
+      endTime: originalEvent.endTime,
+      locationText: originalEvent.locationText,
+      category: originalEvent.category,
+    },
+  ];
+  generatedContent = "Campus Orientation is at VSU Gymnasium at 9:00 AM.";
+
+  const { POST } = await routeModule;
+  const firstRes = await POST(request("When is Campus Orientation?", false));
+  assert.equal(firstRes.status, 200);
+  await firstRes.json();
+  assert.equal(executeCalls, 1);
+  assert.equal(cacheWrites.length, 1);
+
+  const persistedEvents = (cacheWrites[0]?.payload as {
+    events?: Array<{
+      eventId: string;
+      title: string;
+      startTime: string;
+      endTime: string;
+      locationId?: string;
+      locationText?: string;
+      category: string;
+    }>;
+  }).events;
+  assert.equal(persistedEvents?.[0]?.locationId, "facility-gym-1");
+
+  // Unchanged event snapshot returns cache HIT without calling LLM
+  executeCalls = 0;
+  finalizations = [];
+  cacheWrites = [];
+  mockCacheHit = {
+    questionHash: "question-hash",
+    question: "When is Campus Orientation?",
+    content: "Campus Orientation is at VSU Gymnasium at 9:00 AM.",
+    events: persistedEvents,
+    model: "gemini-2.5-flash",
+  };
+  const hitRes = await POST(request("When is Campus Orientation?", false));
+  const hitBody = await hitRes.json();
+  assert.equal(hitRes.status, 200);
+  assert.equal(hitBody.content, "Campus Orientation is at VSU Gymnasium at 9:00 AM.");
+  assert.equal(executeCalls, 0);
+  assert.equal(finalizations[0]?.outcome, "cached");
+  assert.equal(finalizations[0]?.cacheState, "hit");
+
+  const eventMutations = [
+    { label: "title", mutated: { ...originalEvent, title: "Updated Campus Orientation" } },
+    { label: "startTime", mutated: { ...originalEvent, startTime: "2026-12-06T02:00:00.000Z" } },
+    { label: "locationText", mutated: { ...originalEvent, locationText: "VSU Auditorium" } },
+    { label: "locationId", mutated: { ...originalEvent, locationId: "facility-auditorium-2" } },
+  ];
+
+  for (const { label, mutated } of eventMutations) {
+    executeCalls = 0;
+    finalizations = [];
+    cacheWrites = [];
+    mockEventsData = [mutated];
+    mockCacheHit = {
+      questionHash: "question-hash",
+      question: "When is Campus Orientation?",
+      content: "STALE: Campus Orientation is at VSU Gymnasium at 9:00 AM.",
+      events: persistedEvents,
+      model: "gemini-2.5-flash",
+    };
+    generatedEvents = [
+      {
+        eventId: mutated.id,
+        title: mutated.title,
+        startTime: mutated.startTime,
+        endTime: mutated.endTime,
+        locationText: mutated.locationText,
+        category: mutated.category,
+      },
+    ];
+    generatedContent = `Fresh event prose after ${label} edit.`;
+
+    const res = await POST(request("When is Campus Orientation?", false));
+    const body = await res.json();
+    assert.equal(res.status, 200, `status for ${label}`);
+    assert.equal(body.content, `Fresh event prose after ${label} edit.`, `content for ${label}`);
+    assert.equal(executeCalls, 1, `executeCalls for ${label}`);
+    assert.equal(finalizations[0]?.outcome, "live", `outcome for ${label}`);
+    assert.equal(finalizations[0]?.cacheState, "miss", `cacheState for ${label}`);
+  }
 });

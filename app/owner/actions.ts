@@ -68,6 +68,248 @@ type ValidatedPhoto = {
 const GENERIC_SAVE_ERROR =
   "Could not save your listing. Please check your details and try again.";
 
+const UNCERTAIN_SAVE_ERROR =
+  "We could not confirm whether your listing changes finished saving. Please refresh the page to check the latest state before trying again.";
+
+const DEFINITIVE_PG_ROLLBACK_CODES = new Set([
+  "P0001",
+  "P0002",
+  "22023",
+  "23502",
+  "23503",
+  "23505",
+  "23514",
+  "40001",
+  "42501",
+]);
+
+const DEFINITIVE_LISTING_RPC_ERROR_TOKENS = [
+  "listing_suspended",
+  "listing_conflict",
+  "listing_not_found",
+  "invalid_listing_update_parameters",
+  "invalid_photo_path",
+] as const;
+
+type RpcErrorLike = {
+  code?: string | null;
+  message?: string | null;
+};
+
+function isDefinitiveListingRpcRejection(error: RpcErrorLike | null): boolean {
+  if (!error) return false;
+  if (typeof error.code === "string" && DEFINITIVE_PG_ROLLBACK_CODES.has(error.code)) {
+    return true;
+  }
+  const message = error.message ?? "";
+  return DEFINITIVE_LISTING_RPC_ERROR_TOKENS.some((token) =>
+    message.includes(token),
+  );
+}
+
+type ListingWriteOperationRow = {
+  operation_id: string;
+  status: string;
+  staged_paths?: string[] | null;
+  retired_paths?: string[] | null;
+};
+
+async function lookupListingWriteOperation(
+  serviceClient: ReturnType<typeof getSupabaseServiceRoleClient>,
+  operationId: string,
+): Promise<{ ok: true; operation: ListingWriteOperationRow | null } | { ok: false }> {
+  try {
+    const { data, error } = await serviceClient
+      .from("owner_listing_write_operations")
+      .select("operation_id, status, staged_paths, retired_paths")
+      .eq("operation_id", operationId)
+      .maybeSingle();
+    if (error) {
+      console.error("lookupListingWriteOperation failed", error);
+      return { ok: false };
+    }
+    return {
+      ok: true,
+      operation: (data as ListingWriteOperationRow | null) ?? null,
+    };
+  } catch (lookupError) {
+    console.error("lookupListingWriteOperation threw", lookupError);
+    return { ok: false };
+  }
+}
+
+async function finalizeCommittedListingMedia(
+  serviceClient: ReturnType<typeof getSupabaseServiceRoleClient>,
+  operationId: string,
+  retiredPaths: string[],
+): Promise<void> {
+  let retiredCleanupSucceeded = true;
+  if (retiredPaths.length > 0) {
+    try {
+      const { error: storageCleanupError } = await serviceClient.storage
+        .from(PHOTO_BUCKET)
+        .remove(retiredPaths);
+      if (storageCleanupError) {
+        retiredCleanupSucceeded = false;
+        console.error(
+          "updateOwnerListing post-commit storage cleanup failed",
+          storageCleanupError,
+        );
+      }
+    } catch (cleanupThrown) {
+      retiredCleanupSucceeded = false;
+      console.error(
+        "updateOwnerListing post-commit storage cleanup threw",
+        cleanupThrown,
+      );
+    }
+  }
+
+  if (retiredCleanupSucceeded) {
+    try {
+      const { error: reconcileError } = await serviceClient
+        .from("owner_listing_write_operations")
+        .update({
+          status: "reconciled",
+          reconciled_at: new Date().toISOString(),
+        })
+        .eq("operation_id", operationId);
+      if (reconcileError) {
+        console.error(
+          "updateOwnerListing operation reconcile update failed",
+          reconcileError,
+        );
+      }
+    } catch (reconcileThrown) {
+      console.error(
+        "updateOwnerListing operation reconcile update threw",
+        reconcileThrown,
+      );
+    }
+  }
+}
+
+type CancelledDocumentRow = {
+  id?: string | null;
+  storage_path?: string | null;
+};
+
+async function cancelAndCleanupPendingOwnerApplication(
+  serviceClient: ReturnType<typeof getSupabaseServiceRoleClient>,
+  applicationId: string,
+  userId: string,
+  reason: string,
+): Promise<{ ok: true } | { ok: false; code?: string; error: string }> {
+  let cancelData: unknown = null;
+  let cancelError: RpcErrorLike | null = null;
+  try {
+    const result = await serviceClient.rpc(
+      "cancel_pending_owner_application_atomic",
+      {
+        p_application_id: applicationId,
+        p_user_id: userId,
+        p_reason: reason,
+      },
+    );
+    cancelData = result.data;
+    cancelError = result.error;
+  } catch (thrownError) {
+    console.error("cancel_pending_owner_application_atomic threw", thrownError);
+    return {
+      ok: false,
+      error: "Could not cancel the pending application right now. Please try again.",
+    };
+  }
+
+  if (cancelError) {
+    console.error("cancel_pending_owner_application_atomic failed", cancelError);
+    const message = cancelError.message ?? "";
+    if (
+      message.includes("application_not_pending") ||
+      message.includes("application_not_found")
+    ) {
+      return {
+        ok: false,
+        code: "not_pending",
+        error: "This application is no longer pending. Refresh the page to see its latest status.",
+      };
+    }
+    return {
+      ok: false,
+      error: "Could not cancel the pending application right now. Please try again.",
+    };
+  }
+
+  const cancelledRows = Array.isArray(cancelData)
+    ? (cancelData as CancelledDocumentRow[])
+    : [];
+  const docIds = Array.from(
+    new Set(
+      cancelledRows
+        .map((row) => row.id)
+        .filter((id): id is string => typeof id === "string" && id.length > 0),
+    ),
+  );
+  const paths = Array.from(
+    new Set(
+      cancelledRows
+        .map((row) => row.storage_path)
+        .filter((path): path is string => typeof path === "string" && path.length > 0),
+    ),
+  );
+
+  if (paths.length > 0) {
+    let storageRemoved = false;
+    try {
+      const { error: storageCleanupError } = await serviceClient.storage
+        .from(VERIFICATION_DOCUMENT_BUCKET)
+        .remove(paths);
+      if (storageCleanupError) {
+        console.error(
+          "cancelAndCleanupPendingOwnerApplication storage cleanup failed",
+          storageCleanupError,
+        );
+      } else {
+        storageRemoved = true;
+      }
+    } catch (storageThrown) {
+      console.error(
+        "cancelAndCleanupPendingOwnerApplication storage cleanup threw",
+        storageThrown,
+      );
+    }
+
+    // Retain owner_verification_documents rows (with expedited delete_after)
+    // whenever Storage removal fails or is uncertain so the retention purger
+    // finishes cleaning up the private bytes.
+    if (storageRemoved && docIds.length > 0) {
+      try {
+        const { error: confirmDeleteError } = await serviceClient
+          .from("owner_verification_documents")
+          .delete()
+          .eq("application_id", applicationId)
+          .eq("user_id", userId)
+          .in("id", docIds)
+          .is("uploaded_at", null)
+          .is("deletion_started_at", null);
+        if (confirmDeleteError) {
+          console.error(
+            "cancelAndCleanupPendingOwnerApplication document metadata cleanup failed",
+            confirmDeleteError,
+          );
+        }
+      } catch (deleteThrown) {
+        console.error(
+          "cancelAndCleanupPendingOwnerApplication document metadata cleanup threw",
+          deleteThrown,
+        );
+      }
+    }
+  }
+
+  return { ok: true };
+}
+
 async function revalidateListingSurfaces(
   listingId?: string,
   slug?: string | null,
@@ -195,26 +437,13 @@ export async function submitOwnerApplication(formData: FormData): Promise<Action
     return { error: "Could not submit your application. Please try again." };
   }
 
-  const uploadedPaths: string[] = [];
-
   const rollbackApplication = async () => {
-    if (uploadedPaths.length > 0) {
-      const { error: storageCleanupError } = await serviceClient.storage
-        .from(VERIFICATION_DOCUMENT_BUCKET)
-        .remove(uploadedPaths);
-      if (storageCleanupError) {
-        console.error("submitOwnerApplication storage rollback failed", storageCleanupError);
-      }
-    }
-    const { error: deleteError } = await serviceClient
-      .from("owner_applications")
-      .delete()
-      .eq("id", application.id)
-      .eq("user_id", session.user.id)
-      .eq("status", "pending");
-    if (deleteError) {
-      console.error("submitOwnerApplication row rollback failed", deleteError);
-    }
+    await cancelAndCleanupPendingOwnerApplication(
+      serviceClient,
+      application.id,
+      session.user.id,
+      "Submission rolled back after document upload or confirmation error",
+    );
   };
 
   const uploadResult = await uploadVerificationDocument({
@@ -224,13 +453,9 @@ export async function submitOwnerApplication(formData: FormData): Promise<Action
     document: inspectedIdentity,
   });
   if ("error" in uploadResult) {
-    if (uploadResult.uploadedStoragePath) {
-      uploadedPaths.push(uploadResult.uploadedStoragePath);
-    }
     await rollbackApplication();
     return { error: uploadResult.error };
   }
-  uploadedPaths.push(uploadResult.storagePath);
 
   const authorityUploadResult = await uploadVerificationDocument({
     applicationId: application.id,
@@ -239,13 +464,9 @@ export async function submitOwnerApplication(formData: FormData): Promise<Action
     document: inspectedAuthority,
   });
   if ("error" in authorityUploadResult) {
-    if (authorityUploadResult.uploadedStoragePath) {
-      uploadedPaths.push(authorityUploadResult.uploadedStoragePath);
-    }
     await rollbackApplication();
     return { error: authorityUploadResult.error };
   }
-  uploadedPaths.push(authorityUploadResult.storagePath);
 
   await notifyAdmins({
     eventType: "owner_application_submitted",
@@ -268,6 +489,59 @@ export async function submitOwnerApplication(formData: FormData): Promise<Action
   revalidatePath("/admin/boarding-houses");
   revalidatePath("/admin/notifications");
   return { message: "Application submitted. An admin will review it before listings can go live." };
+}
+
+export async function withdrawPendingOwnerApplication(
+  formData?: FormData,
+): Promise<ActionResult> {
+  const session = await getAuthorizedSession();
+  if (!session) return { error: "Please sign in first." };
+
+  const serviceClient = getSupabaseServiceRoleClient();
+  const requestedId =
+    typeof formData?.get("applicationId") === "string"
+      ? String(formData.get("applicationId")).trim()
+      : "";
+
+  let targetApplicationId = requestedId;
+  if (!targetApplicationId) {
+    const { data: pendingApp, error: lookupError } = await serviceClient
+      .from("owner_applications")
+      .select("id")
+      .eq("user_id", session.user.id)
+      .eq("status", "pending")
+      .order("created_at", { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    if (lookupError) {
+      console.error("withdrawPendingOwnerApplication lookup failed", lookupError);
+      return { error: "Could not locate your pending application. Please try again." };
+    }
+    if (!pendingApp?.id) {
+      return {
+        error: "No pending application was found. Refresh the page to see your latest status.",
+      };
+    }
+    targetApplicationId = pendingApp.id;
+  }
+
+  const cancelled = await cancelAndCleanupPendingOwnerApplication(
+    serviceClient,
+    targetApplicationId,
+    session.user.id,
+    "Withdrawn by applicant to re-submit verification documents",
+  );
+  if (!cancelled.ok) {
+    return { error: cancelled.error };
+  }
+
+  revalidatePath("/owner/apply");
+  revalidatePath("/owner");
+  revalidatePath("/admin/boarding-houses");
+  return {
+    message:
+      "Pending application cancelled. You can now submit a new application with fresh verification documents.",
+  };
 }
 
 export async function createOwnerListing(formData: FormData): Promise<ActionResult> {
@@ -653,80 +927,23 @@ export async function updateOwnerListing(
     ...offeringBuild.uploadedPaths,
     ...photoPlan.uploadedPaths,
   ];
-  // Reconcile against live DB state before deleting uploaded objects on RPC
-  // failure or uncertain network errors so committed objects are never deleted.
-  const cleanupUnreferencedUploadedPaths = async () => {
-    if (allUploadedPaths.length === 0) return;
-
-    try {
-      const [listingReadback, photosReadback, offeringsReadback] = await Promise.all([
-        serviceClient
-          .from("boarding_house_listings")
-          .select("thumbnail_url")
-          .eq("id", current.id)
-          .maybeSingle(),
-        serviceClient
-          .from("boarding_house_photos")
-          .select("storage_path")
-          .eq("listing_id", current.id),
-        serviceClient
-          .from("boarding_house_offerings")
-          .select("image_path")
-          .eq("listing_id", current.id),
-      ]);
-
-      if (listingReadback.error || photosReadback.error || offeringsReadback.error) {
-        console.error(
-          "updateOwnerListing rollback readback failed; skipping storage cleanup",
-          {
-            listingError: listingReadback.error,
-            photosError: photosReadback.error,
-            offeringsError: offeringsReadback.error,
-          },
-        );
-        return;
-      }
-
-      const referencedPaths = new Set<string>();
-      const thumbnailUrl = (
-        listingReadback.data as { thumbnail_url?: string | null } | null
-      )?.thumbnail_url;
-      if (typeof thumbnailUrl === "string" && thumbnailUrl.length > 0) {
-        referencedPaths.add(thumbnailUrl);
-      }
-      for (const row of (photosReadback.data ?? []) as Array<{
-        storage_path?: string | null;
-      }>) {
-        if (typeof row.storage_path === "string" && row.storage_path.length > 0) {
-          referencedPaths.add(row.storage_path);
-        }
-      }
-      for (const row of (offeringsReadback.data ?? []) as Array<{
-        image_path?: string | null;
-      }>) {
-        if (typeof row.image_path === "string" && row.image_path.length > 0) {
-          referencedPaths.add(row.image_path);
-        }
-      }
-
-      const unreferencedPaths = allUploadedPaths.filter(
-        (path) => !referencedPaths.has(path),
-      );
-      if (unreferencedPaths.length === 0) return;
-
-      const { error: cleanupError } = await serviceClient.storage
-        .from(PHOTO_BUCKET)
-        .remove(unreferencedPaths);
-      if (cleanupError) {
-        console.error("updateOwnerListing upload rollback failed", cleanupError);
-      }
-    } catch (readbackError) {
-      console.error(
-        "updateOwnerListing rollback readback threw; skipping storage cleanup",
-        readbackError,
-      );
-    }
-  };
+  const removedGalleryPaths = photoPlan.removedPhotos.map(
+    (photo) => photo.storage_path,
+  );
+  const nextImagePaths = new Set(
+    offeringBuild.rows
+      .map((row) => row.image_path)
+      .filter((path): path is string => typeof path === "string" && path.length > 0),
+  );
+  const orphanOfferingImagePaths = oldOfferings
+    .map((row) => row.image_path)
+    .filter(
+      (path): path is string =>
+        typeof path === "string" && path.length > 0 && !nextImagePaths.has(path),
+    );
+  const pathsToDeleteAfterCommit = Array.from(
+    new Set([...removedGalleryPaths, ...orphanOfferingImagePaths]),
+  );
 
   const aggregates = deriveListingAggregates(parsed.data.offerings);
   const amenityFlags = resolveListingAmenityFlags({
@@ -794,8 +1011,10 @@ export async function updateOwnerListing(
   const moderationEventType = requiresReview
     ? "owner_resubmitted_for_review"
     : "owner_edited";
+  const operationId = randomUUID();
 
-  let rpcError: { message?: string } | null = null;
+  let rpcError: RpcErrorLike | null = null;
+  let rpcThrew = false;
   try {
     const rpcResult = await serviceClient.rpc("update_owner_listing_atomic", {
       p_listing_id: current.id,
@@ -808,61 +1027,84 @@ export async function updateOwnerListing(
       p_offerings: offeringBuild.rows,
       p_photos: photosPayload,
       p_moderation_event_type: moderationEventType,
+      p_operation_id: operationId,
+      p_staged_paths: allUploadedPaths,
+      p_retired_paths: pathsToDeleteAfterCommit,
     });
     rpcError = rpcResult.error;
   } catch (thrownError) {
+    rpcThrew = true;
     console.error("updateOwnerListing atomic RPC threw", thrownError);
-    await cleanupUnreferencedUploadedPaths();
-    return { error: GENERIC_SAVE_ERROR };
   }
 
-  if (rpcError) {
-    console.error("updateOwnerListing atomic RPC failed", rpcError);
-    await cleanupUnreferencedUploadedPaths();
-    if (rpcError.message?.includes("listing_suspended")) {
-      return {
-        error:
-          "This listing was suspended by an admin and cannot be edited. Please resolve the issue with the administrators first.",
-      };
+  let committedViaReceipt = false;
+  if (rpcThrew || rpcError) {
+    if (rpcError) {
+      console.error("updateOwnerListing atomic RPC failed", rpcError);
     }
-    if (rpcError.message?.includes("listing_conflict")) {
-      return {
-        error: "This listing was updated elsewhere. Please refresh and try again.",
-      };
-    }
-    return { error: GENERIC_SAVE_ERROR };
-  }
 
-  // Only after the atomic Postgres transaction commits, remove replaced/deleted
-  // gallery and room-offering objects from Storage.
-  const removedGalleryPaths = photoPlan.removedPhotos.map(
-    (photo) => photo.storage_path,
-  );
-  const nextImagePaths = new Set(
-    offeringBuild.rows
-      .map((row) => row.image_path)
-      .filter((path): path is string => typeof path === "string" && path.length > 0),
-  );
-  const orphanOfferingImagePaths = oldOfferings
-    .map((row) => row.image_path)
-    .filter(
-      (path): path is string =>
-        typeof path === "string" && path.length > 0 && !nextImagePaths.has(path),
+    const receiptLookup = await lookupListingWriteOperation(
+      serviceClient,
+      operationId,
     );
-  const pathsToDeleteAfterCommit = Array.from(
-    new Set([...removedGalleryPaths, ...orphanOfferingImagePaths]),
-  );
-  if (pathsToDeleteAfterCommit.length > 0) {
-    const { error: storageCleanupError } = await serviceClient.storage
-      .from(PHOTO_BUCKET)
-      .remove(pathsToDeleteAfterCommit);
-    if (storageCleanupError) {
-      console.error(
-        "updateOwnerListing post-commit storage cleanup failed",
-        storageCleanupError,
-      );
+
+    if (
+      receiptLookup.ok &&
+      receiptLookup.operation &&
+      (receiptLookup.operation.status === "committed" ||
+        receiptLookup.operation.status === "reconciled")
+    ) {
+      // The durable receipt proves Postgres committed this exact operation.
+      // Preserve staged media and complete post-commit retirement/revalidation.
+      committedViaReceipt = true;
+    } else if (
+      receiptLookup.ok &&
+      receiptLookup.operation === null &&
+      !rpcThrew &&
+      isDefinitiveListingRpcRejection(rpcError)
+    ) {
+      // Postgres returned a definitive rollback rejection and no receipt was written.
+      // Safely remove only the newly staged objects while keeping existing media intact.
+      if (allUploadedPaths.length > 0) {
+        try {
+          const { error: cleanupError } = await serviceClient.storage
+            .from(PHOTO_BUCKET)
+            .remove(allUploadedPaths);
+          if (cleanupError) {
+            console.error("updateOwnerListing upload rollback failed", cleanupError);
+          }
+        } catch (cleanupThrown) {
+          console.error("updateOwnerListing upload rollback threw", cleanupThrown);
+        }
+      }
+      if (rpcError?.message?.includes("listing_suspended")) {
+        return {
+          error:
+            "This listing was suspended by an admin and cannot be edited. Please resolve the issue with the administrators first.",
+        };
+      }
+      if (rpcError?.message?.includes("listing_conflict")) {
+        return {
+          error: "This listing was updated elsewhere. Please refresh and try again.",
+        };
+      }
+      return { error: GENERIC_SAVE_ERROR };
+    } else {
+      // Outcome is uncertain (in-flight commit, lost response, gateway timeout,
+      // or receipt lookup failure). Retain BOTH staged and retired objects so
+      // zero media can be lost.
+      return { error: UNCERTAIN_SAVE_ERROR };
     }
   }
+
+  // Only after the atomic Postgres transaction is confirmed committed (either
+  // directly or via its durable operation receipt), remove retired objects and
+  // mark the operation reconciled once cleanup succeeds.
+  await finalizeCommittedListingMedia(
+    serviceClient,
+    operationId,
+    pathsToDeleteAfterCommit,
+  );
 
   if (requiresReview) {
     await notifyAdmins({
@@ -876,6 +1118,7 @@ export async function updateOwnerListing(
       metadata: {
         listingId: current.id,
         ownerUserId: owner.user.id,
+        ...(committedViaReceipt ? { reconciledAfterUncertainResponse: true } : {}),
       },
       client: serviceClient,
     });
@@ -903,7 +1146,7 @@ async function uploadVerificationDocument({
   userId: string;
   label: VerificationDocumentLabel;
   document: ValidatedDocument;
-}): Promise<{ storagePath: string } | { error: string; uploadedStoragePath?: string }> {
+}): Promise<{ storagePath: string; documentId: string } | { error: string; documentId?: string; storagePath?: string }> {
   const serviceClient = getSupabaseServiceRoleClient();
   const documentId = randomUUID();
   const now = Date.now();
@@ -938,12 +1181,18 @@ async function uploadVerificationDocument({
     return { error: "Could not save your documents. Please try again." };
   }
 
-  const { error: uploadError } = await serviceClient.storage
-    .from(VERIFICATION_DOCUMENT_BUCKET)
-    .upload(storagePath, document.bytes, {
-      contentType: document.contentType,
-      upsert: false,
-    });
+  let uploadError: unknown = null;
+  try {
+    const uploadResult = await serviceClient.storage
+      .from(VERIFICATION_DOCUMENT_BUCKET)
+      .upload(storagePath, document.bytes, {
+        contentType: document.contentType,
+        upsert: false,
+      });
+    uploadError = uploadResult.error;
+  } catch {
+    uploadError = new Error("storage upload threw");
+  }
 
   if (uploadError) {
     console.error("uploadVerificationDocument upload failed");
@@ -954,22 +1203,37 @@ async function uploadVerificationDocument({
     if (retentionError) {
       console.error("uploadVerificationDocument retention expedite failed");
     }
-    return { error: "Could not upload your documents. Please try again." };
-  }
-
-  const { error: confirmError } = await serviceClient
-    .from("owner_verification_documents")
-    .update({ uploaded_at: new Date().toISOString() })
-    .eq("id", documentId);
-
-  if (confirmError) {
-    console.error("uploadVerificationDocument confirmation update failed");
     return {
-      error: "Could not confirm your uploaded documents. Please try again.",
-      uploadedStoragePath: storagePath,
+      error: "Could not upload your documents. Please try again.",
+      documentId,
+      storagePath,
     };
   }
-  return { storagePath };
+
+  let confirmError: unknown = null;
+  try {
+    const confirmResult = await serviceClient.rpc(
+      "confirm_owner_verification_document_atomic",
+      {
+        p_application_id: applicationId,
+        p_user_id: userId,
+        p_document_id: documentId,
+      },
+    );
+    confirmError = confirmResult.error;
+  } catch {
+    confirmError = new Error("confirmation rpc threw");
+  }
+
+  if (confirmError) {
+    console.error("uploadVerificationDocument confirmation failed");
+    return {
+      error: "Could not confirm your uploaded documents. Please try again.",
+      documentId,
+      storagePath,
+    };
+  }
+  return { storagePath, documentId };
 }
 
 type OwnedListing = {

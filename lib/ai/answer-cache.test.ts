@@ -1,12 +1,16 @@
+import { createHash } from "node:crypto";
 import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  CHAT_ANSWER_CACHE_BEHAVIOR_VERSION,
   computeChatAnswerCacheExpiresAt,
+  computeFacilityFactHash,
   getCachedChatAnswer,
   getChatQuestionHash,
   isChatAnswerCacheEligible,
   normalizeChatQuestion,
+  shouldBypassAnswerCacheForPayload,
   upsertCachedChatAnswer,
   type ChatAnswerCacheClient,
 } from "./answer-cache.ts";
@@ -26,9 +30,106 @@ test("getChatQuestionHash produces stable hashes for equivalent questions", () =
 });
 
 test("getChatQuestionHash invalidates entries when release behavior changes", () => {
+  assert.equal(CHAT_ANSWER_CACHE_BEHAVIOR_VERSION, "v4");
+  const legacyV3Hash = createHash("sha256")
+    .update("v3|release-a|where is the library")
+    .digest("hex");
+  assert.notEqual(
+    getChatQuestionHash("Where is the library?", "release-a"),
+    legacyV3Hash,
+  );
   assert.notEqual(
     getChatQuestionHash("Where is the library?", "release-a"),
     getChatQuestionHash("Where is the library?", "release-b")
+  );
+});
+
+test("computeFacilityFactHash is deterministic, room-order invariant, and sensitive to every grounding field", () => {
+  const baseFacility = {
+    id: "fac-lib",
+    code: "LIB",
+    name: "Main Library",
+    slug: "main-library",
+    category: "library",
+    description: "Central campus library near the Upper Oval.",
+    coordinates: { lat: 10.745, lng: 124.795 },
+    phone: "+63-53-565-0600",
+    website: "https://vsu.edu.ph/library",
+    facebook: "https://facebook.com/vsulibrary",
+    updatedAt: "2026-12-01T08:00:00.000Z",
+    rooms: [
+      { roomCode: "LIB-202", name: "Periodicals", floor: 2 },
+      { roomCode: "LIB-101", name: "Reading Hall", floor: 1 },
+    ],
+  };
+
+  const baseHash = computeFacilityFactHash(baseFacility);
+  assert.equal(baseHash.length, 64);
+
+  // Reordered rooms and latitude/longitude aliases produce the exact same hash
+  assert.equal(
+    computeFacilityFactHash({
+      ...baseFacility,
+      coordinates: undefined,
+      latitude: 10.745,
+      longitude: 124.795,
+      rooms: [...baseFacility.rooms].reverse(),
+    }),
+    baseHash,
+  );
+
+  // Any same-ID edit to a grounding field invalidates the fact hash
+  const mutations = [
+    { ...baseFacility, code: "MLIB" },
+    { ...baseFacility, name: "University Main Library" },
+    { ...baseFacility, slug: "university-main-library" },
+    { ...baseFacility, category: "academic" },
+    { ...baseFacility, description: "Renovated library wing." },
+    { ...baseFacility, coordinates: { lat: 10.746, lng: 124.795 } },
+    { ...baseFacility, coordinates: { lat: 10.745, lng: 124.796 } },
+    { ...baseFacility, phone: "+63-53-565-0699" },
+    { ...baseFacility, website: "https://vsu.edu.ph/new-library" },
+    { ...baseFacility, facebook: "https://facebook.com/vsumainlib" },
+    { ...baseFacility, updatedAt: "2026-12-04T09:00:00.000Z" },
+    {
+      ...baseFacility,
+      rooms: [
+        { roomCode: "LIB-101", name: "Main Reading Hall", floor: 1 },
+        { roomCode: "LIB-202", name: "Periodicals", floor: 2 },
+      ],
+    },
+    {
+      ...baseFacility,
+      rooms: [
+        { roomCode: "LIB-101", name: "Reading Hall", floor: 3 },
+        { roomCode: "LIB-202", name: "Periodicals", floor: 2 },
+      ],
+    },
+    {
+      ...baseFacility,
+      rooms: [{ roomCode: "LIB-101", name: "Reading Hall", floor: 1 }],
+    },
+  ];
+
+  for (const mutated of mutations) {
+    assert.notEqual(
+      computeFacilityFactHash(mutated),
+      baseHash,
+      `expected hash change for mutation: ${JSON.stringify(mutated)}`,
+    );
+  }
+});
+
+test("shouldBypassAnswerCacheForPayload returns true only when boardingHouses is non-empty", () => {
+  assert.equal(shouldBypassAnswerCacheForPayload({}), false);
+  assert.equal(shouldBypassAnswerCacheForPayload({ boardingHouses: undefined }), false);
+  assert.equal(shouldBypassAnswerCacheForPayload({ boardingHouses: null }), false);
+  assert.equal(shouldBypassAnswerCacheForPayload({ boardingHouses: [] }), false);
+  assert.equal(
+    shouldBypassAnswerCacheForPayload({
+      boardingHouses: [{ listingId: "bh-1", name: "Green Gate Residence" }],
+    }),
+    true,
   );
 });
 
@@ -207,23 +308,24 @@ function createMockCacheSupabase(options: {
   return { client, calls };
 }
 
-test("getCachedChatAnswer queries non-expired rows and maps all persisted fields", async () => {
+test("getCachedChatAnswer queries non-expired rows, maps fields, and bypasses boarding-house rows", async () => {
   const { client, calls } = createMockCacheSupabase({
     row: {
       question_hash: "hash-123",
       question: "Where is the library?",
       content: "The Main Library is near the Upper Oval.",
-      facilities: [{ facilityId: "fac-lib", name: "Main Library" }],
+      facilities: [{ facilityId: "fac-lib", name: "Main Library", factHash: "abc123" }],
       events: [
         {
           eventId: "ev-1",
           title: "Book Fair",
           startTime: "2026-12-05T01:00:00.000Z",
           endTime: "2026-12-05T04:00:00.000Z",
+          locationId: "fac-lib",
           category: "academic",
         },
       ],
-      boarding_houses: [{ listingId: "bh-1", name: "Green Gate Residence" }],
+      boarding_houses: null,
       model: "gemini-2.5-flash",
     },
   });
@@ -243,19 +345,33 @@ test("getCachedChatAnswer queries non-expired rows and maps all persisted fields
     questionHash: "hash-123",
     question: "Where is the library?",
     content: "The Main Library is near the Upper Oval.",
-    facilities: [{ facilityId: "fac-lib", name: "Main Library" }],
+    facilities: [{ facilityId: "fac-lib", name: "Main Library", factHash: "abc123" }],
     events: [
       {
         eventId: "ev-1",
         title: "Book Fair",
         startTime: "2026-12-05T01:00:00.000Z",
         endTime: "2026-12-05T04:00:00.000Z",
+        locationId: "fac-lib",
         category: "academic",
       },
     ],
-    boardingHouses: [{ listingId: "bh-1", name: "Green Gate Residence" }],
+    boardingHouses: undefined,
     model: "gemini-2.5-flash",
   });
+
+  const boardingMock = createMockCacheSupabase({
+    row: {
+      question_hash: "hash-bh",
+      question: "Boarding houses near gate?",
+      content: "Green Gate Residence is ₱2,500/month.",
+      facilities: null,
+      events: null,
+      boarding_houses: [{ listingId: "bh-1", name: "Green Gate Residence" }],
+      model: "gemini-2.5-flash",
+    },
+  });
+  assert.equal(await getCachedChatAnswer("hash-bh", boardingMock.client), null);
 });
 
 test("getCachedChatAnswer returns null on DB errors, thrown errors, missing rows, and blank content", async () => {
@@ -285,7 +401,7 @@ test("getCachedChatAnswer returns null on DB errors, thrown errors, missing rows
   assert.equal(await getCachedChatAnswer("h", blankMock.client), null);
 });
 
-test("upsertCachedChatAnswer persists all fields with correct TTL and handles errors gracefully", async () => {
+test("upsertCachedChatAnswer persists facility/event fields with TTL, bypasses boarding houses, and handles errors gracefully", async () => {
   const now = new Date("2026-12-04T06:00:00.000Z");
   const { client, calls } = createMockCacheSupabase({});
 
@@ -294,17 +410,17 @@ test("upsertCachedChatAnswer persists all fields with correct TTL and handles er
     {
       question: "Where is the library and book fair?",
       content: "The Main Library hosts the Book Fair.",
-      facilities: [{ facilityId: "fac-lib", name: "Main Library" }],
+      facilities: [{ facilityId: "fac-lib", name: "Main Library", factHash: "hash-lib-v1" }],
       events: [
         {
           eventId: "ev-soon",
           title: "Book Fair",
           startTime: "2026-12-04T07:00:00.000Z",
           endTime: "2026-12-04T09:30:00.000Z",
+          locationId: "fac-lib",
           category: "academic",
         },
       ],
-      boardingHouses: [{ listingId: "bh-1", name: "Green Gate Residence" }],
       model: "gemini-2.5-flash",
     },
     now,
@@ -317,26 +433,37 @@ test("upsertCachedChatAnswer persists all fields with correct TTL and handles er
       question_hash: "hash-full",
       question: "Where is the library and book fair?",
       content: "The Main Library hosts the Book Fair.",
-      facilities: [{ facilityId: "fac-lib", name: "Main Library" }],
+      facilities: [{ facilityId: "fac-lib", name: "Main Library", factHash: "hash-lib-v1" }],
       events: [
         {
           eventId: "ev-soon",
           title: "Book Fair",
           startTime: "2026-12-04T07:00:00.000Z",
           endTime: "2026-12-04T09:30:00.000Z",
+          locationId: "fac-lib",
           category: "academic",
         },
       ],
-      boarding_houses: [{ listingId: "bh-1", name: "Green Gate Residence" }],
+      boarding_houses: null,
       model: "gemini-2.5-flash",
       expires_at: "2026-12-04T09:30:00.000Z",
     },
     opts: { onConflict: "question_hash" },
   });
 
-  // Skips blank content and already-ended events without calling DB
+  // Skips blank content, boarding-house payloads, and already-ended events without calling DB
   const skipMock = createMockCacheSupabase({});
   await upsertCachedChatAnswer("hash-blank", { question: "Q", content: "   " }, now, skipMock.client);
+  await upsertCachedChatAnswer(
+    "hash-boarding",
+    {
+      question: "Boarding houses near gate?",
+      content: "Green Gate Residence starts at ₱2,500.",
+      boardingHouses: [{ listingId: "bh-1", name: "Green Gate Residence" }],
+    },
+    now,
+    skipMock.client,
+  );
   await upsertCachedChatAnswer(
     "hash-ended",
     {
