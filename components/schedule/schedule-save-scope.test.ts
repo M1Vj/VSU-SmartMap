@@ -5,6 +5,7 @@ import { act, createContext, createElement, useContext, type ReactNode } from "r
 
 import { accountScheduleScope } from "@/lib/schedule/scope";
 import { ScheduleValidationError } from "@/lib/schedule/validation";
+import type { ScheduleCourse } from "@/lib/schedule/types";
 
 const A = accountScheduleScope("00000000-0000-4000-8000-000000000001");
 const B = accountScheduleScope("00000000-0000-4000-8000-000000000002");
@@ -16,6 +17,17 @@ const facilityData = {
   loading: false, error: null,
 };
 let scope = A;
+function fixtureCourse(id: string, code: string, title: string): ScheduleCourse {
+  return {
+    id, code, title, color: "blue",
+    meetings: [{ id: "tba", days: [1], startMinute: 480, endMinute: 540 }],
+    createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z",
+  };
+}
+const courses = new Map([
+  [A, [fixtureCourse("course-a", "CS101", "Course in A")]],
+  [B, [fixtureCourse("course-b", "CS102", "Course in B")]],
+]);
 let saves: Array<{
   scope: typeof A;
   resolve(): void;
@@ -40,12 +52,14 @@ function TestDialogContent({ children }: { children: ReactNode }) {
   return open ? createElement("section", null, children) : null;
 }
 
+const requireForTest = createRequire(__filename);
 for (const [name, namedExports] of Object.entries({
   dexie: {
     liveQuery: () => ({
-      subscribe({ next }: { next(value: never[]): void }) {
+      subscribe({ next }: { next(value: ScheduleCourse[]): void }) {
         let active = true;
-        queueMicrotask(() => { if (active) next(empty); });
+        const mountedScope = scope;
+        queueMicrotask(() => { if (active) next(courses.get(mountedScope) ?? []); });
         return { unsubscribe: () => { active = false; } };
       },
     }),
@@ -89,7 +103,12 @@ for (const [name, namedExports] of Object.entries({
     },
   },
   "@/lib/schedule/sync/feature-flag": { isScheduleAccountSyncEnabled: () => true },
-  "./schedule-agenda": { ScheduleAgenda: hidden },
+  "./schedule-agenda": {
+    ScheduleAgenda: ({ courses, onEdit }: {
+      courses: ScheduleCourse[];
+      onEdit(course: ScheduleCourse): void;
+    }) => createElement("button", { onClick: () => onEdit(courses[0]) }, "Edit fixture course"),
+  },
   "./schedule-week-grid": { ScheduleWeekGrid: hidden },
   "./schedule-transfer-dialog": { ScheduleTransferDialog: hidden },
   "./schedule-account-panel": { ScheduleAccountPanel: hidden },
@@ -101,10 +120,14 @@ for (const [name, namedExports] of Object.entries({
   "./use-schedule-reconciliation": { useScheduleReconciliation: () => ({}) },
   "./use-schedule-sync": { useScheduleSync: () => ({ requestSync: noop }) },
 })) {
-  mock.module(name, { namedExports });
+  // tsx compiles these files to CommonJS. Resolve dual-entry packages to the
+  // same require target the components actually load, including on Node 22.
+  const target = name.startsWith(".") || name.startsWith("@/")
+    ? name
+    : requireForTest.resolve(name);
+  mock.module(target, { namedExports });
 }
 
-const requireForTest = createRequire(__filename);
 // Only the test process uses this DOM. No account, network, or persistent store.
 const { JSDOM } = requireForTest("jsdom") as {
   JSDOM: new (html: string, options: { url: string }) => { window: Window & typeof globalThis };
@@ -118,24 +141,18 @@ const errorSummary = "Review the highlighted schedule fields.";
 
 function click(text: string) {
   const button = [...document.querySelectorAll("button")].find((entry) => entry.textContent?.trim() === text);
-  assert(button, `Missing button: ${text}`);
+  assert(button, `Missing button: ${text}. Visible: ${document.body.textContent?.slice(0, 500)}`);
   button.click();
-}
-
-function fill(id: string, value: string) {
-  const input = document.getElementById(id);
-  assert(input instanceof HTMLInputElement);
-  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(input, value);
-  input.dispatchEvent(new Event("input", { bubbles: true }));
 }
 
 test("schedule save settlement affects only the current form", async (t) => {
   t.after(() => dom.window.close());
   const { createRoot } = await import("react-dom/client");
   const { SchedulePageClient } = await import("./schedule-page-client");
-  for (const [name, path, reject, busy] of [
+  for (const [name, path, reject, busy, cleanEditor = false] of [
     ["late success after A→B", [B], false, false],
     ["late rejection after A→B", [B], true, false],
+    ["late rejection leaves a clean B editor untouched", [B], true, false, true],
     ["late success after A→B→A", [B, A], false, false],
     ["late rejection after A→B→A", [B, A], true, false],
     ["late success while B is saving", [B], false, true],
@@ -154,8 +171,7 @@ test("schedule save settlement affects only the current form", async (t) => {
       const hasSummary = () => document.body.textContent?.includes(errorSummary);
       try {
         await act(async () => render());
-        await act(async () => click("Add course"));
-        await act(async () => { fill("course-code", "CS101"); fill("course-title", "Synthetic course"); });
+        await act(async () => click("Edit fixture course"));
         await act(async () => click("Save course"));
         assert.equal(saves.length, 1);
         assert.equal(saves[0].scope, A);
@@ -165,16 +181,24 @@ test("schedule save settlement affects only the current form", async (t) => {
           await act(async () => render());
         }
         if (path.length) {
-          await act(async () => click("Add course"));
-          await act(async () => click("Save course"));
-          assert(hasSummary(), "The new form must have its own validation summary before the old save completes");
+          await act(async () => click(cleanEditor || busy ? "Edit fixture course" : "Add course"));
+          if (cleanEditor || busy) {
+            assert.equal(hasSummary(), false);
+          } else {
+            await act(async () => click("Save course"));
+            assert(hasSummary(), "The new form must have its own validation summary before the old save completes");
+          }
         }
         if (busy) {
-          await act(async () => { fill("course-code", "CS102"); fill("course-title", "Current course"); });
           await act(async () => click("Save course"));
           assert.equal(saves.length, 2);
           assert.equal(saves[1].scope, B);
         }
+
+        const titleValue = () => document.querySelector<HTMLInputElement>("#course-title")?.value;
+        const titleError = () => document.getElementById("course-title-error")?.textContent;
+        const titleInvalid = () => document.getElementById("course-title")?.getAttribute("aria-invalid");
+        const currentTitle = [titleValue(), titleError(), titleInvalid()];
 
         await act(async () => {
           if (reject) saves[0].reject(new ScheduleValidationError([{ field: "title", message: "Invalid title" }]));
@@ -182,7 +206,12 @@ test("schedule save settlement affects only the current form", async (t) => {
         });
 
         assert.deepEqual(feedback, path.length ? [] : [reject ? "error" : "success"]);
-        assert.equal(hasSummary(), Boolean(path.length || reject));
+        assert.equal(hasSummary(), path.length ? !cleanEditor && !busy : reject);
+        if (path.length) {
+          assert.deepEqual([titleValue(), titleError(), titleInvalid()], currentTitle);
+        } else if (reject) {
+          assert.equal(titleError(), "Invalid title");
+        }
         assert.equal(Boolean(document.getElementById("course-code")), Boolean(path.length || reject));
         assert.equal([...document.querySelectorAll("button")].some((button) => button.textContent === "Saving…"), busy);
         if (busy) {
