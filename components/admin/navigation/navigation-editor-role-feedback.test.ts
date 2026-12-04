@@ -14,14 +14,22 @@ const edges: MapEdge[] = [
 
 const messages: Array<{ kind: string; text: string }> = [];
 let resolveSave: ((result: { revision: number }) => void) | undefined;
-function MapSelection({ nodes, onNodeSelect }: {
+function MapSelection({ nodes, edges, onNodeSelect, onEdgeSelect }: {
   nodes: MapNode[];
+  edges: MapEdge[];
+  onEdgeSelect: (id: string, multi: boolean) => void;
   onNodeSelect: (id: string, multi: boolean) => void;
 }) {
-  return createElement("button", {
-    "data-map": "node",
-    onClick: () => onNodeSelect("A", false),
-  }, nodes[0]?.type);
+  return createElement("div", null,
+    createElement("button", {
+      "data-map": "node",
+      onClick: () => onNodeSelect("A", false),
+    }, nodes[0]?.type),
+    createElement("button", {
+      "data-map": "edge",
+      onClick: () => onEdgeSelect("E", false),
+    }, edges[0] ? `${edges[0].source_id}→${edges[0].target_id}` : null),
+  );
 }
 function Button({ variant, size, loading, ...props }: Record<string, unknown>) {
   void variant;
@@ -97,7 +105,9 @@ test("auto-apply reports success only for an edit accepted by the navigation edi
   try {
     await act(async () => root.render(createElement(NavigationEditor)));
     assert.equal(mapNode()?.textContent, "node");
+    assert.doesNotMatch(mount.textContent ?? "", /Node Properties|Edge Properties/);
     await click(mapNode());
+    assert.match(mount.textContent ?? "", /Node Properties/);
     await click(button("Save graph"));
     assert(resolveSave, "save must be in flight");
     assert.equal(button("Auto-apply Roles").disabled, false);
@@ -118,6 +128,16 @@ test("auto-apply reports success only for an edit accepted by the navigation edi
     await click(button("Undo"));
     assert.deepEqual({ successCount: repeatedSuccesses, roleAfterOneUndo: mapNode()?.textContent },
       { successCount: 1, roleAfterOneUndo: "node" });
+
+    const mapEdge = () => mount.querySelector<HTMLButtonElement>("button[data-map=edge]");
+    assert.equal(mapEdge()?.textContent, "A→B");
+    await click(mapEdge());
+    assert.match(mount.textContent ?? "", /Edge Properties/);
+    assert.doesNotMatch(mount.textContent ?? "", /Node Properties/);
+    await click(mount.querySelector<HTMLButtonElement>('button[title="Swap Direction"]'));
+    assert.equal(mapEdge()?.textContent, "B→A");
+    await click(button("Undo"));
+    assert.equal(mapEdge()?.textContent, "A→B");
   } finally {
     if (resolveSave) {
       const complete = resolveSave;

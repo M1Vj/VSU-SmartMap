@@ -924,6 +924,25 @@ export function NavigationEditor() {
       updateNodes(newNodes);
   }, [nodes, updateNodes]);
 
+  const firstNodeId = Array.from(selectedNodeIds)[0];
+  const firstNode = selectedNodeIds.size > 0 ? nodes.find(node => node.id === firstNodeId) : undefined;
+  const allSameType = firstNode !== undefined && Array.from(selectedNodeIds).every(id => nodes.find(n => n.id === id)?.type === firstNode.type);
+  const commonType = allSameType ? firstNode?.type : undefined;
+  const inferredTypes = firstNode ? Array.from(selectedNodeIds).map(id => ({ id, type: getInferredNodeType(id) })) : [];
+  const hasAnyInferred = firstNode !== undefined && (inferredTypes.some(t => t.type !== null) || Array.from(selectedNodeIds).some(id => nodes.find(n => n.id === id)?.group_id));
+
+  const firstEdgeId = Array.from(selectedEdgeIds)[0];
+  const firstEdge = selectedEdgeIds.size > 0 ? edges.find(edge => edge.id === firstEdgeId) : undefined;
+  const allEdgesSameType = firstEdge !== undefined && Array.from(selectedEdgeIds).every(id => {
+    const edge = edges.find(item => item.id === id);
+    return edge && getEdgeTypePreset(edge) === getEdgeTypePreset(firstEdge);
+  });
+  const commonPreset = firstEdge && allEdgesSameType ? getEdgeTypePreset(firstEdge) : undefined;
+  const allSameBidi = firstEdge !== undefined && Array.from(selectedEdgeIds).every(id => edges.find(e => e.id === id)?.bidirectional === firstEdge.bidirectional);
+  const commonBidi = firstEdge && allSameBidi ? firstEdge.bidirectional : false;
+  const allSameUntilToggled = firstEdge !== undefined && Array.from(selectedEdgeIds).every(id => edges.find(e => e.id === id)?.closed_until_toggled === firstEdge.closed_until_toggled);
+  const commonUntilToggled = firstEdge && allSameUntilToggled ? firstEdge.closed_until_toggled : false;
+
   return (
     <div className="flex flex-col md:flex-row h-[calc(100vh-100px)] gap-4 relative">
       {isRefreshing && nodes.length === 0 && (
@@ -1147,18 +1166,7 @@ export function NavigationEditor() {
              </div>
          )}
 
-         {selectedNodeIds.size > 0 && (() => {
-             const firstNodeId = Array.from(selectedNodeIds)[0];
-             const firstNode = nodes.find(n => n.id === firstNodeId);
-             if (!firstNode) return null;
-             
-              const allSameType = Array.from(selectedNodeIds).every(id => nodes.find(n => n.id === id)?.type === firstNode.type);
-              const commonType = allSameType ? firstNode.type : undefined;
-
-               const inferredTypes = Array.from(selectedNodeIds).map(id => ({ id, type: getInferredNodeType(id) }));
-               const hasAnyInferred = inferredTypes.some(t => t.type !== null) || Array.from(selectedNodeIds).some(id => nodes.find(n => n.id === id)?.group_id);
-
-               return (
+         {firstNode && (
                 <div className="border rounded p-3 bg-card space-y-3">
                   <div className="font-medium flex justify-between items-center">
                       <span>Node Properties {selectedNodeIds.size > 1 && `(${selectedNodeIds.size})`}</span>
@@ -1439,27 +1447,9 @@ export function NavigationEditor() {
                     </div>
                 )}
                </div>
-             );
-         })()}
+          )}
 
-         {selectedEdgeIds.size > 0 && (() => {
-             const firstEdgeId = Array.from(selectedEdgeIds)[0];
-             const firstEdge = edges.find(e => e.id === firstEdgeId);
-             if (!firstEdge) return null;
-
-             const allSameType = Array.from(selectedEdgeIds).every(id => {
-                 const e = edges.find(edge => edge.id === id);
-                 return e && getEdgeTypePreset(e) === getEdgeTypePreset(firstEdge);
-             });
-             const commonPreset = allSameType ? getEdgeTypePreset(firstEdge) : undefined;
-             
-              const allSameBidi = Array.from(selectedEdgeIds).every(id => edges.find(e => e.id === id)?.bidirectional === firstEdge.bidirectional);
-              const commonBidi = allSameBidi ? firstEdge.bidirectional : false;
-
-               const allSameUntilToggled = Array.from(selectedEdgeIds).every(id => edges.find(e => e.id === id)?.closed_until_toggled === firstEdge.closed_until_toggled);
-              const commonUntilToggled = allSameUntilToggled ? firstEdge.closed_until_toggled : false;
-
-              return (
+         {firstEdge && (
 
              <div className="border rounded p-3 bg-card space-y-3">
                       <div className="font-medium flex justify-between items-center">
@@ -1484,7 +1474,7 @@ export function NavigationEditor() {
                             onValueChange={(v) => handleBulkTypePresetChange(v, selectedEdgeIds)}
                         >
                             <SelectTrigger className="h-8 text-xs">
-                                <SelectValue placeholder={!allSameType ? "Multiple Types" : "Select Type..."} />
+                                <SelectValue placeholder={!allEdgesSameType ? "Multiple Types" : "Select Type..."} />
                             </SelectTrigger>
 
                             <SelectContent>
@@ -1661,8 +1651,7 @@ export function NavigationEditor() {
                   </div>
 
              </div>
-             );
-         })()}
+          )}
       </Card>
     </div>
   );
