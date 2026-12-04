@@ -391,6 +391,18 @@ test("formatBootstrapError redacts secrets and never dumps unstructured objects"
       "Authorization: Bearer tok!secret#123",
       ["tok!secret#123"],
     ],
+    [
+      `token=${jwt}:LEAKED_SECOND_SECRET`,
+      ["LEAKED_SECOND_SECRET"],
+    ],
+    [
+      `{"token": "${jwt} LEAKED_SUFFIX"}`,
+      ["LEAKED_SUFFIX"],
+    ],
+    [
+      '{"password": "[REDACTED]RealPassword999"}',
+      ["RealPassword999"],
+    ],
   ] as const;
 
   for (const [raw, forbidden] of wrappedCases) {
@@ -409,6 +421,7 @@ test("formatBootstrapError runs in linear time on large adversarial payloads", (
     "token_".repeat(5_000),
     "a-".repeat(20_000),
     "eyJ" + "a".repeat(20_000) + "." + "b".repeat(20_000),
+    "token=[REDACTED/".repeat(4_000),
   ];
 
   const startedAt = performance.now();
@@ -474,6 +487,11 @@ test("isRetryableSupabaseError and formatBootstrapError handle non-empty, top-le
     cause: new Error("socket hang up"),
   });
   assert.equal(isRetryableSupabaseError(messageOnlyCause), true);
+
+  const emptyJsonCause = Object.assign(new Error("outer"), {
+    cause: new Error("{}"),
+  });
+  assert.equal(isRetryableSupabaseError(emptyJsonCause), true);
 
   const topLevelAgg = new AggregateError(
     [Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" })],

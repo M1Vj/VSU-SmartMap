@@ -11,7 +11,7 @@ const RETRYABLE_ERROR_CODES = new Set([
 ]);
 
 const RETRYABLE_MESSAGE_PATTERN =
-  /^\{\}$|fetch failed|ECONNREFUSED|ECONNRESET|socket hang up/i;
+  /^\{\}$|\(empty JSON response "\{\}"\)|fetch failed|ECONNREFUSED|ECONNRESET|socket hang up/i;
 
 const MAX_CAUSE_DEPTH = 5;
 
@@ -24,6 +24,8 @@ const SENSITIVE_KEY_PATTERN =
   /(?:apikey|api[_-]?key|authorization|password|passwd|token|secret|anon[_-]?key|publishable[_-]?key|service[_-]?role[_-]?key|pepper)/i;
 const SUPABASE_KEY_PATTERN =
   /(?<![A-Za-z0-9_-])sb_(?:secret|publishable)_[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])/g;
+const ALREADY_REDACTED_VALUE_PATTERN =
+  /^(?:\[REDACTED(?:_[A-Z]+)?\]|"\[REDACTED(?:_[A-Z]+)?\]"|'\[REDACTED(?:_[A-Z]+)?\]'|\\"\[REDACTED(?:_[A-Z]+)?\]\\")$/;
 
 /**
  * Redacts sensitive key-value pairs in a single O(n) pass. Scanning only `key + sep`
@@ -57,12 +59,8 @@ function redactKeyValuePairs(text) {
 
     const rawValue = valueMatch[0];
     const valueEnd = valueSticky.lastIndex;
-    if (
-      rawValue.startsWith("[REDACTED") ||
-      rawValue.startsWith('"[REDACTED') ||
-      rawValue.startsWith("'[REDACTED") ||
-      rawValue.startsWith('\\"[REDACTED')
-    ) {
+    if (ALREADY_REDACTED_VALUE_PATTERN.test(rawValue)) {
+      keySep.lastIndex = valueEnd;
       continue;
     }
 
@@ -97,7 +95,7 @@ function redactKeyValuePairs(text) {
  * @returns {string}
  */
 function redactSecrets(text) {
-  const withoutUrlsAndTokens = text
+  const withoutUrlsAndAuth = text
     .replace(URL_USERINFO_PATTERN, (_match, scheme, userinfo, at) => {
       const colonIndex = userinfo.indexOf(":");
       if (colonIndex >= 0) {
@@ -105,13 +103,11 @@ function redactSecrets(text) {
       }
       return `${scheme}[REDACTED]${at}`;
     })
-    .replace(JWT_PATTERN, "[REDACTED_JWT]")
     .replace(AUTH_SCHEME_PATTERN, "$1 [REDACTED]");
 
-  return redactKeyValuePairs(withoutUrlsAndTokens).replace(
-    SUPABASE_KEY_PATTERN,
-    "[REDACTED_KEY]",
-  );
+  return redactKeyValuePairs(withoutUrlsAndAuth)
+    .replace(JWT_PATTERN, "[REDACTED_JWT]")
+    .replace(SUPABASE_KEY_PATTERN, "[REDACTED_KEY]");
 }
 
 /**
@@ -254,7 +250,7 @@ export function isRetryableSupabaseError(error) {
     return true;
   }
 
-  const causeInfo = extractCauseInfo(record.cause);
+  const causeInfo = extractCauseInfo(record.cause, new Set([record]), 0);
   if (isRetryableInfo(causeInfo)) {
     return true;
   }
