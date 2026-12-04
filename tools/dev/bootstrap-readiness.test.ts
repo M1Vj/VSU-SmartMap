@@ -312,6 +312,58 @@ test("formatBootstrapError redacts secrets and never dumps unstructured objects"
     password: "LocalSmartMap123!",
   };
   assert.equal(formatBootstrapError(unstructured), "(unstructured error object)");
+
+  const jsonBodyErr = new Error(
+    'Body: {"password": "LocalSmartMap123!", "apikey": "my_secret_key_99", "token":"tok_abc12345","service_role_key":"srk_987654321"}',
+  );
+  const formattedJson = formatBootstrapError(jsonBodyErr);
+  assert.equal(formattedJson.includes("LocalSmartMap123!"), false);
+  assert.equal(formattedJson.includes("my_secret_key_99"), false);
+  assert.equal(formattedJson.includes("tok_abc12345"), false);
+  assert.equal(formattedJson.includes("srk_987654321"), false);
+
+  const envHeaderErr = new Error(
+    'SUPABASE_SERVICE_ROLE_KEY=supersecret999 access_token=tok_xyz123 x-api-key: rawsecretvalue123 password="my secret pass 123" postgres://postgres:dbpass99@127.0.0.1:54322/postgres',
+  );
+  const formattedEnv = formatBootstrapError(envHeaderErr);
+  assert.equal(formattedEnv.includes("supersecret999"), false);
+  assert.equal(formattedEnv.includes("tok_xyz123"), false);
+  assert.equal(formattedEnv.includes("rawsecretvalue123"), false);
+  assert.equal(formattedEnv.includes("my secret pass 123"), false);
+  assert.equal(formattedEnv.includes("dbpass99"), false);
+
+  const jwtWithTrailingHyphen = `${jwt}-`;
+  assert.equal(
+    formatBootstrapError(new Error(`token ${jwtWithTrailingHyphen}`)),
+    "Error: token [REDACTED_JWT]",
+  );
+  assert.equal(
+    formatBootstrapError("apikey=sb_secret_1234567890"),
+    "apikey=[REDACTED]",
+  );
+});
+
+test("isRetryableSupabaseError and formatBootstrapError handle non-empty, top-level, and cyclic AggregateError", () => {
+  const nonEmptyMsgAgg = Object.assign(new TypeError("net"), {
+    cause: new AggregateError(
+      [Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" })],
+      "All attempts failed",
+    ),
+  });
+  assert.equal(isRetryableSupabaseError(nonEmptyMsgAgg), true);
+  assert.match(formatBootstrapError(nonEmptyMsgAgg), /ECONNREFUSED/);
+
+  const topLevelAgg = new AggregateError(
+    [Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" })],
+    "",
+  );
+  assert.equal(isRetryableSupabaseError(topLevelAgg), true);
+  assert.match(formatBootstrapError(topLevelAgg), /ECONNREFUSED/);
+
+  const cyclic = new AggregateError([], "cyclic");
+  cyclic.errors.push(cyclic);
+  assert.equal(isRetryableSupabaseError(cyclic), false);
+  assert.equal(formatBootstrapError(cyclic), "AggregateError: cyclic");
 });
 
 test("retrySupabaseOperation guards against non-finite maxAttempts", async () => {

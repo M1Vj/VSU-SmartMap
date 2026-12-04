@@ -13,11 +13,16 @@ const RETRYABLE_ERROR_CODES = new Set([
 const RETRYABLE_MESSAGE_PATTERN =
   /^\{\}$|fetch failed|ECONNREFUSED|ECONNRESET|socket hang up/i;
 
-const JWT_PATTERN = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g;
+const MAX_CAUSE_DEPTH = 5;
+
+const URL_USERINFO_PATTERN = /\b([a-zA-Z][a-zA-Z\d+.-]*:\/\/[^/\s:@]+:)([^/\s@]+)(@)/g;
+const JWT_PATTERN =
+  /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])/g;
 const AUTH_SCHEME_PATTERN = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi;
-const SUPABASE_KEY_PATTERN = /\bsb_(?:secret|publishable)_[A-Za-z0-9_-]{8,}\b/g;
 const CREDENTIAL_PAIR_PATTERN =
-  /\b(apikey|api_key|authorization|password|passwd|token|secret|service_role_key)\s*([=:])\s*(["']?)([^\s,;&"'}\]]+)\3/gi;
+  /(["']?)([A-Za-z0-9_-]*(?:apikey|api[_-]key|authorization|password|passwd|token|secret|service_role_key))\1(\s*[=:]\s*)(?:"([^"]*)"|'([^']*)'|([^\s,;&"'}\]]+))/gi;
+const SUPABASE_KEY_PATTERN =
+  /(?<![A-Za-z0-9_-])sb_(?:secret|publishable)_[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])/g;
 
 /**
  * @param {string} text
@@ -25,10 +30,26 @@ const CREDENTIAL_PAIR_PATTERN =
  */
 function redactSecrets(text) {
   return text
+    .replace(URL_USERINFO_PATTERN, "$1[REDACTED]$3")
     .replace(JWT_PATTERN, "[REDACTED_JWT]")
     .replace(AUTH_SCHEME_PATTERN, "$1 [REDACTED]")
-    .replace(SUPABASE_KEY_PATTERN, "[REDACTED_KEY]")
-    .replace(CREDENTIAL_PAIR_PATTERN, "$1$2$3[REDACTED]$3");
+    .replace(
+      CREDENTIAL_PAIR_PATTERN,
+      (match, keyQuote, keyName, sep, dqVal, sqVal, rawVal) => {
+        const value = dqVal ?? sqVal ?? rawVal ?? "";
+        if (value.startsWith("[REDACTED")) {
+          return match;
+        }
+        if (dqVal !== undefined) {
+          return `${keyQuote}${keyName}${keyQuote}${sep}"[REDACTED]"`;
+        }
+        if (sqVal !== undefined) {
+          return `${keyQuote}${keyName}${keyQuote}${sep}'[REDACTED]'`;
+        }
+        return `${keyQuote}${keyName}${keyQuote}${sep}[REDACTED]`;
+      },
+    )
+    .replace(SUPABASE_KEY_PATTERN, "[REDACTED_KEY]");
 }
 
 /**
@@ -69,12 +90,15 @@ function normalizeDiagnosticMessage(message) {
 }
 
 /**
- * Extracts code/message from a cause object, including Node 22+ AggregateError.errors.
+ * Extracts code/message from a cause object, including Node 22+ AggregateError.errors,
+ * with cycle protection and bounded recursion depth.
  * @param {unknown} cause
+ * @param {Set<object>} [seen]
+ * @param {number} [depth]
  * @returns {{ code: string; message: string }}
  */
-function extractCauseInfo(cause) {
-  if (!cause) {
+function extractCauseInfo(cause, seen = new Set(), depth = 0) {
+  if (!cause || depth > MAX_CAUSE_DEPTH) {
     return { code: "", message: "" };
   }
   if (typeof cause === "string") {
@@ -83,27 +107,40 @@ function extractCauseInfo(cause) {
   if (typeof cause !== "object") {
     return { code: "", message: "" };
   }
+  if (seen.has(cause)) {
+    return { code: "", message: "" };
+  }
+  seen.add(cause);
 
   const record = /** @type {Record<string, unknown>} */ (cause);
   const code =
-    typeof record.code === "string" && record.code.trim() ? record.code.trim() : "";
+    typeof record.code === "string" && record.code.trim()
+      ? redactSecrets(record.code.trim())
+      : "";
   const message =
     typeof record.message === "string" ? normalizeDiagnosticMessage(record.message) : "";
 
-  if (code || message) {
+  if (code) {
     return { code, message };
   }
 
   if (Array.isArray(record.errors)) {
+    let firstNestedMessage = "";
     for (const nested of record.errors) {
-      const info = extractCauseInfo(nested);
-      if (info.code || info.message) {
-        return info;
+      const info = extractCauseInfo(nested, seen, depth + 1);
+      if (info.code) {
+        return { code: info.code, message: info.message || message };
       }
+      if (!firstNestedMessage && info.message) {
+        firstNestedMessage = info.message;
+      }
+    }
+    if (message || firstNestedMessage) {
+      return { code: "", message: message || firstNestedMessage };
     }
   }
 
-  return { code: "", message: "" };
+  return { code: "", message };
 }
 
 /**
@@ -131,16 +168,22 @@ export function isRetryableSupabaseError(error) {
   }
 
   const causeInfo = extractCauseInfo(record.cause);
+  const aggregateInfo = Array.isArray(record.errors)
+    ? extractCauseInfo(record)
+    : { code: "", message: "" };
+
   if (
     (typeof record.code === "string" && RETRYABLE_ERROR_CODES.has(record.code)) ||
-    (causeInfo.code && RETRYABLE_ERROR_CODES.has(causeInfo.code))
+    (causeInfo.code && RETRYABLE_ERROR_CODES.has(causeInfo.code)) ||
+    (aggregateInfo.code && RETRYABLE_ERROR_CODES.has(aggregateInfo.code))
   ) {
     return true;
   }
 
   if (
-    typeof record.message === "string" &&
-    RETRYABLE_MESSAGE_PATTERN.test(record.message.trim())
+    (typeof record.message === "string" &&
+      RETRYABLE_MESSAGE_PATTERN.test(record.message.trim())) ||
+    (aggregateInfo.message && RETRYABLE_MESSAGE_PATTERN.test(aggregateInfo.message))
   ) {
     return true;
   }
@@ -194,7 +237,13 @@ export function formatBootstrapError(error) {
     header = `(${meta.join(", ")})`;
   }
 
-  const causeInfo = extractCauseInfo(record.cause);
+  const causeInfo =
+    record.cause !== undefined
+      ? extractCauseInfo(record.cause)
+      : Array.isArray(record.errors)
+        ? extractCauseInfo({ errors: record.errors }, new Set([record]), 0)
+        : { code: "", message: "" };
+
   let causeText = "";
   if (causeInfo.code && causeInfo.message) {
     causeText = `${causeInfo.code}: ${causeInfo.message}`;
