@@ -551,6 +551,8 @@ async function main() {
       original_filename: "fixture.pdf",
       mime_type: "application/pdf",
       size_bytes: 128,
+      uploaded_at: "2020-01-01T00:00:00.000Z",
+      upload_state: "confirmed",
       delete_after: "2020-01-01T00:00:00.000Z",
     })
     .select("id")

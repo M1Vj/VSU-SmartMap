@@ -150,6 +150,7 @@ async function main() {
       mime_type: "image/webp",
       size_bytes: 1024,
       uploaded_at: seedUploadedAt,
+      upload_state: "confirmed",
       delete_after: seedDeleteAfter,
     },
     {
@@ -161,6 +162,7 @@ async function main() {
       mime_type: "application/pdf",
       size_bytes: 2048,
       uploaded_at: seedUploadedAt,
+      upload_state: "confirmed",
       delete_after: seedDeleteAfter,
     },
   ]);
