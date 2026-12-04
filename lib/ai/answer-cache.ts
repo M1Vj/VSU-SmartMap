@@ -34,6 +34,22 @@ export type FacilityFactHashInput = {
   rooms?: readonly FacilityFactRoomInput[] | null;
 };
 
+export type CachedEventRef = EventMatch & {
+  factHash?: string;
+};
+
+export type EventFactHashInput = {
+  id?: string;
+  eventId?: string;
+  title: string;
+  description?: string | null;
+  startTime: string;
+  endTime: string;
+  locationId?: string | null;
+  locationText?: string | null;
+  category: string;
+};
+
 export type CachedBoardingHouseRef = {
   listingId: string;
   name: string;
@@ -43,7 +59,7 @@ export type ChatAnswerCachePayload = {
   question: string;
   content: string;
   facilities?: CachedFacilityRef[];
-  events?: EventMatch[];
+  events?: CachedEventRef[];
   boardingHouses?: CachedBoardingHouseRef[];
   model?: string;
 };
@@ -61,7 +77,7 @@ type ChatAnswerCacheRow = {
   question: string;
   content: string;
   facilities: CachedFacilityRef[] | null;
-  events: EventMatch[] | null;
+  events: CachedEventRef[] | null;
   boarding_houses: CachedBoardingHouseRef[] | null;
   model: string | null;
 };
@@ -81,7 +97,7 @@ export function normalizeChatQuestion(question: string): string {
 
 // Bump when prompt/behavior changes make previously cached answers wrong;
 // old rows simply stop matching and expire on their own TTL.
-export const CHAT_ANSWER_CACHE_BEHAVIOR_VERSION = "v5";
+export const CHAT_ANSWER_CACHE_BEHAVIOR_VERSION = "v6";
 
 function compareStrings(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
@@ -237,6 +253,21 @@ export function computeFacilityFactHash(facility: FacilityFactHashInput): string
     facebook: facility.facebook ?? null,
     updatedAt: facility.updatedAt ?? null,
     rooms: canonicalizeFacilityRooms(facility.rooms),
+  };
+
+  return createHash("sha256").update(JSON.stringify(canonical)).digest("hex");
+}
+
+export function computeEventFactHash(event: EventFactHashInput): string {
+  const canonical = {
+    id: event.id ?? event.eventId ?? "",
+    title: event.title.trim(),
+    description: event.description?.trim() ?? "",
+    startTime: event.startTime,
+    endTime: event.endTime,
+    locationId: event.locationId ?? "",
+    locationText: event.locationText?.trim() ?? "",
+    category: event.category,
   };
 
   return createHash("sha256").update(JSON.stringify(canonical)).digest("hex");

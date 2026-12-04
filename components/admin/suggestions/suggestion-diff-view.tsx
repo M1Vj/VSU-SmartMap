@@ -153,11 +153,13 @@ export function SuggestionDiffView({
     reviewBinding.expectedTargetUpdatedAt ?? "",
   ].join(":");
   const lastRevisionKeyRef = useRef(reviewRevisionKey);
+  const reviewGenerationRef = useRef(0);
   const hasLocalEditsRef = useRef(false);
 
   useEffect(() => {
     if (lastRevisionKeyRef.current === reviewRevisionKey) return;
     lastRevisionKeyRef.current = reviewRevisionKey;
+    reviewGenerationRef.current += 1;
     setEditedPayload(payload);
     setIsEditing(false);
     setShowApproveDialog(false);
@@ -186,8 +188,10 @@ export function SuggestionDiffView({
 
   const executeApprove = () => {
     setShowApproveDialog(false);
+    const generation = reviewGenerationRef.current;
     startTransition(async () => {
       const result = await approveSuggestion(suggestion.id, editedPayload, reviewBinding);
+      if (reviewGenerationRef.current !== generation) return;
       if (result?.error) {
         setError(result.error);
         toast.error("Failed to approve suggestion");
@@ -208,8 +212,10 @@ export function SuggestionDiffView({
 
   const executeReject = () => {
     setShowRejectDialog(false);
+    const generation = reviewGenerationRef.current;
     startTransition(async () => {
       const result = await rejectSuggestion(suggestion.id, rejectionReason || undefined);
+      if (reviewGenerationRef.current !== generation) return;
       if (result?.error) {
         setError(result.error);
         toast.error("Failed to reject suggestion");
@@ -225,11 +231,13 @@ export function SuggestionDiffView({
     values: UnifiedFacilityFormValues,
     options?: { file?: File | null; clearImage?: boolean },
   ) => {
+    const generation = reviewGenerationRef.current;
     let imageUrl: string | null | undefined = values.imageUrl ?? editedPayload.imageUrl;
 
     if (options?.file) {
       const tempId = crypto.randomUUID();
       const upload = await uploadFacilityHeroClient(tempId, options.file);
+      if (reviewGenerationRef.current !== generation) return;
       if (upload.error) {
         setError(upload.error.message);
         return;
@@ -239,6 +247,7 @@ export function SuggestionDiffView({
       imageUrl = null;
     }
 
+    if (reviewGenerationRef.current !== generation) return;
     hasLocalEditsRef.current = true;
     setRevisionResetNotice(null);
     setEditedPayload({ ...values, imageUrl });

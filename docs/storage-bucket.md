@@ -24,20 +24,37 @@ Dashboard policies that bypass the restrictions below.
   admin authorization, validates the UUID, and redirects to a 60-second signed
   URL with `cache-control: private, no-store`. Legacy `smartmap-bucket`
   `screenshot_url` rows remain dual-read in the admin table and are cleaned up
-  on report deletion with strict report-folder ownership binding, legacy
-  reference checks, and storage-before-row deletion so object-removal failures
-  preserve the row for retry. To migrate legacy `smartmap-bucket/bug-reports/*`
-  objects into private `bug-report-screenshots`, run the default dry-run
-  inventory first (`node tools/migrations/migrate-bug-screenshots.mjs`) and
-  rehearse an interrupted-and-resumed migration on disposable/staging data
+  on report deletion (`app/admin/bugs/actions.ts`) in two strict phases: Phase A
+  finishes all read-only validation, strict report-folder ownership checks,
+  migration-fence coordination (refusing destructive deletion with a retryable
+  error whenever a row has both a valid `screenshot_object_path` and a non-null
+  `screenshot_url`), and paginated cross-row legacy reference checks strictly
+  before the first Storage object removal; Phase B deletes planned owned Storage
+  objects before deleting the `bug_reports` row so any non-404 removal failure
+  preserves the row and remaining pointers for retry. To migrate legacy
+  `smartmap-bucket/bug-reports/*` objects into private `bug-report-screenshots`,
+  run the default dry-run inventory first
+  (`node tools/migrations/migrate-bug-screenshots.mjs`) and rehearse an
+  interrupted, resumed, and repeated completion on disposable/staging objects
   before running against production. Execution strictly requires both
   `--execute` and a durable `--receipt-file <path>`
   (`node tools/migrations/migrate-bug-screenshots.mjs --execute --receipt-file <durable-path>`),
-  which writes fsynced, project-origin-bound SHA-256 receipts, persists
-  `screenshot_object_path` while preserving `screenshot_url`, re-verifies live
-  database references and destination bytes, removes the legacy public object
-  before clearing `screenshot_url`, and re-lists `smartmap-bucket/bug-reports`
-  before reporting completion. If the `bug_reports` database insert fails, the
+  which acquires an exclusive `O_CREAT | O_EXCL` (`wx`) write-fence lockfile at
+  `<receipt-file>.lock` (failing closed if held by another run and releasing in
+  `finally`), writes fsynced project-origin-bound SHA-256 receipts, persists
+  `screenshot_object_path` while preserving `screenshot_url`, and gates both
+  normal candidate retirement and resumed orphan/leftover retirement through the
+  shared `verifyAndRetireLegacySource` verifier. That gate re-fetches the live
+  `bug_reports` row and paginated cross-row references, downloads the current
+  public source bytes and current private destination bytes, and compares both
+  against the durable project-bound receipt (`byteLength` and `sha256`); any
+  mismatch or row drift quarantines the object immediately without deleting it.
+  Completion reporting explicitly separates empty public-prefix inventory
+  evidence (`inventoryEvidence.publicPrefixEmpty`, inventory evidence only) from
+  per-row verified private retention (`retentionVerification.verifiedMigratedRows`,
+  `verifiedPrivateRows`, and `unverifiedRows`), requiring zero unresolved items,
+  zero remaining legacy objects, and zero unverified private-path rows before
+  reporting `complete: true`. If the `bug_reports` database insert fails, the
   uploaded object is deleted immediately.
 - **Boarding-house room photos (`boarding-house-photos`)**: New room-offering
   photos are decoded and re-encoded to WebP via `sharp` and written to

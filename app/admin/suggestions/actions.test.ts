@@ -723,4 +723,44 @@ test("approveSuggestion enforces mandatory separate reviewBinding, rejects smugg
   assert.equal(rpcCalls[0]?.args.p_target_room_id, ROOM_ID);
   assert.equal(rpcCalls[0]?.args.p_expected_parent_facility_id, FACILITY_ID);
   assert.equal(rpcCalls[0]?.args.p_expected_target_updated_at, DEFAULT_REVISION);
+
+  // 6. Legacy ADD_ROOM (targetId: null, canonical facilityId in stored payload) rejects spoofed target and binds canonical facilityId.
+  rpcCalls = [];
+  const legacyAddRoomId = "77777777-7777-4777-8777-777777777777";
+  suggestionStore.set(legacyAddRoomId, {
+    id: legacyAddRoomId,
+    type: "ADD_ROOM",
+    status: "PENDING",
+    targetId: null,
+    payload: { roomCode: "ICT 505", facilityId: FACILITY_ID },
+    adminNote: null,
+    createdAt: DEFAULT_REVISION,
+    updatedAt: DEFAULT_REVISION,
+  });
+  const legacySpoofed = await approveSuggestion(
+    legacyAddRoomId,
+    { roomCode: "ICT 505", facilityId: OTHER_FACILITY_ID },
+    {
+      expectedSuggestionType: "ADD_ROOM",
+      expectedSuggestionRevision: DEFAULT_REVISION,
+      expectedParentFacilityId: OTHER_FACILITY_ID,
+      expectedTargetUpdatedAt: DEFAULT_REVISION,
+    },
+  );
+  assert.match(legacySpoofed.error ?? "", /changed while your review was open.*reload/i);
+  assert.equal(rpcCalls.length, 0);
+
+  const legacyValid = await approveSuggestion(
+    legacyAddRoomId,
+    { roomCode: "ICT 505" },
+    {
+      expectedSuggestionType: "ADD_ROOM",
+      expectedSuggestionRevision: DEFAULT_REVISION,
+      expectedParentFacilityId: FACILITY_ID,
+      expectedTargetUpdatedAt: DEFAULT_REVISION,
+    },
+  );
+  assert.deepEqual(legacyValid, { data: true });
+  assert.equal(rpcCalls.length, 1);
+  assert.equal(rpcCalls[0]?.args.p_expected_parent_facility_id, FACILITY_ID);
 });

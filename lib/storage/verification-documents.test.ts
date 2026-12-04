@@ -32,13 +32,19 @@ type ClaimRow = {
   storage_bucket: string;
   storage_path: string;
   claim_token: string;
+  upload_state?: string | null;
+  cleanup_absence_checks?: number | null;
+  cleanup_last_checked_at?: string | null;
+  upload_started_at?: string | null;
 };
 
 function retentionClient(
   rows: ClaimRow[],
   options?: {
     claimError?: boolean;
-    storageError?: { message: string; statusCode?: number; code?: string };
+    storageError?: { message?: string; statusCode?: number; code?: string };
+    storageThrows?: Error;
+    removedData?: unknown;
     completeResult?: boolean;
     completeError?: boolean;
   },
@@ -55,11 +61,19 @@ function retentionClient(
         };
       }
       if (name === "complete_verification_document_deletion") {
-        actions.push(`complete:${parameters.p_document_id}:${parameters.p_claim_token}`);
+        const suffix =
+          "p_object_confirmed_removed" in parameters
+            ? `:${String(parameters.p_object_confirmed_removed)}`
+            : "";
+        actions.push(`complete:${parameters.p_document_id}:${parameters.p_claim_token}${suffix}`);
         return {
           data: options?.completeResult ?? true,
           error: options?.completeError ? { message: "private completion detail" } : null,
         };
+      }
+      if (name === "record_verification_document_absence_check") {
+        actions.push(`absence:${parameters.p_document_id}:${parameters.p_claim_token}:${parameters.p_now}`);
+        return { data: true, error: null };
       }
       if (name === "release_verification_document_deletion") {
         actions.push(`release:${parameters.p_document_id}:${parameters.p_claim_token}`);
@@ -88,7 +102,11 @@ function retentionClient(
         return {
           async remove(paths: string[]) {
             actions.push(`remove:${bucket}/${paths[0]}`);
-            return { data: null, error: options?.storageError ?? null };
+            if (options?.storageThrows) throw options.storageThrows;
+            return {
+              data: options?.removedData ?? null,
+              error: options?.storageError ?? null,
+            };
           },
         };
       },
@@ -212,13 +230,103 @@ test("releases and quarantines invalid bucket, unsafe path, or cross-user claims
   assert.equal(client.actions.filter((action) => action.endsWith(":quarantined")).length, 3);
 });
 
-test("signBoundVerificationDocuments signs only contract-valid docs and quarantines mismatched rows without deleting objects", async () => {
+test("preserves durable tombstone via record_verification_document_absence_check when an uploading row is absent on first probe", async () => {
+  const client = retentionClient(
+    [
+      row({
+        upload_state: "uploading",
+        cleanup_absence_checks: 0,
+        cleanup_last_checked_at: null,
+        upload_started_at: "2026-07-28T23:00:00.000Z",
+      }),
+    ],
+    { removedData: [] },
+  );
+  const { reclaimExpiredVerificationDocuments } = await cleanupModule;
+  const result = await reclaimExpiredVerificationDocuments({ client: client as never, now: NOW });
+  assert.deepEqual(result, { scanned: 1, reclaimed: 0, retry: 1, quarantined: 0 });
+  assert.ok(client.actions.some((a) => a.startsWith(`absence:${DOCUMENT_ID}:${CLAIM_TOKEN}:`)));
+  assert.equal(client.actions.some((a) => a.startsWith("complete:")), false);
+});
+
+test("finalizes an uploading row immediately when Storage confirms an object was actually removed", async () => {
+  const client = retentionClient(
+    [
+      row({
+        upload_state: "uploading",
+        cleanup_absence_checks: 0,
+        upload_started_at: "2026-07-28T23:00:00.000Z",
+      }),
+    ],
+    { removedData: [{ name: PATH }] },
+  );
+  const { reclaimExpiredVerificationDocuments } = await cleanupModule;
+  const result = await reclaimExpiredVerificationDocuments({ client: client as never, now: NOW });
+  assert.deepEqual(result, { scanned: 1, reclaimed: 1, retry: 0, quarantined: 0 });
+  assert.ok(client.actions.includes(`complete:${DOCUMENT_ID}:${CLAIM_TOKEN}:true`));
+});
+
+test("finalizes an absent uploading row ONLY after >=2 spaced absence checks and >=24h since upload_started_at", async () => {
+  const { reclaimExpiredVerificationDocuments } = await cleanupModule;
+
+  // Still inside 24h window despite 2 checks -> keep tombstone, do NOT delete metadata!
+  const tooYoungClient = retentionClient(
+    [
+      row({
+        upload_state: "uploading",
+        cleanup_absence_checks: 2,
+        cleanup_last_checked_at: "2026-07-28T22:00:00.000Z",
+        upload_started_at: "2026-07-28T12:00:00.000Z", // 12h old (< 24h)
+      }),
+    ],
+    { storageError: { message: "Not found", statusCode: 404 } },
+  );
+  assert.deepEqual(
+    await reclaimExpiredVerificationDocuments({ client: tooYoungClient as never, now: NOW }),
+    { scanned: 1, reclaimed: 0, retry: 1, quarantined: 0 },
+  );
+  assert.equal(tooYoungClient.actions.some((a) => a.startsWith("complete:")), false);
+
+  // >= 2 checks, >= 1h since last check, >= 24h since upload_started_at -> finalize!
+  const readyClient = retentionClient(
+    [
+      row({
+        upload_state: "uploading",
+        cleanup_absence_checks: 2,
+        cleanup_last_checked_at: "2026-07-28T22:30:00.000Z",
+        upload_started_at: "2026-07-27T23:00:00.000Z", // 25h old
+      }),
+    ],
+    { storageError: { message: "Not found", statusCode: 404 } },
+  );
+  assert.deepEqual(
+    await reclaimExpiredVerificationDocuments({ client: readyClient as never, now: NOW }),
+    { scanned: 1, reclaimed: 1, retry: 0, quarantined: 0 },
+  );
+  assert.ok(readyClient.actions.includes(`complete:${DOCUMENT_ID}:${CLAIM_TOKEN}:false`));
+});
+
+test("treats thrown/unknown provider errors as retryable by releasing the claim", async () => {
+  const client = retentionClient(
+    [row({ upload_state: "uploading" })],
+    { storageThrows: new Error("opaque provider socket error") },
+  );
+  const { reclaimExpiredVerificationDocuments } = await cleanupModule;
+  assert.deepEqual(
+    await reclaimExpiredVerificationDocuments({ client: client as never, now: NOW }),
+    { scanned: 1, reclaimed: 0, retry: 1, quarantined: 0 },
+  );
+  assert.match(client.actions.at(-1) ?? "", /^release:/);
+});
+
+test("signBoundVerificationDocuments signs only confirmed, retained, non-deleting contract-valid docs and quarantines mismatched rows without deleting objects", async () => {
   const { signBoundVerificationDocuments } = await cleanupModule;
   const client = retentionClient([]);
   const signCalls: Array<{ bucket: string; paths: string[] }> = [];
   const applicationUserById = new Map([[APPLICATION_ID, USER_ID]]);
 
   const signed = await signBoundVerificationDocuments({
+    now: NOW,
     rows: [
       {
         id: "doc-valid",
@@ -229,6 +337,61 @@ test("signBoundVerificationDocuments signs only contract-valid docs and quaranti
         original_filename: "card.pdf",
         size_bytes: 2048,
         upload_state: "confirmed",
+        uploaded_at: "2026-07-28T00:00:00.000Z",
+        deletion_started_at: null,
+        delete_after: "2026-10-28T00:00:00.000Z",
+      },
+      {
+        id: "doc-uploading",
+        application_id: APPLICATION_ID,
+        user_id: USER_ID,
+        storage_bucket: "boarding-house-verification",
+        storage_path: `${USER_ID}/${APPLICATION_ID}/identity-1720000000001-uploading.pdf`,
+        original_filename: "uploading.pdf",
+        size_bytes: 1024,
+        upload_state: "uploading",
+        uploaded_at: null,
+        deletion_started_at: null,
+        delete_after: "2026-10-28T00:00:00.000Z",
+      },
+      {
+        id: "doc-missing-uploaded-at",
+        application_id: APPLICATION_ID,
+        user_id: USER_ID,
+        storage_bucket: "boarding-house-verification",
+        storage_path: `${USER_ID}/${APPLICATION_ID}/identity-1720000000002-null-ts.pdf`,
+        original_filename: "null-ts.pdf",
+        size_bytes: 1024,
+        upload_state: "confirmed",
+        uploaded_at: null,
+        deletion_started_at: null,
+        delete_after: "2026-10-28T00:00:00.000Z",
+      },
+      {
+        id: "doc-active-deletion",
+        application_id: APPLICATION_ID,
+        user_id: USER_ID,
+        storage_bucket: "boarding-house-verification",
+        storage_path: `${USER_ID}/${APPLICATION_ID}/identity-1720000000003-deleting.pdf`,
+        original_filename: "deleting.pdf",
+        size_bytes: 1024,
+        upload_state: "confirmed",
+        uploaded_at: "2026-07-28T00:00:00.000Z",
+        deletion_started_at: "2026-07-28T23:55:00.000Z",
+        delete_after: "2026-10-28T00:00:00.000Z",
+      },
+      {
+        id: "doc-expired",
+        application_id: APPLICATION_ID,
+        user_id: USER_ID,
+        storage_bucket: "boarding-house-verification",
+        storage_path: `${USER_ID}/${APPLICATION_ID}/identity-1720000000004-expired.pdf`,
+        original_filename: "expired.pdf",
+        size_bytes: 1024,
+        upload_state: "confirmed",
+        uploaded_at: "2026-07-28T00:00:00.000Z",
+        deletion_started_at: null,
+        delete_after: "2026-07-28T23:59:59.000Z",
       },
       {
         id: "doc-wrong-bucket",
@@ -239,6 +402,7 @@ test("signBoundVerificationDocuments signs only contract-valid docs and quaranti
         original_filename: "evil.pdf",
         size_bytes: 1024,
         upload_state: "confirmed",
+        uploaded_at: "2026-07-28T00:00:00.000Z",
       },
       {
         id: "doc-traversal",
@@ -249,6 +413,7 @@ test("signBoundVerificationDocuments signs only contract-valid docs and quaranti
         original_filename: "secret.pdf",
         size_bytes: 512,
         upload_state: "confirmed",
+        uploaded_at: "2026-07-28T00:00:00.000Z",
       },
       {
         id: "doc-already-quarantined",
@@ -259,6 +424,7 @@ test("signBoundVerificationDocuments signs only contract-valid docs and quaranti
         original_filename: "permit.pdf",
         size_bytes: 512,
         upload_state: "quarantined",
+        uploaded_at: null,
       },
     ],
     applicationUserById,
@@ -273,14 +439,22 @@ test("signBoundVerificationDocuments signs only contract-valid docs and quaranti
     { bucket: "boarding-house-verification", paths: [PATH] },
   ]);
   const docs = signed.get(APPLICATION_ID) ?? [];
-  assert.equal(docs.length, 4);
+  assert.equal(docs.length, 8);
   assert.equal(docs.find((d) => d.id === "doc-valid")?.url, `https://signed.test/boarding-house-verification/${PATH}`);
-  assert.equal(docs.find((d) => d.id === "doc-wrong-bucket")?.url, null);
-  assert.equal(docs.find((d) => d.id === "doc-traversal")?.url, null);
-  assert.equal(docs.find((d) => d.id === "doc-already-quarantined")?.url, null);
+  for (const deniedId of [
+    "doc-uploading",
+    "doc-missing-uploaded-at",
+    "doc-active-deletion",
+    "doc-expired",
+    "doc-wrong-bucket",
+    "doc-traversal",
+    "doc-already-quarantined",
+  ]) {
+    assert.equal(docs.find((d) => d.id === deniedId)?.url, null, `${deniedId} must not be signed`);
+  }
   assert.ok(
     client.actions.includes("update:owner_verification_documents:id=doc-wrong-bucket,doc-traversal:quarantined"),
-    `expected mismatched rows to be quarantined, got: ${client.actions.join("; ")}`,
+    `expected only mismatched-contract rows to be quarantined, got: ${client.actions.join("; ")}`,
   );
   assert.equal(client.actions.some((a) => a.startsWith("remove:")), false);
 });

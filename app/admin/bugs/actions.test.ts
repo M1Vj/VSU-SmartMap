@@ -506,3 +506,84 @@ test("deleteBugReportAction deletes DB row cleanly when Storage removal returns 
   assert.deepEqual(deletedIds, [VALID_BUG_ID]);
   assert.deepEqual(revalidatedPaths, ["/admin/bugs", "/admin"]);
 });
+
+test("deleteBugReportAction finishes ALL read-only checks (including legacy reference check) strictly BEFORE the first storage.remove", async () => {
+  const { deleteBugReportAction } = await actionsModule;
+
+  // Case 1: Normal legacy deletion executes db:fetch -> db:ref-check -> storage:remove -> db:delete.
+  reset();
+  const okResult = await deleteBugReportAction(VALID_BUG_ID);
+  assert.deepEqual(okResult, { success: true });
+  const fetchIdx = events.indexOf("db:fetch");
+  const refCheckIdx = events.indexOf("db:ref-check");
+  const firstStorageRemoveIdx = events.findIndex((e) => e.startsWith("storage:remove:"));
+  const dbDeleteIdx = events.indexOf(`db:delete:${VALID_BUG_ID}`);
+  assert.ok(fetchIdx >= 0, "Expected db:fetch event");
+  assert.ok(refCheckIdx > fetchIdx, "Expected db:ref-check after db:fetch");
+  assert.ok(
+    firstStorageRemoveIdx > refCheckIdx,
+    "Expected all read-only checks (db:ref-check) strictly before the first storage.remove",
+  );
+  assert.ok(dbDeleteIdx > firstStorageRemoveIdx, "Expected db:delete strictly after storage.remove");
+
+  // Case 2: Unowned private path + valid legacy URL when ref check fails -> ZERO storage.remove and ZERO db:delete.
+  reset();
+  fetchReportResult = {
+    data: {
+      id: VALID_BUG_ID,
+      screenshot_object_path: `${OTHER_BUG_ID}/${VALID_UPLOAD_ID}.webp`,
+      screenshot_url: `https://project.supabase.co/storage/v1/object/public/smartmap-bucket/bug-reports/${VALID_BUG_ID}/${VALID_UPLOAD_ID}.webp`,
+    },
+    error: null,
+  };
+  refCheckError = { message: "Reference query timed out" };
+  const errResult = await deleteBugReportAction(VALID_BUG_ID);
+  assert.ok(errResult.error);
+  assert.match(errResult.error, /retry/i);
+  assert.equal(removedPaths.length, 0);
+  assert.equal(deletedIds.length, 0);
+  assert.equal(revalidatedPaths.length, 0);
+});
+
+test("deleteBugReportAction blocks deletion with retryable error and ZERO mutations when row is mid-migration (both valid screenshot_object_path and non-null screenshot_url)", async () => {
+  const { deleteBugReportAction } = await actionsModule;
+
+  const midMigrationCases = [
+    {
+      label: "valid private path + full legacy URL",
+      screenshot_object_path: `${VALID_BUG_ID}/${VALID_UPLOAD_ID}.webp`,
+      screenshot_url: `https://project.supabase.co/storage/v1/object/public/smartmap-bucket/bug-reports/${VALID_BUG_ID}/${VALID_UPLOAD_ID}.webp`,
+    },
+    {
+      label: "valid private path + relative legacy path",
+      screenshot_object_path: `${VALID_BUG_ID}/${VALID_UPLOAD_ID}.webp`,
+      screenshot_url: `bug-reports/${VALID_BUG_ID}/legacy-shot.webp`,
+    },
+  ];
+
+  for (const tc of midMigrationCases) {
+    reset();
+    fetchReportResult = {
+      data: {
+        id: VALID_BUG_ID,
+        screenshot_object_path: tc.screenshot_object_path,
+        screenshot_url: tc.screenshot_url,
+      },
+      error: null,
+    };
+
+    const result = await deleteBugReportAction(VALID_BUG_ID);
+    assert.deepEqual(
+      result,
+      {
+        error:
+          "This bug report has an active screenshot migration in progress. Wait for migration to finish and retry.",
+      },
+      tc.label,
+    );
+    assert.equal(removedPaths.length, 0, `Must perform ZERO storage removals for: ${tc.label}`);
+    assert.equal(deletedIds.length, 0, `Must perform ZERO DB deletions for: ${tc.label}`);
+    assert.equal(revalidatedPaths.length, 0, `Must not revalidate paths for: ${tc.label}`);
+    assert.deepEqual(events, ["db:fetch"], `Must abort before ref-check/storage/delete for: ${tc.label}`);
+  }
+});

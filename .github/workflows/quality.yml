@@ -98,6 +98,8 @@ jobs:
           print(f"Selected CI PostgreSQL port {port}; automatic range {low}-{high}")
           PYTHON
       - run: npm run db:start
+      - name: Verify populated pre-v2 upgrade migration path
+        run: node tools/qa/upgrade-populated-v2.mjs
       - run: npm run db:reset
       - name: Verify PostgreSQL retained its CI port after reset
         run: |

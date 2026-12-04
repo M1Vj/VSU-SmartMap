@@ -1,9 +1,11 @@
 import {
   executeFindLocation,
   type FindLocationOperations,
+  type FindLocationPromptFacts,
 } from "@/lib/ai/flows/find-location";
 import { findFallbackFacilityRefs } from "@/lib/ai/facility-fallback-match";
 import {
+  computeEventFactHash,
   computeFacilityFactHash,
   computeFacilityPromptFactHash,
   getCachedChatAnswer,
@@ -12,6 +14,7 @@ import {
   isChatAnswerCacheEligible,
   shouldBypassAnswerCacheForPayload,
   upsertCachedChatAnswer,
+  type CachedEventRef,
   type CachedFacilityRef,
   type ChatAnswerCacheHit,
 } from "@/lib/ai/answer-cache";
@@ -60,7 +63,7 @@ type FinalChatPayload = {
   followUps?: string[];
   cacheRefs?: {
     facilities?: CachedFacilityRef[];
-    events?: EventMatch[];
+    events?: CachedEventRef[];
     boardingHouses?: BoardingHouseRef[];
   };
   cacheEligible?: boolean;
@@ -361,19 +364,32 @@ function getConversationSummary(summary: unknown): string | undefined {
   return normalized.slice(0, CHAT_HISTORY.MAX_CONTEXT_SUMMARY_CHARS);
 }
 
-async function resolveFacilityMatches(
-  facilities: Array<{ facilityId: string; name: string }> | undefined
-): Promise<FacilityMatch[]> {
-  if (!facilities?.length) return [];
+async function resolveFacilityMatchesWithLive(
+  facilities: Array<{ facilityId: string; name: string }> | undefined,
+  extraIds: readonly string[] = [],
+): Promise<{
+  matches: FacilityMatch[];
+  liveById: Map<string, FacilityMatch["facility"]>;
+}> {
+  const ids = Array.from(
+    new Set([
+      ...(facilities ?? []).map((f) => f.facilityId),
+      ...extraIds,
+    ]),
+  );
+  if (ids.length === 0) {
+    return { matches: [], liveById: new Map() };
+  }
 
-  const ids = Array.from(new Set(facilities.map((f) => f.facilityId)));
   const { data } = await getFacilitiesByIds({ ids });
+  if (!data) {
+    return { matches: [], liveById: new Map() };
+  }
 
-  if (!data) return [];
-
-  return facilities
+  const liveById = new Map(data.map((item) => [item.id, item]));
+  const matches = (facilities ?? [])
     .map((facility) => {
-      const fullFacility = data.find((item) => item.id === facility.facilityId);
+      const fullFacility = liveById.get(facility.facilityId);
       if (!fullFacility) return null;
 
       return {
@@ -383,6 +399,15 @@ async function resolveFacilityMatches(
       };
     })
     .filter(Boolean) as FacilityMatch[];
+
+  return { matches, liveById };
+}
+
+async function resolveFacilityMatches(
+  facilities: Array<{ facilityId: string; name: string }> | undefined
+): Promise<FacilityMatch[]> {
+  const { matches } = await resolveFacilityMatchesWithLive(facilities);
+  return matches;
 }
 
 type CanonicalEventSnapshot = {
@@ -452,22 +477,6 @@ async function resolveEventMatchesWithCanonical(
   });
 
   return { matches, canonicalById };
-}
-
-async function resolveEventMatches(
-  events: Array<{
-    eventId: string;
-    title: string;
-    startTime: string;
-    endTime: string;
-    locationId?: string;
-    locationText?: string;
-    category: string;
-  }> | undefined,
-  requestTime: Date,
-): Promise<EventMatch[]> {
-  const { matches } = await resolveEventMatchesWithCanonical(events, requestTime);
-  return matches;
 }
 
 async function resolveBoardingHouseMatches(
@@ -558,7 +567,8 @@ async function buildCachedFinalPayload(
   }
 
   const facilities = await resolveFacilityMatches(cacheHit.facilities);
-  const events = await resolveEventMatches(cacheHit.events, requestTime);
+  const { matches: events, canonicalById: canonicalEventsById } =
+    await resolveEventMatchesWithCanonical(cacheHit.events, requestTime);
 
   const liveFacilitiesById = new Map(
     facilities.map((match) => [match.facility.id, match.facility]),
@@ -577,7 +587,17 @@ async function buildCachedFinalPayload(
   }
 
   const resolvedEventIds = new Set(events.map((match) => match.eventId));
-  if ((cacheHit.events ?? []).some((ref) => !resolvedEventIds.has(ref.eventId))) {
+  if (
+    (cacheHit.events ?? []).some((ref) => {
+      if (!resolvedEventIds.has(ref.eventId)) return true;
+      const liveEvent = canonicalEventsById.get(ref.eventId);
+      if (!liveEvent) return true;
+      if (typeof ref.factHash !== "string" || ref.factHash.length === 0) {
+        return true;
+      }
+      return ref.factHash !== computeEventFactHash(liveEvent);
+    })
+  ) {
     return null;
   }
 
@@ -597,12 +617,31 @@ async function buildCachedFinalPayload(
     ...followUpFields,
     cacheRefs: {
       facilities: cacheHit.facilities,
-      events: events.length > 0 ? events : undefined,
+      events: cacheHit.events,
       boardingHouses: undefined,
     },
     cachedModel: cacheHit.model,
     requestTime,
   };
+}
+
+function hasPromptFacilityDriftOrMismatch(
+  promptFacts: FindLocationPromptFacts,
+  facilityId: string,
+  liveFacility: FacilityMatch["facility"],
+): boolean {
+  const snapshot = promptFacts.facilitySnapshots?.[facilityId];
+  if (snapshot) {
+    return hasFacilityPromptDrift(snapshot, liveFacility);
+  }
+  const promptHash = promptFacts.facilityFactHashes[facilityId];
+  if (!promptHash) {
+    return true;
+  }
+  return (
+    promptHash !== computeFacilityPromptFactHash(liveFacility) &&
+    promptHash !== computeFacilityFactHash(liveFacility)
+  );
 }
 
 function isLivePayloadCacheEligible(input: {
@@ -638,6 +677,30 @@ function isLivePayloadCacheEligible(input: {
   }
 
   const promptFacts = operations.promptFacts;
+  const promptFacilityIds = promptFacts
+    ? Array.from(
+        new Set([
+          ...Object.keys(promptFacts.facilityFactHashes),
+          ...Object.keys(promptFacts.facilitySnapshots ?? {}),
+        ]),
+      )
+    : [];
+
+  // Skip caching cardless prose when mutable facility or event prompt context was supplied,
+  // because future cache hits cannot track or invalidate edits without persisted entity refs.
+  const hasPromptFacilities =
+    promptFacilityIds.length > 0 ||
+    operations.retrievedRecordIds.some((id) => id.startsWith("facility:"));
+  if (hasPromptFacilities && (emittedFacilities?.length ?? 0) === 0) {
+    return false;
+  }
+
+  const hasPromptEvents =
+    (promptFacts?.events.length ?? 0) > 0 ||
+    operations.retrievedRecordIds.some((id) => id.startsWith("event:"));
+  if (hasPromptEvents && (emittedEvents?.length ?? 0) === 0) {
+    return false;
+  }
 
   for (const ref of emittedFacilities ?? []) {
     const hydrated = resolvedFacilitiesById.get(ref.facilityId);
@@ -646,25 +709,23 @@ function isLivePayloadCacheEligible(input: {
     }
 
     if (promptFacts) {
-      const snapshot = promptFacts.facilitySnapshots?.[ref.facilityId];
-      if (snapshot) {
-        if (hasFacilityPromptDrift(snapshot, hydrated)) {
-          return false;
-        }
-      } else {
-        const promptHash = promptFacts.facilityFactHashes[ref.facilityId];
-        if (!promptHash) {
-          return false;
-        }
-        if (
-          promptHash !== computeFacilityPromptFactHash(hydrated) &&
-          promptHash !== computeFacilityFactHash(hydrated)
-        ) {
-          return false;
-        }
+      if (hasPromptFacilityDriftOrMismatch(promptFacts, ref.facilityId, hydrated)) {
+        return false;
       }
     } else if (ref.name !== hydrated.name) {
       return false;
+    }
+  }
+
+  if (promptFacts) {
+    for (const facilityId of promptFacilityIds) {
+      const hydrated = resolvedFacilitiesById.get(facilityId);
+      if (!hydrated) {
+        return false;
+      }
+      if (hasPromptFacilityDriftOrMismatch(promptFacts, facilityId, hydrated)) {
+        return false;
+      }
     }
   }
 
@@ -710,6 +771,10 @@ function isLivePayloadCacheEligible(input: {
           return false;
         }
       }
+      const promptEventHash = promptFacts.eventFactHashes?.[promptEvent.eventId];
+      if (promptEventHash && promptEventHash !== computeEventFactHash(liveEvent)) {
+        return false;
+      }
     }
   }
 
@@ -727,16 +792,23 @@ async function buildFinalChatPayload(
     { abortSignal, requestTime },
   );
 
-  const matches = await resolveFacilityMatches(result.facilities);
+  const promptFacilityIds = operations.promptFacts
+    ? Array.from(
+        new Set([
+          ...Object.keys(operations.promptFacts.facilityFactHashes),
+          ...Object.keys(operations.promptFacts.facilitySnapshots ?? {}),
+        ]),
+      )
+    : [];
+
+  const { matches, liveById: resolvedFacilitiesById } =
+    await resolveFacilityMatchesWithLive(result.facilities, promptFacilityIds);
   const { matches: eventMatches, canonicalById: canonicalEventsById } =
     await resolveEventMatchesWithCanonical(result.events, requestTime, {
       loadCanonicalWhenEmpty: (operations.promptFacts?.events.length ?? 0) > 0,
     });
   const boardingHouseMatches = await resolveBoardingHouseMatches(result.boardingHouses);
   const followUpFields = normalizeFollowUps(result.followUp, result.followUps);
-  const resolvedFacilitiesById = new Map(
-    matches.map((match) => [match.facility.id, match.facility]),
-  );
   const facilityCacheRefs: CachedFacilityRef[] | undefined = result.facilities?.map((ref) => {
     const resolvedFacility = resolvedFacilitiesById.get(ref.facilityId);
     if (!resolvedFacility) {
@@ -748,6 +820,15 @@ async function buildFinalChatPayload(
       factHash: computeFacilityFactHash(resolvedFacility),
     };
   });
+  const eventCacheRefs: CachedEventRef[] | undefined =
+    eventMatches.length > 0
+      ? eventMatches.map((match) => {
+          const canonical = canonicalEventsById.get(match.eventId);
+          return canonical
+            ? { ...match, factHash: computeEventFactHash(canonical) }
+            : { ...match };
+        })
+      : undefined;
   const cacheEligible = isLivePayloadCacheEligible({
     emittedFacilities: result.facilities,
     resolvedFacilitiesById,
@@ -767,7 +848,7 @@ async function buildFinalChatPayload(
     ...followUpFields,
     cacheRefs: {
       facilities: facilityCacheRefs,
-      events: eventMatches.length > 0 ? eventMatches : undefined,
+      events: eventCacheRefs,
       boardingHouses: result.boardingHouses,
     },
     cacheEligible,

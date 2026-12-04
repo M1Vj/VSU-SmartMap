@@ -19,9 +19,10 @@ const recoveryModule = import("./listing-write-recovery.ts");
 type MockOp = {
   operation_id: string;
   listing_id: string;
+  staged_paths?: string[];
   retired_paths: string[];
   created_at: string;
-  status: "committed" | "reconciled";
+  status: "staged" | "committed" | "aborted" | "reconciled";
   reconciled_at?: string | null;
 };
 
@@ -69,9 +70,14 @@ function makeRecoveryClient({
       const execute = () => {
         if (table === "owner_listing_write_operations") {
           if (op === "select") {
+            const allowedStatuses = Array.isArray(inFilters.status)
+              ? inFilters.status
+              : eqFilters.status !== undefined
+                ? [eqFilters.status]
+                : [];
             const matched = operations.filter(
               (row) =>
-                row.status === eqFilters.status
+                (allowedStatuses.length === 0 || allowedStatuses.includes(row.status))
                 && (!ltCutoff || row.created_at < ltCutoff),
             );
             return { data: matched, error: null };
@@ -83,7 +89,7 @@ function makeRecoveryClient({
                 && row.status === eqFilters.status,
             );
             if (target) {
-              target.status = patch.status as "committed" | "reconciled";
+              target.status = patch.status as MockOp["status"];
               target.reconciled_at = (patch.reconciled_at as string) ?? null;
               actions.push(`reconciled:${target.operation_id}`);
             }
@@ -273,4 +279,64 @@ test("reconcilePendingOwnerListingWriteOperations treats 404 missing objects as 
   assert.equal(result.reconciled, 1);
   assert.equal(result.retry, 0);
   assert.equal(client.operations[0]?.status, "reconciled");
+});
+
+test("reconcilePendingOwnerListingWriteOperations cleans unreferenced staged/aborted uploads while preserving live referenced staged paths", async () => {
+  const { reconcilePendingOwnerListingWriteOperations } = await recoveryModule;
+  const orphanedStagedGallery = `${LISTING_ID}/abandoned-stage.webp`;
+  const lateCommittedStagedRoom = `${LISTING_ID}/rooms/live-room.webp`;
+  const abortedUpload = `${LISTING_ID}/aborted-upload.webp`;
+  const foreignStaged = `${OTHER_LISTING_ID}/foreign-staged.webp`;
+
+  const client = makeRecoveryClient({
+    operations: [
+      {
+        operation_id: "op-abandoned-staged",
+        listing_id: LISTING_ID,
+        staged_paths: [orphanedStagedGallery, lateCommittedStagedRoom, foreignStaged],
+        retired_paths: [`${LISTING_ID}/must-not-touch-retired.webp`],
+        created_at: "2026-12-04T11:45:00.000Z",
+        status: "staged",
+      },
+      {
+        operation_id: "op-aborted",
+        listing_id: LISTING_ID,
+        staged_paths: [abortedUpload],
+        retired_paths: [],
+        created_at: "2026-12-04T11:46:00.000Z",
+        status: "aborted",
+      },
+      {
+        operation_id: "op-fresh-staged",
+        listing_id: LISTING_ID,
+        staged_paths: [`${LISTING_ID}/in-flight.webp`],
+        retired_paths: [],
+        created_at: "2026-12-04T11:58:00.000Z", // inside 5-min grace window
+        status: "staged",
+      },
+    ],
+    referencedOfferings: [lateCommittedStagedRoom],
+  });
+
+  const result = await reconcilePendingOwnerListingWriteOperations({
+    client: client as never,
+    now: NOW,
+  });
+
+  assert.deepEqual(result, {
+    scanned: 2,
+    reclaimed: 2,
+    reconciled: 2,
+    retry: 0,
+    quarantinedPaths: 1,
+  });
+  assert.deepEqual(
+    [...client.removedPaths].sort(),
+    [abortedUpload, orphanedStagedGallery].sort(),
+  );
+  assert.equal(client.removedPaths.includes(lateCommittedStagedRoom), false);
+  assert.equal(client.removedPaths.includes(foreignStaged), false);
+  assert.equal(client.operations[0]?.status, "reconciled");
+  assert.equal(client.operations[1]?.status, "reconciled");
+  assert.equal(client.operations[2]?.status, "staged");
 });

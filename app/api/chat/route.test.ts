@@ -4,6 +4,7 @@ import { apiKeyManager } from "@/lib/ai/api-key-manager";
 import { runWithKeyRotation } from "@/lib/ai/gemini";
 import { validateGroundedLocationResponse } from "@/lib/ai/ops/grounding";
 import {
+  computeEventFactHash,
   computeFacilityFactHash,
   computeFacilityPromptFactHash,
   createPromptFacilitySnapshot,
@@ -53,6 +54,7 @@ let mockCacheHit: {
     locationId?: string;
     locationText?: string;
     category: string;
+    factHash?: string;
   }>;
   boardingHouses?: Array<{ listingId: string; name: string }>;
   followUp?: string | null;
@@ -79,6 +81,7 @@ let fallbackFacilities: MockFacilityFixture[] = [];
 let mockEventsData: Array<{
   id: string;
   title: string;
+  description?: string | null;
   startTime: string;
   endTime: string;
   locationText: string | null;
@@ -153,6 +156,12 @@ mock.module("@/lib/ai/flows/find-location", {
                 locationText: event.locationText ?? undefined,
                 category: event.category,
               })),
+              eventDescriptions: Object.fromEntries(
+                mockEventsData.map((event) => [event.id, event.description ?? null]),
+              ),
+              eventFactHashes: Object.fromEntries(
+                mockEventsData.map((event) => [event.id, computeEventFactHash(event)]),
+              ),
               hasBoardingHouseContext:
                 generatedHasBoardingHouseContext ?? mockBoardingData.length > 0,
             };
@@ -179,6 +188,7 @@ mock.module("@/lib/ai/flows/find-location", {
 
 mock.module("@/lib/ai/answer-cache", {
   namedExports: {
+    computeEventFactHash,
     computeFacilityFactHash,
     computeFacilityPromptFactHash,
     hasFacilityPromptDrift,
@@ -683,6 +693,7 @@ for (const streaming of [false, true]) {
           locationId: "facility-gym-1",
           locationText: "VSU Gymnasium",
           category: "academic",
+          factHash: computeEventFactHash(mockEventsData[0]),
         },
       ],
       model: "gemini-2.5-flash",
@@ -716,6 +727,7 @@ for (const streaming of [false, true]) {
     assert.equal((payload.facilities as Array<{ facility: { id: string } }>)[0]?.facility.id, registrar.id);
     assert.equal((payload.events as Array<{ eventId: string; locationId?: string }>)[0]?.eventId, "ev-cache-1");
     assert.equal((payload.events as Array<{ eventId: string; locationId?: string }>)[0]?.locationId, "facility-gym-1");
+    assert.equal("factHash" in ((payload.events as Array<Record<string, unknown>>)[0] ?? {}), false);
     const followUps = payload.followUps as string[] | undefined;
     assert.ok(Array.isArray(followUps) && followUps.length > 0 && followUps.length <= 3);
     assert.equal(payload.followUp, followUps[0]);
@@ -1129,10 +1141,11 @@ test("same-ID facility edit invalidates factHash cache hit while unchanged snaps
   assert.equal(finalizations[0]?.cacheState, "miss");
 });
 
-test("same-ID event edit (title, startTime, locationText, or locationId) forces cache miss and regenerates fresh prose", async () => {
+test("same-ID event edit (title, description, startTime, locationText, or locationId) forces cache miss and regenerates fresh prose", async () => {
   const originalEvent = {
     id: "ev-same-id",
     title: "Campus Orientation",
+    description: "Bring your student ID to the VSU Gymnasium.",
     startTime: "2026-12-06T01:00:00.000Z",
     endTime: "2026-12-06T03:00:00.000Z",
     locationText: "VSU Gymnasium",
@@ -1150,12 +1163,13 @@ test("same-ID event edit (title, startTime, locationText, or locationId) forces 
       category: originalEvent.category,
     },
   ];
-  generatedContent = "Campus Orientation is at VSU Gymnasium at 9:00 AM.";
+  generatedContent = "Campus Orientation is at VSU Gymnasium at 9:00 AM. Bring your student ID.";
 
   const { POST } = await routeModule;
   const firstRes = await POST(request("When is Campus Orientation?", false));
   assert.equal(firstRes.status, 200);
-  await firstRes.json();
+  const firstBody = await firstRes.json();
+  assert.equal("factHash" in (firstBody.events?.[0] ?? {}), false);
   assert.equal(executeCalls, 1);
   assert.equal(cacheWrites.length, 1);
 
@@ -1168,9 +1182,11 @@ test("same-ID event edit (title, startTime, locationText, or locationId) forces 
       locationId?: string;
       locationText?: string;
       category: string;
+      factHash?: string;
     }>;
   }).events;
   assert.equal(persistedEvents?.[0]?.locationId, "facility-gym-1");
+  assert.equal(persistedEvents?.[0]?.factHash, computeEventFactHash(originalEvent));
 
   // Unchanged event snapshot returns cache HIT without calling LLM
   executeCalls = 0;
@@ -1179,20 +1195,22 @@ test("same-ID event edit (title, startTime, locationText, or locationId) forces 
   mockCacheHit = {
     questionHash: "question-hash",
     question: "When is Campus Orientation?",
-    content: "Campus Orientation is at VSU Gymnasium at 9:00 AM.",
+    content: "Campus Orientation is at VSU Gymnasium at 9:00 AM. Bring your student ID.",
     events: persistedEvents,
     model: "gemini-2.5-flash",
   };
   const hitRes = await POST(request("When is Campus Orientation?", false));
   const hitBody = await hitRes.json();
   assert.equal(hitRes.status, 200);
-  assert.equal(hitBody.content, "Campus Orientation is at VSU Gymnasium at 9:00 AM.");
+  assert.equal(hitBody.content, "Campus Orientation is at VSU Gymnasium at 9:00 AM. Bring your student ID.");
+  assert.equal("factHash" in (hitBody.events?.[0] ?? {}), false);
   assert.equal(executeCalls, 0);
   assert.equal(finalizations[0]?.outcome, "cached");
   assert.equal(finalizations[0]?.cacheState, "hit");
 
   const eventMutations = [
     { label: "title", mutated: { ...originalEvent, title: "Updated Campus Orientation" } },
+    { label: "description", mutated: { ...originalEvent, description: "Moved online via Zoom; no in-person attendance." } },
     { label: "startTime", mutated: { ...originalEvent, startTime: "2026-12-06T02:00:00.000Z" } },
     { label: "locationText", mutated: { ...originalEvent, locationText: "VSU Auditorium" } },
     { label: "locationId", mutated: { ...originalEvent, locationId: "facility-auditorium-2" } },
@@ -1229,7 +1247,55 @@ test("same-ID event edit (title, startTime, locationText, or locationId) forces 
     assert.equal(executeCalls, 1, `executeCalls for ${label}`);
     assert.equal(finalizations[0]?.outcome, "live", `outcome for ${label}`);
     assert.equal(finalizations[0]?.cacheState, "miss", `cacheState for ${label}`);
+    assert.equal(cacheWrites.length, 1, `cacheWrites for ${label}`);
+    const refreshedEvents = (cacheWrites[0]?.payload as {
+      events?: Array<{ factHash?: string }>;
+    }).events;
+    assert.equal(refreshedEvents?.[0]?.factHash, computeEventFactHash(mutated));
+    assert.notEqual(refreshedEvents?.[0]?.factHash, persistedEvents?.[0]?.factHash);
   }
+
+  // Legacy cached event row lacking factHash also forces cache MISS
+  executeCalls = 0;
+  finalizations = [];
+  cacheWrites = [];
+  mockEventsData = [originalEvent];
+  mockCacheHit = {
+    questionHash: "question-hash",
+    question: "When is Campus Orientation?",
+    content: "Legacy unhashed cached event prose.",
+    events: [
+      {
+        eventId: originalEvent.id,
+        title: originalEvent.title,
+        startTime: originalEvent.startTime,
+        endTime: originalEvent.endTime,
+        locationId: originalEvent.locationId,
+        locationText: originalEvent.locationText,
+        category: originalEvent.category,
+      },
+    ],
+    model: "gemini-2.5-flash",
+  };
+  generatedEvents = [
+    {
+      eventId: originalEvent.id,
+      title: originalEvent.title,
+      startTime: originalEvent.startTime,
+      endTime: originalEvent.endTime,
+      locationText: originalEvent.locationText,
+      category: originalEvent.category,
+    },
+  ];
+  generatedContent = "Fresh event prose replacing legacy unhashed cache row.";
+
+  const legacyRes = await POST(request("When is Campus Orientation?", false));
+  const legacyBody = await legacyRes.json();
+  assert.equal(legacyRes.status, 200);
+  assert.equal(legacyBody.content, "Fresh event prose replacing legacy unhashed cache row.");
+  assert.equal(executeCalls, 1);
+  assert.equal(finalizations[0]?.outcome, "live");
+  assert.equal(finalizations[0]?.cacheState, "miss");
 });
 
 for (const streaming of [false, true]) {
@@ -1399,5 +1465,196 @@ for (const streaming of [false, true]) {
     assert.equal(byPromptFlagRes.status, 200);
     await byPromptFlagRes.text();
     assert.equal(cacheWrites.length, 0);
+  });
+
+  test(`cardless facility prose skips cache write on mid-turn facility mutation, deletion, or untracked prompt facility (${streaming ? "SSE" : "JSON"})`, async () => {
+    const { POST } = await routeModule;
+    const promptFacility: MockFacilityFixture = {
+      id: "fac-registrar",
+      code: "REG",
+      name: "Office of the University Registrar",
+      slug: "registrar",
+      category: "office",
+      description: "Located on the 1st floor of the Administration Building.",
+      coordinates: { lat: 10.7455, lng: 124.7945 },
+      updatedAt: "2026-12-01T08:00:00.000Z",
+    };
+    const mutatedFacility: MockFacilityFixture = {
+      ...promptFacility,
+      description: "Relocated to the 2nd floor of the Student Services Annex.",
+      updatedAt: "2026-12-04T09:30:00.000Z",
+    };
+
+    // Case 1: Facility mutates mid-turn while model emits prose with NO facility cards
+    fallbackFacilities = [promptFacility];
+    generatedFacilities = [];
+    generatedContent = "The Registrar is on the 1st floor of the Administration Building.";
+    onAfterGenerate = () => {
+      fallbackFacilities = [mutatedFacility];
+    };
+
+    const mutatedRes = await POST(request("Where is the Registrar?", streaming));
+    assert.equal(mutatedRes.status, 200);
+    await mutatedRes.text();
+    assert.equal(executeCalls, 1);
+    assert.equal(cacheWrites.length, 0);
+
+    // Case 2: Prompt-supplied facility is unchanged, but model emits prose with NO facility cards (untracked on hits)
+    executeCalls = 0;
+    onAfterGenerate = undefined;
+    fallbackFacilities = [promptFacility];
+    generatedFacilities = [];
+    generatedContent = "The Registrar is on the 1st floor of the Administration Building.";
+
+    const untrackedFacRes = await POST(request("Where is the Registrar?", streaming));
+    assert.equal(untrackedFacRes.status, 200);
+    await untrackedFacRes.text();
+    assert.equal(executeCalls, 1);
+    assert.equal(cacheWrites.length, 0);
+
+    // Case 3: Secondary prompt-supplied facility mutates mid-turn even when primary card is emitted
+    executeCalls = 0;
+    const secondaryFacility: MockFacilityFixture = {
+      id: "fac-cashier",
+      code: "CASH",
+      name: "Cashier's Office",
+      slug: "cashier",
+      category: "office",
+      description: "Adjacent to the Registrar.",
+      updatedAt: "2026-12-01T08:00:00.000Z",
+    };
+    fallbackFacilities = [promptFacility, secondaryFacility];
+    generatedFacilities = [{ facilityId: promptFacility.id, name: promptFacility.name }];
+    generatedContent = "The Registrar is next to the Cashier's Office.";
+    onAfterGenerate = () => {
+      fallbackFacilities = [
+        promptFacility,
+        { ...secondaryFacility, description: "Moved to Finance Wing." },
+      ];
+    };
+
+    const secondaryMutRes = await POST(request("Where is the Registrar and Cashier?", streaming));
+    assert.equal(secondaryMutRes.status, 200);
+    await secondaryMutRes.text();
+    assert.equal(executeCalls, 1);
+    assert.equal(cacheWrites.length, 0);
+
+    // Case 4: Prompt-supplied event is unchanged, but model emits prose with NO event cards (untracked on hits)
+    executeCalls = 0;
+    onAfterGenerate = undefined;
+    fallbackFacilities = [];
+    generatedFacilities = [];
+    mockEventsData = [
+      {
+        id: "ev-cardless-1",
+        title: "Book Fair",
+        description: "Open 8 AM to 5 PM at Main Library.",
+        startTime: "2026-12-06T00:00:00.000Z",
+        endTime: "2026-12-06T09:00:00.000Z",
+        locationText: "Main Library",
+        locationId: "fac-lib",
+        category: "academic",
+      },
+    ];
+    generatedEvents = [];
+    generatedContent = "The Book Fair is open 8 AM to 5 PM at Main Library.";
+
+    const untrackedEventRes = await POST(request("What are the Book Fair hours?", streaming));
+    assert.equal(untrackedEventRes.status, 200);
+    await untrackedEventRes.text();
+    assert.equal(executeCalls, 1);
+    assert.equal(cacheWrites.length, 0);
+  });
+
+  test(`event description-only edit after cache warm invalidates cache hit and triggers fresh provider call (${streaming ? "SSE" : "JSON"})`, async () => {
+    const { POST } = await routeModule;
+    const baseEvent = {
+      id: "ev-desc-only",
+      title: "Freshmen Assembly",
+      description: "Bring printed COR and student ID.",
+      startTime: "2026-12-07T01:00:00.000Z",
+      endTime: "2026-12-07T03:00:00.000Z",
+      locationText: "VSU Gymnasium",
+      locationId: "facility-gym-1",
+      category: "academic",
+    };
+
+    // 1. Warm the cache
+    mockEventsData = [baseEvent];
+    generatedEvents = [
+      {
+        eventId: baseEvent.id,
+        title: baseEvent.title,
+        startTime: baseEvent.startTime,
+        endTime: baseEvent.endTime,
+        locationText: baseEvent.locationText,
+        category: baseEvent.category,
+      },
+    ];
+    generatedContent = "Freshmen Assembly requires a printed COR and student ID.";
+
+    const warmRes = await POST(request("What should I bring to Freshmen Assembly?", streaming));
+    assert.equal(warmRes.status, 200);
+    await warmRes.text();
+    assert.equal(executeCalls, 1);
+    assert.equal(cacheWrites.length, 1);
+    const warmedEvents = (cacheWrites[0]?.payload as {
+      events?: Array<{
+        eventId: string;
+        title: string;
+        startTime: string;
+        endTime: string;
+        locationId?: string;
+        locationText?: string;
+        category: string;
+        factHash?: string;
+      }>;
+    }).events;
+    assert.equal(warmedEvents?.[0]?.factHash, computeEventFactHash(baseEvent));
+
+    // 2. Confirm unchanged event hits cache with 0 provider calls
+    executeCalls = 0;
+    finalizations = [];
+    cacheWrites = [];
+    mockCacheHit = {
+      questionHash: "question-hash",
+      question: "What should I bring to Freshmen Assembly?",
+      content: "Freshmen Assembly requires a printed COR and student ID.",
+      events: warmedEvents,
+      model: "gemini-2.5-flash",
+    };
+
+    const hitRes = await POST(request("What should I bring to Freshmen Assembly?", streaming));
+    assert.equal(hitRes.status, 200);
+    await hitRes.text();
+    assert.equal(executeCalls, 0);
+    assert.equal(finalizations[0]?.outcome, "cached");
+    assert.equal(finalizations[0]?.cacheState, "hit");
+
+    // 3. Edit ONLY event.description -> must MISS cache and invoke provider
+    const editedEvent = {
+      ...baseEvent,
+      description: "Digital COR on phone is now accepted; no printout needed.",
+    };
+    mockEventsData = [editedEvent];
+    generatedContent = "Freshmen Assembly now accepts a digital COR on your phone.";
+    finalizations = [];
+
+    const missRes = await POST(request("What should I bring to Freshmen Assembly?", streaming));
+    assert.equal(missRes.status, 200);
+    let content: string;
+    if (streaming) {
+      const text = await missRes.text();
+      const finalLine = text.split("\n").find((line) => line.startsWith('data: {"type":"final"'));
+      assert.ok(finalLine, text);
+      content = JSON.parse(finalLine.slice(6)).content;
+    } else {
+      content = (await missRes.json()).content;
+    }
+    assert.equal(content, "Freshmen Assembly now accepts a digital COR on your phone.");
+    assert.equal(executeCalls, 1);
+    assert.equal(finalizations[0]?.outcome, "live");
+    assert.equal(finalizations[0]?.cacheState, "miss");
+    assert.equal(cacheWrites.length, 1);
   });
 }

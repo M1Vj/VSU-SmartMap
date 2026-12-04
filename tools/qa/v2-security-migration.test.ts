@@ -42,7 +42,7 @@ test("v2 security migration enforces single strict verification path contract, u
   const sql = await migrationSql();
   assert.match(
     sql,
-    /ALTER TABLE public\.owner_verification_documents ADD COLUMN IF NOT EXISTS uploaded_at TIMESTAMPTZ, ADD COLUMN IF NOT EXISTS upload_state TEXT NOT NULL DEFAULT 'uploading', ADD COLUMN IF NOT EXISTS upload_started_at TIMESTAMPTZ/,
+    /ALTER TABLE public\.owner_verification_documents ADD COLUMN IF NOT EXISTS uploaded_at TIMESTAMPTZ, ADD COLUMN IF NOT EXISTS upload_state TEXT NOT NULL DEFAULT 'uploading', ADD COLUMN IF NOT EXISTS upload_started_at TIMESTAMPTZ, ADD COLUMN IF NOT EXISTS cleanup_absence_checks INTEGER NOT NULL DEFAULT 0, ADD COLUMN IF NOT EXISTS cleanup_last_checked_at TIMESTAMPTZ/,
   );
   assert.match(
     sql,
@@ -167,10 +167,11 @@ test("v2 security migration enforces single strict verification path contract, u
     /GRANT EXECUTE ON FUNCTION public\.cancel_pending_owner_application_atomic\(UUID, UUID, TEXT\) TO service_role/,
   );
 
-  // Retention claim RPC enforces strict binding, skips quarantined rows, and applies a 10-minute grace window to uploading rows.
+  // Retention claim RPC enforces strict binding, skips quarantined rows, applies a 10-minute grace window to uploading rows,
+  // and returns upload_state + absence check metadata for durable two-step tombstone rechecks.
   assert.match(
     sql,
-    /CREATE OR REPLACE FUNCTION public\.claim_expired_verification_documents\( p_now TIMESTAMPTZ, p_limit INTEGER DEFAULT 100, p_lease_seconds INTEGER DEFAULT 900 \) RETURNS TABLE \( id UUID, user_id UUID, application_id UUID, storage_bucket TEXT, storage_path TEXT, claim_token UUID \)[\s\S]*SECURITY DEFINER SET search_path = ''/,
+    /CREATE OR REPLACE FUNCTION public\.claim_expired_verification_documents\( p_now TIMESTAMPTZ, p_limit INTEGER DEFAULT 100, p_lease_seconds INTEGER DEFAULT 900 \) RETURNS TABLE \( id UUID, user_id UUID, application_id UUID, storage_bucket TEXT, storage_path TEXT, claim_token UUID, upload_state TEXT, cleanup_absence_checks INTEGER, cleanup_last_checked_at TIMESTAMPTZ, upload_started_at TIMESTAMPTZ \)[\s\S]*SECURITY DEFINER SET search_path = ''/,
   );
   assert.match(sql, /AND document\.upload_state <> 'quarantined'/);
   assert.match(sql, /< p_now - INTERVAL '10 minutes'/);
@@ -181,6 +182,38 @@ test("v2 security migration enforces single strict verification path contract, u
   assert.match(
     sql,
     /GRANT EXECUTE ON FUNCTION public\.claim_expired_verification_documents\(TIMESTAMPTZ, INTEGER, INTEGER\) TO service_role/,
+  );
+
+  // Durable absence-check tombstone RPC and hardened completion RPC.
+  assert.match(
+    sql,
+    /CREATE OR REPLACE FUNCTION public\.record_verification_document_absence_check\( p_document_id UUID, p_claim_token UUID, p_now TIMESTAMPTZ DEFAULT pg_catalog\.now\(\), p_recheck_delay INTERVAL DEFAULT INTERVAL '1 hour' \)[\s\S]*SECURITY DEFINER SET search_path = ''/,
+  );
+  assert.match(sql, /SET cleanup_absence_checks = cleanup_absence_checks \+ 1, cleanup_last_checked_at = p_now, deletion_started_at = NULL, deletion_claim_token = NULL/);
+  assert.match(
+    sql,
+    /REVOKE ALL ON FUNCTION public\.record_verification_document_absence_check\(UUID, UUID, TIMESTAMPTZ, INTERVAL\) FROM PUBLIC, anon, authenticated, service_role/,
+  );
+  assert.match(
+    sql,
+    /GRANT EXECUTE ON FUNCTION public\.record_verification_document_absence_check\(UUID, UUID, TIMESTAMPTZ, INTERVAL\) TO service_role/,
+  );
+
+  assert.match(
+    sql,
+    /CREATE OR REPLACE FUNCTION public\.complete_verification_document_deletion\( p_document_id UUID, p_claim_token UUID, p_object_confirmed_removed BOOLEAN DEFAULT false, p_now TIMESTAMPTZ DEFAULT pg_catalog\.now\(\) \)[\s\S]*SECURITY DEFINER SET search_path = ''/,
+  );
+  assert.match(
+    sql,
+    /cleanup_absence_checks >= 2 AND cleanup_last_checked_at IS NOT NULL AND cleanup_last_checked_at <= p_now - INTERVAL '1 hour' AND COALESCE\(upload_started_at, created_at\) <= p_now - INTERVAL '24 hours'/,
+  );
+  assert.match(
+    sql,
+    /REVOKE ALL ON FUNCTION public\.complete_verification_document_deletion\(UUID, UUID, BOOLEAN, TIMESTAMPTZ\) FROM PUBLIC, anon, authenticated, service_role/,
+  );
+  assert.match(
+    sql,
+    /GRANT EXECUTE ON FUNCTION public\.complete_verification_document_deletion\(UUID, UUID, BOOLEAN, TIMESTAMPTZ\) TO service_role/,
   );
 });
 
@@ -216,6 +249,14 @@ test("v2 security migration revokes direct authenticated boarding-house writes a
   assert.match(
     sql,
     /CREATE TABLE IF NOT EXISTS public\.owner_listing_write_operations \(/,
+  );
+  assert.match(
+    sql,
+    /CHECK \(status IN \('staged', 'committed', 'aborted', 'reconciled'\)\)/,
+  );
+  assert.match(
+    sql,
+    /ON CONFLICT \(operation_id\) DO UPDATE SET status = 'committed', staged_paths = EXCLUDED\.staged_paths, retired_paths = EXCLUDED\.retired_paths/,
   );
   assert.match(
     sql,
@@ -283,6 +324,15 @@ test("v2 security migration creates atomic map suggestion approval RPC with mand
   assert.match(
     sql,
     /ELSIF v_suggestion\.type = 'ADD_ROOM'::public\.suggestion_type THEN IF p_expected_parent_facility_id IS NULL OR p_expected_target_updated_at IS NULL THEN RAISE EXCEPTION 'missing_review_binding' USING ERRCODE = '22023'/,
+  );
+  assert.match(
+    sql,
+    /v_suggestion_facility_id_text := NULLIF\( pg_catalog\.btrim\(v_suggestion\.payload->>'facilityId'\), '' \)/,
+  );
+  assert.doesNotMatch(
+    sql,
+    /COALESCE\(v_suggestion\.target_id, v_payload_facility_id\)/,
+    "ADD_ROOM must never derive canonical facility authority from mutable p_room_payload",
   );
   assert.match(sql, /FROM public\.rooms WHERE id = p_target_room_id FOR UPDATE/);
   assert.match(sql, /IF v_room\.facility_id <> p_expected_parent_facility_id THEN RAISE EXCEPTION 'target_facility_mismatch' USING ERRCODE = '40001'/);
@@ -370,7 +420,7 @@ test("v2 security migration requires mandatory revision token in moderate_boardi
 test("every SECURITY DEFINER function in v2 security migration uses empty search_path", async () => {
   const sql = await migrationSql();
   const definerBlocks = sql.match(/SECURITY DEFINER[^$]*AS \$\$/g) ?? [];
-  assert.equal(definerBlocks.length, 9, "expected 9 SECURITY DEFINER functions");
+  assert.equal(definerBlocks.length, 11, "expected 11 SECURITY DEFINER functions");
   for (const block of definerBlocks) {
     assert.match(block, /SET search_path = ''/);
   }

@@ -285,6 +285,8 @@ export async function updateBugReportStatusAction(
 }
 
 export async function deleteBugReportAction(id: string): Promise<ActionResult> {
+  // Phase A (100% read-only validation & planning — ZERO mutations):
+  // 1) Admin auth & input validation
   await requireAdminSession();
 
   const parsedId = bugIdSchema.safeParse(id);
@@ -292,6 +294,7 @@ export async function deleteBugReportAction(id: string): Promise<ActionResult> {
     return { error: "Invalid bug report ID." };
   }
 
+  // 2) Load target row
   const adminClient = getSupabaseServiceRoleClient();
   const { data: report, error: fetchError } = await adminClient
     .from("bug_reports")
@@ -307,6 +310,7 @@ export async function deleteBugReportAction(id: string): Promise<ActionResult> {
     return { error: "Bug report not found." };
   }
 
+  // 3) Validate private screenshot_object_path strict <bugId>/<uuid>.webp ownership
   const privateObjectPath = getOwnedPrivateBugScreenshotPath(
     report.screenshot_object_path,
     parsedId.data,
@@ -318,6 +322,7 @@ export async function deleteBugReportAction(id: string): Promise<ActionResult> {
     );
   }
 
+  // 4) Validate legacy screenshot_url strict bug-reports/<bugId>/<safe>.webp ownership
   const legacyScreenshotPath = getOwnedLegacyBugScreenshotPath(
     report.screenshot_url,
     parsedId.data,
@@ -329,27 +334,34 @@ export async function deleteBugReportAction(id: string): Promise<ActionResult> {
     );
   }
 
-  // Remove owned storage object(s) BEFORE deleting the bug_reports row so any
-  // storage removal failure preserves the row and path pointers for retry.
+  // 5) Migration fence coordination: refuse destructive deletion while a row
+  // has BOTH a valid private screenshot_object_path AND a non-null screenshot_url
+  // (the in-progress migration transition state) so admin deletion never races
+  // an active or interrupted migration.
+  const hasNonNullLegacyUrl =
+    typeof report.screenshot_url === "string" && report.screenshot_url.length > 0;
+  if (privateObjectPath && hasNonNullLegacyUrl) {
+    return {
+      error:
+        "This bug report has an active screenshot migration in progress. Wait for migration to finish and retry.",
+    };
+  }
+
+  // 6) Run live paginated cross-row legacy reference check BEFORE any Storage
+  // mutation so a reference-check error aborts with zero Storage or DB writes.
+  const plannedRemovals: Array<{
+    bucket: string;
+    path: string;
+    failureMessage: string;
+  }> = [];
+
   if (privateObjectPath) {
-    try {
-      const { error: removePrivateError } = await adminClient.storage
-        .from(BUG_SCREENSHOT_BUCKET)
-        .remove([privateObjectPath]);
-      if (removePrivateError && !isMissingStorageObjectError(removePrivateError)) {
-        return {
-          error:
-            "Failed to remove bug report screenshot from storage. The report was preserved so you can retry deletion.",
-        };
-      }
-    } catch (error) {
-      if (!isMissingStorageObjectError(error)) {
-        return {
-          error:
-            "Failed to remove bug report screenshot from storage. The report was preserved so you can retry deletion.",
-        };
-      }
-    }
+    plannedRemovals.push({
+      bucket: BUG_SCREENSHOT_BUCKET,
+      path: privateObjectPath,
+      failureMessage:
+        "Failed to remove bug report screenshot from storage. The report was preserved so you can retry deletion.",
+    });
   }
 
   if (legacyScreenshotPath) {
@@ -371,27 +383,34 @@ export async function deleteBugReportAction(id: string): Promise<ActionResult> {
         { bugId: parsedId.data },
       );
     } else {
-      try {
-        const { error: removeLegacyError } = await adminClient.storage
-          .from(STORAGE_BUCKETS.facilityImages)
-          .remove([legacyScreenshotPath]);
-        if (removeLegacyError && !isMissingStorageObjectError(removeLegacyError)) {
-          return {
-            error:
-              "Failed to remove legacy bug report screenshot from storage. The report was preserved so you can retry deletion.",
-          };
-        }
-      } catch (error) {
-        if (!isMissingStorageObjectError(error)) {
-          return {
-            error:
-              "Failed to remove legacy bug report screenshot from storage. The report was preserved so you can retry deletion.",
-          };
-        }
+      plannedRemovals.push({
+        bucket: STORAGE_BUCKETS.facilityImages,
+        path: legacyScreenshotPath,
+        failureMessage:
+          "Failed to remove legacy bug report screenshot from storage. The report was preserved so you can retry deletion.",
+      });
+    }
+  }
+
+  // Phase B (Mutations — only after ALL Phase A read-only checks succeed):
+  // 1) Delete planned owned Storage object(s) strictly BEFORE deleting the DB row
+  // so any non-404 removal failure preserves the row and remaining pointers for retry.
+  for (const removal of plannedRemovals) {
+    try {
+      const { error: removeError } = await adminClient.storage
+        .from(removal.bucket)
+        .remove([removal.path]);
+      if (removeError && !isMissingStorageObjectError(removeError)) {
+        return { error: removal.failureMessage };
+      }
+    } catch (error) {
+      if (!isMissingStorageObjectError(error)) {
+        return { error: removal.failureMessage };
       }
     }
   }
 
+  // 2) Delete bug_reports row strictly AFTER Storage cleanup succeeds.
   const { error: deleteError } = await adminClient
     .from("bug_reports")
     .delete()

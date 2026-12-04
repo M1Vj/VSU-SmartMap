@@ -141,6 +141,91 @@ async function lookupListingWriteOperation(
   }
 }
 
+const DETERMINISTIC_STORAGE_REJECTION_STATUSES = new Set([
+  400,
+  401,
+  403,
+  409,
+  413,
+  415,
+  422,
+]);
+
+function isDeterministicStorageUploadRejection(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const record = error as { status?: unknown; statusCode?: unknown };
+  const status =
+    typeof record.statusCode === "number"
+      ? record.statusCode
+      : typeof record.status === "number"
+        ? record.status
+        : typeof record.statusCode === "string" && /^\d+$/.test(record.statusCode)
+          ? Number(record.statusCode)
+          : typeof record.status === "string" && /^\d+$/.test(record.status)
+            ? Number(record.status)
+            : null;
+  return status !== null && DETERMINISTIC_STORAGE_REJECTION_STATUSES.has(status);
+}
+
+async function abortAndCleanupStagedListingOperation(
+  serviceClient: ReturnType<typeof getSupabaseServiceRoleClient>,
+  operationId: string,
+  uploadedPaths: string[],
+): Promise<void> {
+  try {
+    const { error: abortError } = await serviceClient
+      .from("owner_listing_write_operations")
+      .update({ status: "aborted" })
+      .eq("operation_id", operationId)
+      .eq("status", "staged");
+    if (abortError) {
+      console.error("updateOwnerListing operation abort update failed", abortError);
+    }
+  } catch (abortThrown) {
+    console.error("updateOwnerListing operation abort update threw", abortThrown);
+  }
+
+  let cleanupSucceeded = true;
+  if (uploadedPaths.length > 0) {
+    try {
+      const { error: cleanupError } = await serviceClient.storage
+        .from(PHOTO_BUCKET)
+        .remove(uploadedPaths);
+      if (cleanupError) {
+        cleanupSucceeded = false;
+        console.error("updateOwnerListing upload rollback failed", cleanupError);
+      }
+    } catch (cleanupThrown) {
+      cleanupSucceeded = false;
+      console.error("updateOwnerListing upload rollback threw", cleanupThrown);
+    }
+  }
+
+  if (cleanupSucceeded) {
+    try {
+      const { error: reconcileError } = await serviceClient
+        .from("owner_listing_write_operations")
+        .update({
+          status: "reconciled",
+          reconciled_at: new Date().toISOString(),
+        })
+        .eq("operation_id", operationId)
+        .eq("status", "aborted");
+      if (reconcileError) {
+        console.error(
+          "updateOwnerListing aborted operation reconcile failed",
+          reconcileError,
+        );
+      }
+    } catch (reconcileThrown) {
+      console.error(
+        "updateOwnerListing aborted operation reconcile threw",
+        reconcileThrown,
+      );
+    }
+  }
+}
+
 async function finalizeCommittedListingMedia(
   serviceClient: ReturnType<typeof getSupabaseServiceRoleClient>,
   listingId: string,
@@ -466,12 +551,16 @@ export async function submitOwnerApplication(formData: FormData): Promise<Action
   if ("error" in inspectedAuthority) return { error: inspectedAuthority.error };
 
   const serviceClient = getSupabaseServiceRoleClient();
-  const { data: existingApplication } = await serviceClient
+  const { data: existingApplication, error: existingAppError } = await serviceClient
     .from("owner_applications")
     .select("id")
     .eq("user_id", session.user.id)
     .in("status", ["pending", "approved"])
     .maybeSingle();
+  if (existingAppError) {
+    console.error("submitOwnerApplication existing application lookup failed", existingAppError);
+    return { error: "Could not verify your application status right now. Please try again." };
+  }
   if (existingApplication) {
     return { error: "You already have an application in progress." };
   }
@@ -956,39 +1045,33 @@ export async function updateOwnerListing(
       .filter((path): path is string => typeof path === "string" && path.length > 0),
   );
 
-  const offeringBuild = await buildOfferingRowsWithImages(
-    serviceClient,
+  // Phase 1: validate & inspect ALL offering and gallery photos and pre-compute
+  // their Storage paths BEFORE writing any bytes to Storage.
+  const offeringPlan = await planOfferingRowsWithImages(
     current.id,
     parsed.data.offerings,
     parsed.data.occupancyPolicies[0],
     formData,
     allowedExistingImagePaths,
   );
-  if ("error" in offeringBuild) return { error: offeringBuild.error };
+  if ("error" in offeringPlan) return { error: offeringPlan.error };
 
-  // Phase 1: validate & upload new gallery photos without mutating existing photo
-  // DB rows or deleting approved Storage objects until listing & offering updates succeed.
-  const photoPlan = await prepareListingPhotoSync(
+  const photoDraft = await planListingPhotoSync(
     serviceClient,
     current.id,
     formData,
   );
-  if ("error" in photoPlan) {
-    if (offeringBuild.uploadedPaths.length > 0) {
-      await serviceClient.storage.from(PHOTO_BUCKET).remove(offeringBuild.uploadedPaths);
-    }
-    return { error: photoPlan.error };
-  }
+  if ("error" in photoDraft) return { error: photoDraft.error };
 
-  const allUploadedPaths = [
-    ...offeringBuild.uploadedPaths,
-    ...photoPlan.uploadedPaths,
-  ];
-  const removedGalleryPaths = photoPlan.removedPhotos.map(
+  const plannedOfferingPaths = offeringPlan.plannedUploads.map((item) => item.path);
+  const plannedGalleryPaths = photoDraft.plannedUploads.map((item) => item.path);
+  const plannedStagedPaths = [...plannedOfferingPaths, ...plannedGalleryPaths];
+
+  const removedGalleryPaths = photoDraft.removedPhotos.map(
     (photo) => photo.storage_path,
   );
   const nextImagePaths = new Set(
-    offeringBuild.rows
+    offeringPlan.rows
       .map((row) => row.image_path)
       .filter((path): path is string => typeof path === "string" && path.length > 0),
   );
@@ -1001,6 +1084,103 @@ export async function updateOwnerListing(
   const pathsToDeleteAfterCommit = Array.from(
     new Set([...removedGalleryPaths, ...orphanOfferingImagePaths]),
   ).filter((path) => isValidListingPhotoNamespacePath(path, current.id));
+
+  // Durable pre-upload reservation: record the 'staged' operation row BEFORE
+  // uploading a single byte to Storage so abandoned or uncertain stages can be
+  // reconciled safely by the background consumer.
+  const operationId = randomUUID();
+  let reserveError: unknown = null;
+  try {
+    const reserveResult = await serviceClient
+      .from("owner_listing_write_operations")
+      .insert({
+        operation_id: operationId,
+        listing_id: current.id,
+        actor_id: owner.user.id,
+        status: "staged",
+        staged_paths: plannedStagedPaths,
+        retired_paths: pathsToDeleteAfterCommit,
+      });
+    reserveError = reserveResult.error;
+  } catch (reserveThrown) {
+    reserveError = reserveThrown;
+  }
+  if (reserveError) {
+    console.error("updateOwnerListing operation reservation failed", reserveError);
+    return { error: GENERIC_SAVE_ERROR };
+  }
+
+  // Phase 2: upload planned offering & gallery WebP bytes to the reserved paths.
+  const uploadedOfferingPaths: string[] = [];
+  for (const planned of offeringPlan.plannedUploads) {
+    let uploadError: unknown = null;
+    let uploadThrew = false;
+    try {
+      const uploadResult = await serviceClient.storage
+        .from(PHOTO_BUCKET)
+        .upload(planned.path, planned.photo.bytes, {
+          contentType: planned.photo.contentType,
+          upsert: false,
+        });
+      uploadError = uploadResult.error;
+    } catch (thrown) {
+      uploadThrew = true;
+      uploadError = thrown;
+    }
+    if (uploadError) {
+      console.error("updateOwnerListing offering photo upload failed", uploadError);
+      if (!uploadThrew && isDeterministicStorageUploadRejection(uploadError)) {
+        await abortAndCleanupStagedListingOperation(
+          serviceClient,
+          operationId,
+          uploadedOfferingPaths,
+        );
+      }
+      return { error: "Could not upload your room photos. Please try again." };
+    }
+    uploadedOfferingPaths.push(planned.path);
+  }
+
+  const uploadedGalleryPaths: string[] = [];
+  for (const planned of photoDraft.plannedUploads) {
+    let uploadError: unknown = null;
+    let uploadThrew = false;
+    try {
+      const uploadResult = await serviceClient.storage
+        .from(PHOTO_BUCKET)
+        .upload(planned.path, planned.photo.bytes, {
+          contentType: planned.photo.contentType,
+          upsert: false,
+        });
+      uploadError = uploadResult.error;
+    } catch (thrown) {
+      uploadThrew = true;
+      uploadError = thrown;
+    }
+    if (uploadError) {
+      console.error("updateOwnerListing gallery photo upload failed", uploadError);
+      if (!uploadThrew && isDeterministicStorageUploadRejection(uploadError)) {
+        await abortAndCleanupStagedListingOperation(
+          serviceClient,
+          operationId,
+          [...uploadedOfferingPaths, ...uploadedGalleryPaths],
+        );
+      }
+      return { error: "Could not upload your photos. Please try again." };
+    }
+    uploadedGalleryPaths.push(planned.path);
+  }
+
+  const photoPlan: PreparedListingPhotoSync = {
+    added: photoDraft.added,
+    removed: photoDraft.removed,
+    thumbnailPath: photoDraft.thumbnailPath,
+    uploadedPaths: uploadedGalleryPaths,
+    manifest: photoDraft.manifest,
+    currentById: photoDraft.currentById,
+    removedPhotos: photoDraft.removedPhotos,
+  };
+  const allUploadedPaths = [...uploadedOfferingPaths, ...uploadedGalleryPaths];
 
   const aggregates = deriveListingAggregates(parsed.data.offerings);
   const amenityFlags = resolveListingAmenityFlags({
@@ -1022,7 +1202,7 @@ export async function updateOwnerListing(
     galleryPhotosAdded: photoPlan.added,
     galleryPhotosRemoved: photoPlan.removed,
     oldOfferings,
-    offeringImagesUploaded: offeringBuild.uploadedPaths.length,
+    offeringImagesUploaded: uploadedOfferingPaths.length,
   });
 
   const listingPatch = {
@@ -1068,7 +1248,6 @@ export async function updateOwnerListing(
   const moderationEventType = requiresReview
     ? "owner_resubmitted_for_review"
     : "owner_edited";
-  const operationId = randomUUID();
 
   let rpcError: RpcErrorLike | null = null;
   let rpcThrew = false;
@@ -1081,7 +1260,7 @@ export async function updateOwnerListing(
       p_expected_updated_at: current.updated_at,
       p_requires_review: requiresReview,
       p_listing_patch: listingPatch,
-      p_offerings: offeringBuild.rows,
+      p_offerings: offeringPlan.rows,
       p_photos: photosPayload,
       p_moderation_event_type: moderationEventType,
       p_operation_id: operationId,
@@ -1116,24 +1295,19 @@ export async function updateOwnerListing(
       committedViaReceipt = true;
     } else if (
       receiptLookup.ok &&
-      receiptLookup.operation === null &&
+      (receiptLookup.operation === null ||
+        receiptLookup.operation.status === "staged") &&
       !rpcThrew &&
       isDefinitiveListingRpcRejection(rpcError)
     ) {
-      // Postgres returned a definitive rollback rejection and no receipt was written.
-      // Safely remove only the newly staged objects while keeping existing media intact.
-      if (allUploadedPaths.length > 0) {
-        try {
-          const { error: cleanupError } = await serviceClient.storage
-            .from(PHOTO_BUCKET)
-            .remove(allUploadedPaths);
-          if (cleanupError) {
-            console.error("updateOwnerListing upload rollback failed", cleanupError);
-          }
-        } catch (cleanupThrown) {
-          console.error("updateOwnerListing upload rollback threw", cleanupThrown);
-        }
-      }
+      // Postgres returned a definitive rollback rejection and the operation
+      // stayed 'staged' (not committed). Mark aborted, clean up only newly
+      // staged objects, and reconcile on clean removal.
+      await abortAndCleanupStagedListingOperation(
+        serviceClient,
+        operationId,
+        allUploadedPaths,
+      );
       if (rpcError?.message?.includes("listing_suspended")) {
         return {
           error:
@@ -1148,8 +1322,8 @@ export async function updateOwnerListing(
       return { error: GENERIC_SAVE_ERROR };
     } else {
       // Outcome is uncertain (in-flight commit, lost response, gateway timeout,
-      // or receipt lookup failure). Retain BOTH staged and retired objects so
-      // zero media can be lost.
+      // or receipt lookup failure). Leave operation in 'staged' status and
+      // retain BOTH staged and retired objects so zero media can be lost.
       return { error: UNCERTAIN_SAVE_ERROR };
     }
   }
@@ -1193,24 +1367,6 @@ export async function updateOwnerListing(
       ? "Changes saved and submitted for re-review."
       : "Listing updated.",
   };
-}
-
-function isUncertainStorageUploadError(error: unknown): boolean {
-  if (!error || typeof error !== "object") return true;
-  const record = error as { status?: unknown; statusCode?: unknown; message?: unknown };
-  const status =
-    typeof record.statusCode === "number"
-      ? record.statusCode
-      : typeof record.status === "number"
-        ? record.status
-        : typeof record.statusCode === "string" && /^\d+$/.test(record.statusCode)
-          ? Number(record.statusCode)
-          : null;
-  if (status !== null && status >= 500) return true;
-  const message = typeof record.message === "string" ? record.message : "";
-  return /timeout|timed out|etimedout|econnreset|socket|network|fetch failed|502|503|504/i.test(
-    message,
-  );
 }
 
 async function uploadVerificationDocument({
@@ -1268,7 +1424,7 @@ async function uploadVerificationDocument({
   }
 
   let uploadError: unknown = null;
-  let uploadUncertain = false;
+  let isDeterministicRejection = false;
   try {
     const uploadResult = await serviceClient.storage
       .from(VERIFICATION_DOCUMENT_BUCKET)
@@ -1278,21 +1434,23 @@ async function uploadVerificationDocument({
       });
     uploadError = uploadResult.error;
     if (uploadError) {
-      uploadUncertain = isUncertainStorageUploadError(uploadError);
+      isDeterministicRejection = isDeterministicStorageUploadRejection(uploadError);
     }
   } catch {
     uploadError = new Error("storage upload threw");
-    uploadUncertain = true;
+    isDeterministicRejection = false;
   }
 
   if (uploadError) {
     console.error("uploadVerificationDocument upload failed");
-    // On definitive rejection, mark terminal `upload_failed` + expedite delete_after.
-    // On uncertain/thrown upload, keep `upload_state = 'uploading'` so cancellation
-    // will not finalize metadata while external Storage work may still be in flight.
-    const updatePatch = uploadUncertain
-      ? { delete_after: new Date(now).toISOString() }
-      : { upload_state: "upload_failed", delete_after: new Date(now).toISOString() };
+    // Only explicit deterministic client rejections (400/401/403/409/413/415/422)
+    // mark terminal `upload_failed`. Any unknown provider error shape, 5xx,
+    // timeout, or thrown exception stays non-terminal `upload_state = 'uploading'`
+    // with expedited `delete_after` so cancellation and retention preserve a
+    // durable tombstone until external Storage work has settled.
+    const updatePatch = isDeterministicRejection
+      ? { upload_state: "upload_failed", delete_after: new Date(now).toISOString() }
+      : { delete_after: new Date(now).toISOString() };
     const { error: retentionError } = await serviceClient
       .from("owner_verification_documents")
       .update(updatePatch)
@@ -1450,14 +1608,28 @@ type PreparedListingPhotoSync = {
   removedPhotos: ExistingPhotoRow[];
 };
 
-// Phase 1: validate manifest & files, inspect/normalize new photos via Sharp,
-// and upload new objects to Storage without mutating existing DB photo rows or
-// deleting approved Storage objects. Cleans up partial uploads on failure.
-async function prepareListingPhotoSync(
+type PlannedPhotoUpload = {
+  path: string;
+  photo: ValidatedPhoto;
+};
+
+type PlannedListingPhotoSync = {
+  added: number;
+  removed: number;
+  thumbnailPath: string | null;
+  plannedUploads: PlannedPhotoUpload[];
+  manifest: PhotoManifestEntry[];
+  currentById: Map<string, ExistingPhotoRow>;
+  removedPhotos: ExistingPhotoRow[];
+};
+
+// Pure validation + Sharp inspection + pre-computed Storage paths without
+// writing any bytes to Storage so callers can reserve staged paths durably first.
+async function planListingPhotoSync(
   serviceClient: ReturnType<typeof getSupabaseServiceRoleClient>,
   listingId: string,
   formData: FormData,
-): Promise<PreparedListingPhotoSync | { error: string }> {
+): Promise<PlannedListingPhotoSync | { error: string }> {
   const manifest = parsePhotoManifest(formData.get("photoManifest"));
   if (!manifest) return { error: "Could not read the photo order. Please try again." };
 
@@ -1499,22 +1671,10 @@ async function prepareListingPhotoSync(
   );
   const removedPhotos = existingRows.filter((photo) => !keptIds.has(photo.id));
 
-  // Upload normalized WebP buffers; remove any already-uploaded paths if a later upload fails.
-  const uploadedPaths: string[] = [];
-  for (const photo of validatedPhotos) {
-    const path = `${listingId}/${randomUUID()}.${NORMALIZED_PHOTO_EXT}`;
-    const { error: uploadError } = await serviceClient.storage
-      .from(PHOTO_BUCKET)
-      .upload(path, photo.bytes, { contentType: photo.contentType, upsert: false });
-    if (uploadError) {
-      console.error("prepareListingPhotoSync upload failed", uploadError);
-      if (uploadedPaths.length > 0) {
-        await serviceClient.storage.from(PHOTO_BUCKET).remove(uploadedPaths);
-      }
-      return { error: "Could not upload your photos. Please try again." };
-    }
-    uploadedPaths.push(path);
-  }
+  const plannedUploads: PlannedPhotoUpload[] = validatedPhotos.map((photo) => ({
+    path: `${listingId}/${randomUUID()}.${NORMALIZED_PHOTO_EXT}`,
+    photo,
+  }));
 
   let thumbnailPath: string | null = null;
   if (manifest.length > 0) {
@@ -1522,7 +1682,7 @@ async function prepareListingPhotoSync(
     if (firstEntry.t === "e") {
       thumbnailPath = currentById.get(firstEntry.id)?.storage_path ?? null;
     } else {
-      thumbnailPath = uploadedPaths[0] ?? null;
+      thumbnailPath = plannedUploads[0]?.path ?? null;
     }
   }
 
@@ -1530,10 +1690,47 @@ async function prepareListingPhotoSync(
     added: validatedPhotos.length,
     removed: removedPhotos.length,
     thumbnailPath,
-    uploadedPaths,
+    plannedUploads,
     manifest,
     currentById,
     removedPhotos,
+  };
+}
+
+// Phase 1: validate manifest & files, inspect/normalize new photos via Sharp,
+// and upload new objects to Storage without mutating existing DB photo rows or
+// deleting approved Storage objects. Cleans up partial uploads on failure.
+async function prepareListingPhotoSync(
+  serviceClient: ReturnType<typeof getSupabaseServiceRoleClient>,
+  listingId: string,
+  formData: FormData,
+): Promise<PreparedListingPhotoSync | { error: string }> {
+  const planned = await planListingPhotoSync(serviceClient, listingId, formData);
+  if ("error" in planned) return planned;
+
+  const uploadedPaths: string[] = [];
+  for (const item of planned.plannedUploads) {
+    const { error: uploadError } = await serviceClient.storage
+      .from(PHOTO_BUCKET)
+      .upload(item.path, item.photo.bytes, { contentType: item.photo.contentType, upsert: false });
+    if (uploadError) {
+      console.error("prepareListingPhotoSync upload failed", uploadError);
+      if (uploadedPaths.length > 0) {
+        await serviceClient.storage.from(PHOTO_BUCKET).remove(uploadedPaths);
+      }
+      return { error: "Could not upload your photos. Please try again." };
+    }
+    uploadedPaths.push(item.path);
+  }
+
+  return {
+    added: planned.added,
+    removed: planned.removed,
+    thumbnailPath: planned.thumbnailPath,
+    uploadedPaths,
+    manifest: planned.manifest,
+    currentById: planned.currentById,
+    removedPhotos: planned.removedPhotos,
   };
 }
 
@@ -1716,19 +1913,14 @@ function deriveListingAggregates(offerings: OwnerOfferingInput[]) {
 
 const OFFERING_IMAGE_FOLDER = "rooms";
 
-// Build the offering rows for a listing, resolving each row's optional room image:
-// "keep" reuses an existing path strictly validated against both the DB set and
-// `<listingId>/rooms/<hex>.webp`, "new" inspects/normalizes via Sharp to WebP,
-// and "none" clears it. Uploaded objects are cleaned up on failure.
-async function buildOfferingRowsWithImages(
-  serviceClient: ReturnType<typeof getSupabaseServiceRoleClient>,
+async function planOfferingRowsWithImages(
   listingId: string,
   offerings: OwnerOfferingInput[],
   occupancyPolicy: string,
   formData: FormData,
   allowedExistingImagePaths: ReadonlySet<string>,
 ): Promise<
-  { rows: Array<Record<string, unknown>>; uploadedPaths: string[] } | { error: string }
+  { rows: Array<Record<string, unknown>>; plannedUploads: PlannedPhotoUpload[] } | { error: string }
 > {
   const newFiles = formData
     .getAll("offeringImages")
@@ -1739,7 +1931,6 @@ async function buildOfferingRowsWithImages(
     return { error: "The room photos did not upload correctly. Please try again." };
   }
 
-  // Validate all kept paths up front before uploading anything.
   for (const offering of offerings) {
     if (offering.image.t === "keep") {
       if (
@@ -1762,7 +1953,7 @@ async function buildOfferingRowsWithImages(
     validatedPhotos.push(inspected);
   }
 
-  const uploadedPaths: string[] = [];
+  const plannedUploads: PlannedPhotoUpload[] = [];
   const rows: Array<Record<string, unknown>> = [];
   let filePointer = 0;
 
@@ -1775,9 +1966,6 @@ async function buildOfferingRowsWithImages(
         if (
           !isValidKeptOfferingImagePath(listingId, kept, allowedExistingImagePaths)
         ) {
-          if (uploadedPaths.length > 0) {
-            await serviceClient.storage.from(PHOTO_BUCKET).remove(uploadedPaths);
-          }
           return { error: GENERIC_SAVE_ERROR };
         }
         imagePath = kept;
@@ -1786,17 +1974,7 @@ async function buildOfferingRowsWithImages(
       const photo = validatedPhotos[filePointer];
       filePointer += 1;
       const path = `${listingId}/${OFFERING_IMAGE_FOLDER}/${randomUUID()}.${NORMALIZED_PHOTO_EXT}`;
-      const { error: uploadError } = await serviceClient.storage
-        .from(PHOTO_BUCKET)
-        .upload(path, photo.bytes, { contentType: photo.contentType, upsert: false });
-      if (uploadError) {
-        console.error("buildOfferingRowsWithImages upload failed", uploadError);
-        if (uploadedPaths.length > 0) {
-          await serviceClient.storage.from(PHOTO_BUCKET).remove(uploadedPaths);
-        }
-        return { error: "Could not upload your room photos. Please try again." };
-      }
-      uploadedPaths.push(path);
+      plannedUploads.push({ path, photo });
       imagePath = path;
     }
 
@@ -1815,7 +1993,51 @@ async function buildOfferingRowsWithImages(
     });
   }
 
-  return { rows, uploadedPaths };
+  return { rows, plannedUploads };
+}
+
+// Build the offering rows for a listing, resolving each row's optional room image:
+// "keep" reuses an existing path strictly validated against both the DB set and
+// `<listingId>/rooms/<hex>.webp`, "new" inspects/normalizes via Sharp to WebP,
+// and "none" clears it. Uploaded objects are cleaned up on failure.
+async function buildOfferingRowsWithImages(
+  serviceClient: ReturnType<typeof getSupabaseServiceRoleClient>,
+  listingId: string,
+  offerings: OwnerOfferingInput[],
+  occupancyPolicy: string,
+  formData: FormData,
+  allowedExistingImagePaths: ReadonlySet<string>,
+): Promise<
+  { rows: Array<Record<string, unknown>>; uploadedPaths: string[] } | { error: string }
+> {
+  const planned = await planOfferingRowsWithImages(
+    listingId,
+    offerings,
+    occupancyPolicy,
+    formData,
+    allowedExistingImagePaths,
+  );
+  if ("error" in planned) return planned;
+
+  const uploadedPaths: string[] = [];
+  for (const item of planned.plannedUploads) {
+    const { error: uploadError } = await serviceClient.storage
+      .from(PHOTO_BUCKET)
+      .upload(item.path, item.photo.bytes, {
+        contentType: item.photo.contentType,
+        upsert: false,
+      });
+    if (uploadError) {
+      console.error("buildOfferingRowsWithImages upload failed", uploadError);
+      if (uploadedPaths.length > 0) {
+        await serviceClient.storage.from(PHOTO_BUCKET).remove(uploadedPaths);
+      }
+      return { error: "Could not upload your room photos. Please try again." };
+    }
+    uploadedPaths.push(item.path);
+  }
+
+  return { rows: planned.rows, uploadedPaths };
 }
 
 function firstIssueMessage(error: z.ZodError): string {

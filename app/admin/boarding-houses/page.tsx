@@ -250,7 +250,7 @@ export default async function AdminBoardingHousesPage() {
   const documentsResult = applicationRows.length
     ? await admin.serviceClient
         .from("owner_verification_documents")
-        .select("id, application_id, user_id, storage_bucket, storage_path, original_filename, size_bytes, upload_state")
+        .select("id, application_id, user_id, storage_bucket, storage_path, original_filename, size_bytes, upload_state, uploaded_at, deletion_started_at, delete_after")
         .in(
           "application_id",
           applicationRows.map((row) => row.id),

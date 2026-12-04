@@ -25,7 +25,9 @@ type DocRecord = {
 
 type OperationRecord = {
   operation_id: string;
-  status: "committed" | "reconciled";
+  listing_id?: string;
+  actor_id?: string;
+  status: "staged" | "committed" | "aborted" | "reconciled";
   staged_paths: string[];
   retired_paths: string[];
   reconciled_at?: string | null;
@@ -46,14 +48,16 @@ type MockState = {
     private_bathroom: boolean;
   }>;
   existingPendingApplicationId: string | null;
+  existingApplicationLookupError: { message: string } | null;
   // Listing RPC controls
   listingRpcError: { code?: string; message: string } | null;
   listingRpcThrows: Error | null;
   onListingRpcCall: ((args: Record<string, unknown>) => void) | null;
   operationLookupError: { message: string } | null;
+  operationReserveError: { message: string } | null;
   operations: Map<string, OperationRecord>;
   // Application / verification doc controls
-  uploadBehaviorByAttempt: Array<"ok" | "error" | "throw">;
+  uploadBehaviorByAttempt: Array<"ok" | "error" | "deterministic-413" | "throw">;
   uploadAttempts: number;
   confirmRpcErrorByAttempt: Array<{ message: string } | null>;
   confirmAttempts: number;
@@ -93,10 +97,12 @@ const state: MockState = {
     },
   ],
   existingPendingApplicationId: null,
+  existingApplicationLookupError: null,
   listingRpcError: null,
   listingRpcThrows: null,
   onListingRpcCall: null,
   operationLookupError: null,
+  operationReserveError: null,
   operations: new Map(),
   uploadBehaviorByAttempt: [],
   uploadAttempts: 0,
@@ -137,10 +143,12 @@ function resetState(overrides?: Partial<MockState>) {
     },
   ];
   state.existingPendingApplicationId = null;
+  state.existingApplicationLookupError = null;
   state.listingRpcError = null;
   state.listingRpcThrows = null;
   state.onListingRpcCall = null;
   state.operationLookupError = null;
+  state.operationReserveError = null;
   state.operations = new Map();
   state.uploadBehaviorByAttempt = [];
   state.uploadAttempts = 0;
@@ -298,6 +306,10 @@ function createMockServiceClient() {
               state.events.push(`storage:upload-throw:${path}`);
               throw new Error("socket hang up after bytes uploaded");
             }
+            if (behavior === "deterministic-413") {
+              state.events.push(`storage:upload-413:${path}`);
+              return { error: { message: "Payload too large", statusCode: 413 } };
+            }
             if (behavior === "error") {
               state.events.push(`storage:upload-error:${path}`);
               return { error: { message: "storage upload failed" } };
@@ -329,6 +341,9 @@ function createMockServiceClient() {
         }
         if (table === "owner_applications") {
           if (op === "select") {
+            if (state.existingApplicationLookupError) {
+              return { data: null, error: state.existingApplicationLookupError };
+            }
             if (eqFilters.status === "pending" && state.existingPendingApplicationId) {
               return { data: { id: state.existingPendingApplicationId }, error: null };
             }
@@ -386,6 +401,23 @@ function createMockServiceClient() {
           }
         }
         if (table === "owner_listing_write_operations") {
+          if (op === "insert" && payload) {
+            if (state.operationReserveError) {
+              return { data: null, error: state.operationReserveError };
+            }
+            const opId = String(payload.operation_id ?? "");
+            state.operations.set(opId, {
+              operation_id: opId,
+              listing_id: String(payload.listing_id ?? ""),
+              actor_id: String(payload.actor_id ?? ""),
+              status: (payload.status as OperationRecord["status"]) ?? "staged",
+              staged_paths: (payload.staged_paths as string[]) ?? [],
+              retired_paths: (payload.retired_paths as string[]) ?? [],
+              reconciled_at: null,
+            });
+            state.events.push(`db:op:reserve:${opId}`);
+            return { data: null, error: null };
+          }
           if (op === "select") {
             if (state.operationLookupError) {
               return { data: null, error: state.operationLookupError };
@@ -396,10 +428,14 @@ function createMockServiceClient() {
           if (op === "update" && payload) {
             const opId = String(eqFilters.operation_id ?? "");
             const existing = state.operations.get(opId);
-            if (existing) {
-              existing.status = payload.status as "committed" | "reconciled";
-              existing.reconciled_at = (payload.reconciled_at as string | null) ?? null;
-              state.events.push(`db:op:reconciled:${opId}`);
+            const matchesStatus =
+              eqFilters.status === undefined || existing?.status === eqFilters.status;
+            if (existing && matchesStatus) {
+              existing.status = payload.status as OperationRecord["status"];
+              if ("reconciled_at" in payload) {
+                existing.reconciled_at = (payload.reconciled_at as string | null) ?? null;
+              }
+              state.events.push(`db:op:${existing.status}:${opId}`);
             }
             return { data: null, error: null };
           }
@@ -942,4 +978,68 @@ test("updateOwnerListing quarantines out-of-namespace historical listing photo p
     "cross-listing historical photo path must NEVER be deleted",
   );
   assert.deepEqual(state.removedPaths, [VALID_ROOM_PATH]);
+});
+
+test("submitOwnerApplication returns retryable error on application-list read error instead of treating as no active application", async () => {
+  resetState({
+    existingApplicationLookupError: { message: "transient connection reset" },
+  });
+  const { submitOwnerApplication } = await ownerActions;
+
+  const result = await submitOwnerApplication(makeApplicationFormData());
+  assert.match(result.error ?? "", /could not verify your application status.*try again/i);
+  assert.equal(state.docs.length, 0);
+  assert.equal(state.uploadedPaths.length, 0);
+});
+
+test("submitOwnerApplication keeps unknown provider error shapes non-terminal ('uploading') and only marks explicit deterministic 4xx as 'upload_failed'", async () => {
+  const { submitOwnerApplication } = await ownerActions;
+
+  // Unknown provider error (no HTTP statusCode) -> stays 'uploading', NOT deleted immediately on cancel!
+  resetState({ uploadBehaviorByAttempt: ["ok", "error"] });
+  const unknownRes = await submitOwnerApplication(makeApplicationFormData());
+  assert.ok(unknownRes.error);
+  assert.equal(state.docs.length, 1);
+  assert.equal(state.docs[0]?.upload_state, "uploading");
+
+  // Deterministic client rejection (413) -> marked terminal 'upload_failed' and cleaned up on cancel!
+  resetState({ uploadBehaviorByAttempt: ["ok", "deterministic-413"] });
+  const detRes = await submitOwnerApplication(makeApplicationFormData());
+  assert.ok(detRes.error);
+  assert.equal(state.docs.length, 0);
+  assert.equal(state.deletedDocIds.length, 2);
+});
+
+test("updateOwnerListing reserves staged operation BEFORE any Storage upload and aborts with zero uploads if reservation fails", async () => {
+  const { updateOwnerListing } = await ownerActions;
+
+  // Reservation fails -> ZERO Storage uploads occur!
+  resetState({ operationReserveError: { message: "db unavailable" } });
+  const failRes = await updateOwnerListing(LISTING_UUID, makeListingUpdateFormData());
+  assert.ok(failRes.error);
+  assert.equal(state.uploadedPaths.length, 0, "must abort before uploading any bytes when reservation fails");
+  assert.equal(state.rpcCalls.length, 0);
+
+  // Normal path -> reservation strictly precedes first Storage upload and RPC transitions staged -> committed -> reconciled.
+  resetState();
+  const okRes = await updateOwnerListing(LISTING_UUID, makeListingUpdateFormData());
+  assert.equal(okRes.error, undefined);
+  const reserveIdx = state.events.findIndex((e) => e.startsWith("db:op:reserve:"));
+  const firstUploadIdx = state.events.findIndex((e) => e.startsWith("storage:upload:"));
+  assert.ok(reserveIdx >= 0 && firstUploadIdx > reserveIdx, `Expected reservation before upload, got: ${state.events.join(" -> ")}`);
+
+  // Definitive DB rollback -> transitions staged -> aborted -> reconciled!
+  resetState({ listingRpcError: { code: "40001", message: "listing_conflict" } });
+  const rollbackRes = await updateOwnerListing(LISTING_UUID, makeListingUpdateFormData());
+  assert.match(rollbackRes.error ?? "", /updated elsewhere/i);
+  const opId = String(state.rpcCalls[0]?.args.p_operation_id);
+  assert.equal(state.operations.get(opId)?.status, "reconciled");
+
+  // Uncertain RPC throw -> leaves reservation in 'staged' and deletes ZERO files!
+  resetState({ listingRpcThrows: new Error("socket hang up") });
+  const uncertainRes = await updateOwnerListing(LISTING_UUID, makeListingUpdateFormData());
+  assert.match(uncertainRes.error ?? "", /could not confirm/i);
+  const uncertainOpId = String(state.rpcCalls[0]?.args.p_operation_id);
+  assert.equal(state.operations.get(uncertainOpId)?.status, "staged");
+  assert.deepEqual(state.removedPaths, []);
 });

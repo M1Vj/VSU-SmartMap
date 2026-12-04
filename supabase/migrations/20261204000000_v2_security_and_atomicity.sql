@@ -44,7 +44,9 @@ ALTER TABLE public.bug_reports
 ALTER TABLE public.owner_verification_documents
   ADD COLUMN IF NOT EXISTS uploaded_at TIMESTAMPTZ,
   ADD COLUMN IF NOT EXISTS upload_state TEXT NOT NULL DEFAULT 'uploading',
-  ADD COLUMN IF NOT EXISTS upload_started_at TIMESTAMPTZ;
+  ADD COLUMN IF NOT EXISTS upload_started_at TIMESTAMPTZ,
+  ADD COLUMN IF NOT EXISTS cleanup_absence_checks INTEGER NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS cleanup_last_checked_at TIMESTAMPTZ;
 
 ALTER TABLE public.owner_verification_documents
   DROP CONSTRAINT IF EXISTS owner_verification_documents_upload_state_check;
@@ -533,7 +535,11 @@ RETURNS TABLE (
   application_id UUID,
   storage_bucket TEXT,
   storage_path TEXT,
-  claim_token UUID
+  claim_token UUID,
+  upload_state TEXT,
+  cleanup_absence_checks INTEGER,
+  cleanup_last_checked_at TIMESTAMPTZ,
+  upload_started_at TIMESTAMPTZ
 )
 LANGUAGE plpgsql
 SECURITY DEFINER
@@ -600,13 +606,115 @@ BEGIN
             document.application_id,
             document.storage_bucket,
             document.storage_path,
-            document.deletion_claim_token;
+            document.deletion_claim_token,
+            document.upload_state,
+            document.cleanup_absence_checks,
+            document.cleanup_last_checked_at,
+            document.upload_started_at;
 END;
 $$;
 
 REVOKE ALL ON FUNCTION public.claim_expired_verification_documents(TIMESTAMPTZ, INTEGER, INTEGER)
   FROM PUBLIC, anon, authenticated, service_role;
 GRANT EXECUTE ON FUNCTION public.claim_expired_verification_documents(TIMESTAMPTZ, INTEGER, INTEGER)
+  TO service_role;
+
+-- Record an absence probe for an unresolved `upload_state = 'uploading'` row:
+-- preserve a durable retryable tombstone, release the claim, increment the
+-- absence counter, and defer delete_after for a spaced recheck so any late
+-- external Storage write is still caught and deleted.
+CREATE OR REPLACE FUNCTION public.record_verification_document_absence_check(
+  p_document_id UUID,
+  p_claim_token UUID,
+  p_now TIMESTAMPTZ DEFAULT pg_catalog.now(),
+  p_recheck_delay INTERVAL DEFAULT INTERVAL '1 hour'
+)
+RETURNS BOOLEAN
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+  v_count INTEGER;
+BEGIN
+  IF p_document_id IS NULL
+     OR p_claim_token IS NULL
+     OR p_now IS NULL
+     OR p_recheck_delay IS NULL
+     OR p_recheck_delay < INTERVAL '5 minutes'
+     OR p_recheck_delay > INTERVAL '7 days'
+  THEN
+    RETURN false;
+  END IF;
+
+  UPDATE public.owner_verification_documents
+  SET cleanup_absence_checks = cleanup_absence_checks + 1,
+      cleanup_last_checked_at = p_now,
+      deletion_started_at = NULL,
+      deletion_claim_token = NULL,
+      delete_after = GREATEST(COALESCE(delete_after, p_now), p_now) + p_recheck_delay
+  WHERE id = p_document_id
+    AND deletion_claim_token = p_claim_token
+    AND upload_state = 'uploading';
+
+  GET DIAGNOSTICS v_count = ROW_COUNT;
+  RETURN v_count = 1;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.record_verification_document_absence_check(UUID, UUID, TIMESTAMPTZ, INTERVAL)
+  FROM PUBLIC, anon, authenticated, service_role;
+GRANT EXECUTE ON FUNCTION public.record_verification_document_absence_check(UUID, UUID, TIMESTAMPTZ, INTERVAL)
+  TO service_role;
+
+-- Harden deletion completion so unresolved `upload_state = 'uploading'` rows
+-- can NEVER be finalized on a single absence check: either Storage confirmed an
+-- object was actually deleted (p_object_confirmed_removed = true), OR the row
+-- passed >= 2 spaced absence checks with at least 1 hour since the last check
+-- and at least 24 hours since upload_started_at/created_at.
+DROP FUNCTION IF EXISTS public.complete_verification_document_deletion(UUID, UUID);
+DROP FUNCTION IF EXISTS public.complete_verification_document_deletion(UUID, UUID, BOOLEAN, TIMESTAMPTZ);
+
+CREATE OR REPLACE FUNCTION public.complete_verification_document_deletion(
+  p_document_id UUID,
+  p_claim_token UUID,
+  p_object_confirmed_removed BOOLEAN DEFAULT false,
+  p_now TIMESTAMPTZ DEFAULT pg_catalog.now()
+)
+RETURNS BOOLEAN
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+  v_count INTEGER;
+BEGIN
+  IF p_document_id IS NULL OR p_claim_token IS NULL OR p_now IS NULL THEN
+    RETURN false;
+  END IF;
+
+  DELETE FROM public.owner_verification_documents
+  WHERE id = p_document_id
+    AND deletion_claim_token = p_claim_token
+    AND (
+      upload_state <> 'uploading'
+      OR p_object_confirmed_removed IS TRUE
+      OR (
+        cleanup_absence_checks >= 2
+        AND cleanup_last_checked_at IS NOT NULL
+        AND cleanup_last_checked_at <= p_now - INTERVAL '1 hour'
+        AND COALESCE(upload_started_at, created_at) <= p_now - INTERVAL '24 hours'
+      )
+    );
+
+  GET DIAGNOSTICS v_count = ROW_COUNT;
+  RETURN v_count = 1;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.complete_verification_document_deletion(UUID, UUID, BOOLEAN, TIMESTAMPTZ)
+  FROM PUBLIC, anon, authenticated, service_role;
+GRANT EXECUTE ON FUNCTION public.complete_verification_document_deletion(UUID, UUID, BOOLEAN, TIMESTAMPTZ)
   TO service_role;
 
 -- ============================================================================
@@ -679,12 +787,20 @@ CREATE TABLE IF NOT EXISTS public.owner_listing_write_operations (
   operation_id UUID PRIMARY KEY,
   listing_id UUID NOT NULL REFERENCES public.boarding_house_listings(id) ON DELETE CASCADE,
   actor_id UUID NOT NULL,
-  status TEXT NOT NULL CHECK (status IN ('committed', 'reconciled')),
+  status TEXT NOT NULL CHECK (status IN ('staged', 'committed', 'aborted', 'reconciled')),
   staged_paths TEXT[] NOT NULL DEFAULT '{}'::TEXT[],
   retired_paths TEXT[] NOT NULL DEFAULT '{}'::TEXT[],
   created_at TIMESTAMPTZ NOT NULL DEFAULT pg_catalog.now(),
   reconciled_at TIMESTAMPTZ
 );
+
+ALTER TABLE public.owner_listing_write_operations
+  DROP CONSTRAINT IF EXISTS owner_listing_write_operations_status_check;
+
+ALTER TABLE public.owner_listing_write_operations
+  ADD CONSTRAINT owner_listing_write_operations_status_check CHECK (
+    status IN ('staged', 'committed', 'aborted', 'reconciled')
+  );
 
 CREATE INDEX IF NOT EXISTS idx_owner_listing_write_operations_listing
   ON public.owner_listing_write_operations (listing_id, created_at DESC);
@@ -974,6 +1090,15 @@ BEGIN
   );
 
   IF p_operation_id IS NOT NULL THEN
+    IF EXISTS (
+      SELECT 1
+      FROM public.owner_listing_write_operations AS op
+      WHERE op.operation_id = p_operation_id
+        AND (op.listing_id <> p_listing_id OR op.actor_id <> p_actor_id)
+    ) THEN
+      RAISE EXCEPTION 'invalid_listing_update_parameters' USING ERRCODE = '22023';
+    END IF;
+
     INSERT INTO public.owner_listing_write_operations (
       operation_id,
       listing_id,
@@ -990,7 +1115,10 @@ BEGIN
       COALESCE(p_staged_paths, ARRAY[]::TEXT[]),
       COALESCE(p_retired_paths, ARRAY[]::TEXT[])
     )
-    ON CONFLICT (operation_id) DO NOTHING;
+    ON CONFLICT (operation_id) DO UPDATE
+    SET status = 'committed',
+        staged_paths = EXCLUDED.staged_paths,
+        retired_paths = EXCLUDED.retired_paths;
   END IF;
 
   RETURN QUERY SELECT p_listing_id, v_next_status, v_next_updated_at;
@@ -1044,6 +1172,8 @@ DECLARE
   v_target_id UUID;
   v_created_room_id UUID := NULL;
   v_facility_id UUID;
+  v_suggestion_facility_id_text TEXT;
+  v_payload_facility_id_text TEXT;
   v_payload_facility_id UUID;
   v_payload_room_id_text TEXT;
   v_payload_room_id UUID;
@@ -1265,22 +1395,39 @@ BEGIN
       RAISE EXCEPTION 'invalid_room_payload' USING ERRCODE = '22023';
     END IF;
 
-    v_payload_facility_id := NULLIF(p_room_payload->>'facility_id', '')::UUID;
-
-    IF v_suggestion.target_id IS NOT NULL
-       AND v_payload_facility_id IS NOT NULL
-       AND v_payload_facility_id <> v_suggestion.target_id
-    THEN
-      RAISE EXCEPTION 'target_facility_mismatch' USING ERRCODE = '40001';
-    END IF;
-
-    v_facility_id := COALESCE(v_suggestion.target_id, v_payload_facility_id);
-    IF v_facility_id IS NULL THEN
-      RAISE EXCEPTION 'missing_target_facility' USING ERRCODE = '22023';
+    -- Resolve canonical target facility strictly from the locked suggestion row
+    -- (never from the mutable approved p_room_payload).
+    IF v_suggestion.target_id IS NOT NULL THEN
+      v_facility_id := v_suggestion.target_id;
+    ELSE
+      v_suggestion_facility_id_text := NULLIF(
+        pg_catalog.btrim(v_suggestion.payload->>'facilityId'),
+        ''
+      );
+      IF v_suggestion_facility_id_text IS NULL
+         OR v_suggestion_facility_id_text !~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+      THEN
+        RAISE EXCEPTION 'missing_target_facility' USING ERRCODE = '22023';
+      END IF;
+      v_facility_id := v_suggestion_facility_id_text::UUID;
     END IF;
 
     IF v_facility_id <> p_expected_parent_facility_id THEN
       RAISE EXCEPTION 'target_facility_mismatch' USING ERRCODE = '40001';
+    END IF;
+
+    v_payload_facility_id_text := NULLIF(
+      pg_catalog.btrim(p_room_payload->>'facility_id'),
+      ''
+    );
+    IF v_payload_facility_id_text IS NOT NULL THEN
+      IF v_payload_facility_id_text !~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN
+        RAISE EXCEPTION 'target_facility_mismatch' USING ERRCODE = '40001';
+      END IF;
+      v_payload_facility_id := v_payload_facility_id_text::UUID;
+      IF v_payload_facility_id <> v_facility_id THEN
+        RAISE EXCEPTION 'target_facility_mismatch' USING ERRCODE = '40001';
+      END IF;
     END IF;
 
     SELECT * INTO v_facility

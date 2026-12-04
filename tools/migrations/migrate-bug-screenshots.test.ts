@@ -1,18 +1,20 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
 import {
   createFileReceiptStore,
+  createFileWriteFence,
   createMemoryReceiptStore,
   extractLegacySourceRef,
   parseCliArgs,
   parseLegacyBugScreenshotUrl,
   runBugScreenshotMigration,
   runCli,
+  verifyAndRetireLegacySource,
 } from "./migrate-bug-screenshots.mjs";
 
 const PROJECT_URL = "https://project.supabase.co";
@@ -442,6 +444,11 @@ test("runBugScreenshotMigration rejects receipts bound to a different projectOri
   // Case 2: Defense-in-depth — even a custom durable store without assertProjectOrigin returning a foreign receipt is rejected.
   const foreignStoreMock = {
     durable: true,
+    writeFence: {
+      async acquire() {
+        return async () => {};
+      },
+    },
     async get() {
       return { ...stagingReceipt };
     },
@@ -507,11 +514,27 @@ test("runBugScreenshotMigration defaults to dry-run, performs zero writes/delete
     ambiguousReferences: 0,
     unreconciledLegacyObjects: 1,
     remainingLegacyObjects: 2,
+    publicPrefixEmpty: false,
+    verifiedPrivateRows: 1,
+    unverifiedPrivateRows: 0,
     retry: 0,
     inventory: {
       totalRows: 3,
       legacyObjects: 2,
       privateObjects: 1,
+    },
+    inventoryEvidence: {
+      scope: "public_prefix_inventory_only",
+      publicPrefixEmpty: false,
+      remainingLegacyObjects: 2,
+      totalRows: 3,
+      privateObjects: 1,
+    },
+    retentionVerification: {
+      verifiedMigratedRows: 0,
+      verifiedPrivateRows: 1,
+      unverifiedPrivateRows: 0,
+      unverifiedRows: 0,
     },
     unresolved: {
       quarantined: 1,
@@ -1269,5 +1292,379 @@ test("runBugScreenshotMigration dry-run reports complete: true only when zero ca
   assert.equal(result.complete, true);
   assert.equal(result.alreadyPrivate, 1);
   assert.equal(result.remainingLegacyObjects, 0);
+  assert.equal(result.publicPrefixEmpty, true);
+  assert.equal(result.inventoryEvidence.publicPrefixEmpty, true);
+  assert.equal(result.retentionVerification.verifiedPrivateRows, 1);
+  assert.equal(result.retentionVerification.unverifiedRows, 0);
   assert.equal(result.unresolved.total, 0);
+});
+
+test("resumed orphan retirement quarantines with ZERO deletes when current public bytes differ from receipt/private bytes", async () => {
+  await withTempReceiptFile(async (receiptFile) => {
+    const legacyPath = `bug-reports/${REPORT_ID}/${UPLOAD_ID}.webp`;
+    const privatePath = `${REPORT_ID}/${UPLOAD_ID}.webp`;
+    const originalPayload = Buffer.from("RIFFxxxxWEBPVP8 original-verified-bytes");
+    const overwrittenPublicPayload = Buffer.from("RIFFxxxxWEBPVP8 NEW-OVERWRITTEN-PUBLIC-BYTES");
+
+    const receipt = {
+      projectOrigin: PROJECT_URL,
+      reportId: REPORT_ID,
+      sourceBucket: "smartmap-bucket",
+      sourcePath: legacyPath,
+      destinationPath: privatePath,
+      sha256: sha256(originalPayload),
+      byteLength: originalPayload.length,
+      verifiedAt: "2026-12-04T08:00:00.000Z",
+    };
+    await writeFile(receiptFile, `${JSON.stringify(receipt)}\n`, "utf8");
+
+    const mock = createMockClient(
+      [{ id: REPORT_ID, screenshot_url: null, screenshot_object_path: privatePath }],
+      {
+        "smartmap-bucket": new Map([[legacyPath, overwrittenPublicPayload]]),
+        "bug-report-screenshots": new Map([[privatePath, originalPayload]]),
+      },
+    );
+
+    const result = await runBugScreenshotMigration({
+      client: mock.client,
+      projectUrl: PROJECT_URL,
+      execute: true,
+      logger: silentLogger,
+      receiptStore: createFileReceiptStore(receiptFile),
+    });
+
+    assert.equal(result.complete, false);
+    assert.equal(result.retiredSources, 0);
+    assert.equal(result.quarantined, 1);
+    assert.equal(result.unresolved.quarantined, 1);
+    assert.equal(result.remainingLegacyObjects, 1);
+    assert.equal(result.publicPrefixEmpty, false);
+    assert.equal(mock.events.some((e) => e.startsWith("remove:")), false);
+    assert.deepEqual(mock.buckets.get("smartmap-bucket")?.get(legacyPath), overwrittenPublicPayload);
+    assert.deepEqual(mock.buckets.get("bug-report-screenshots")?.get(privatePath), originalPayload);
+  });
+});
+
+test("normal retirement quarantines with ZERO deletes and preserves screenshot_url when public bytes mutate between copy and retirement", async () => {
+  await withTempReceiptFile(async (receiptFile) => {
+    const legacyPath = `bug-reports/${REPORT_ID}/${UPLOAD_ID}.webp`;
+    const legacyUrl = `${PROJECT_URL}/storage/v1/object/public/smartmap-bucket/${legacyPath}`;
+    const privatePath = `${REPORT_ID}/${UPLOAD_ID}.webp`;
+    const originalPayload = Buffer.from("RIFFxxxxWEBPVP8 copy-time-bytes");
+    const mutatedPublicPayload = Buffer.from("RIFFxxxxWEBPVP8 mutated-before-retire");
+
+    const mock = createMockClient(
+      [{ id: REPORT_ID, screenshot_url: legacyUrl, screenshot_object_path: null }],
+      {
+        "smartmap-bucket": new Map([[legacyPath, originalPayload]]),
+        "bug-report-screenshots": new Map(),
+      },
+    );
+
+    // Mutate the public object right before verifyAndRetireLegacySource runs!
+    mock.setOnBeforeLiveRefCheck(() => {
+      mock.buckets.get("smartmap-bucket")?.set(legacyPath, mutatedPublicPayload);
+    });
+
+    const result = await runBugScreenshotMigration({
+      client: mock.client,
+      projectUrl: PROJECT_URL,
+      execute: true,
+      logger: silentLogger,
+      receiptStore: createFileReceiptStore(receiptFile),
+    });
+
+    assert.equal(result.complete, false);
+    assert.equal(result.migrated, 0);
+    assert.equal(result.retiredSources, 0);
+    assert.equal(result.quarantined, 1);
+    assert.equal(result.unresolved.quarantined, 1);
+    assert.equal(result.remainingLegacyObjects, 1);
+    assert.equal(mock.rows[0]?.screenshot_url, legacyUrl);
+    assert.equal(mock.rows[0]?.screenshot_object_path, privatePath);
+    assert.equal(mock.events.some((e) => e.startsWith("remove:")), false);
+    assert.deepEqual(mock.buckets.get("smartmap-bucket")?.get(legacyPath), mutatedPublicPayload);
+    assert.deepEqual(mock.buckets.get("bug-report-screenshots")?.get(privatePath), originalPayload);
+  });
+});
+
+test("verifyAndRetireLegacySource quarantines immediately if live DB row drifted before retirement", async () => {
+  await withTempReceiptFile(async (receiptFile) => {
+    const legacyPath = `bug-reports/${REPORT_ID}/${UPLOAD_ID}.webp`;
+    const legacyUrl = `${PROJECT_URL}/storage/v1/object/public/smartmap-bucket/${legacyPath}`;
+    const privatePath = `${REPORT_ID}/${UPLOAD_ID}.webp`;
+    const payload = Buffer.from("RIFFxxxxWEBPVP8 row-drift-bytes");
+
+    const receiptStore = createFileReceiptStore(receiptFile);
+    const receipt = {
+      projectOrigin: PROJECT_URL,
+      reportId: REPORT_ID,
+      sourceBucket: "smartmap-bucket",
+      sourcePath: legacyPath,
+      destinationPath: privatePath,
+      sha256: sha256(payload),
+      byteLength: payload.length,
+      verifiedAt: "2026-12-04T08:00:00.000Z",
+    };
+    await receiptStore.set(receipt);
+
+    // Row drifted: screenshot_object_path changed to a different object!
+    const mock = createMockClient(
+      [
+        {
+          id: REPORT_ID,
+          screenshot_url: legacyUrl,
+          screenshot_object_path: `${REPORT_ID}/${UPLOAD_ID_2}.webp`,
+        },
+      ],
+      {
+        "smartmap-bucket": new Map([[legacyPath, payload]]),
+        "bug-report-screenshots": new Map([[privatePath, payload]]),
+      },
+    );
+
+    const outcome = await verifyAndRetireLegacySource({
+      client: mock.client,
+      projectOrigin: PROJECT_URL,
+      receipt,
+      sourceBucket: "smartmap-bucket",
+      sourcePath: legacyPath,
+      destinationPath: privatePath,
+      reportId: REPORT_ID,
+      expectedRowState: {
+        screenshotObjectPath: privatePath,
+        screenshotUrl: legacyUrl,
+      },
+      receiptStore,
+    });
+
+    assert.equal(outcome.outcome, "quarantined");
+    assert.equal(outcome.reason, "row_drifted");
+    assert.equal(mock.events.some((e) => e.startsWith("remove:")), false);
+    assert.equal(mock.buckets.get("smartmap-bucket")?.has(legacyPath), true);
+  });
+});
+
+test("active write fence lockfile prevents concurrent --execute run and cleans up on completion", async () => {
+  await withTempReceiptFile(async (receiptFile) => {
+    const lockPath = `${receiptFile}.lock`;
+    const legacyPath = `bug-reports/${REPORT_ID}/${UPLOAD_ID}.webp`;
+    const legacyUrl = `${PROJECT_URL}/storage/v1/object/public/smartmap-bucket/${legacyPath}`;
+    const payload = Buffer.from("RIFFxxxxWEBPVP8 lock-fence-bytes");
+
+    const mock = createMockClient(
+      [{ id: REPORT_ID, screenshot_url: legacyUrl, screenshot_object_path: null }],
+      {
+        "smartmap-bucket": new Map([[legacyPath, payload]]),
+        "bug-report-screenshots": new Map(),
+      },
+    );
+
+    // Simulate another active execute run holding the exclusive wx lockfile.
+    const heldFence = createFileWriteFence(lockPath);
+    const releaseHeldFence = await heldFence.acquire({ projectOrigin: PROJECT_URL });
+    try {
+      await assert.rejects(
+        () =>
+          runBugScreenshotMigration({
+            client: mock.client,
+            projectUrl: PROJECT_URL,
+            execute: true,
+            logger: silentLogger,
+            receiptStore: createFileReceiptStore(receiptFile),
+          }),
+        /write fence is already held/,
+      );
+      assert.equal(mock.events.length, 0);
+      assert.equal(mock.rows[0]?.screenshot_url, legacyUrl);
+      assert.equal(mock.buckets.get("smartmap-bucket")?.has(legacyPath), true);
+    } finally {
+      await releaseHeldFence();
+    }
+
+    // Also verify execute mode fails closed if custom durable store omits writeFence.
+    await assert.rejects(
+      () =>
+        runBugScreenshotMigration({
+          client: mock.client,
+          projectUrl: PROJECT_URL,
+          execute: true,
+          logger: silentLogger,
+          receiptStore: {
+            durable: true,
+            async get() {
+              return null;
+            },
+            async set() {},
+            async findBySource() {
+              return [];
+            },
+          },
+        }),
+      /controlled write fence/,
+    );
+
+    // Once released, execute succeeds and removes the lockfile in finally.
+    const result = await runBugScreenshotMigration({
+      client: mock.client,
+      projectUrl: PROJECT_URL,
+      execute: true,
+      logger: silentLogger,
+      receiptStore: createFileReceiptStore(receiptFile),
+    });
+    assert.equal(result.complete, true);
+    assert.equal(result.migrated, 1);
+    await assert.rejects(() => access(lockPath), { code: "ENOENT" });
+  });
+});
+
+test("empty public prefix is inventory evidence only and never proves private retention when a DB row points to missing private bytes", async () => {
+  await withTempReceiptFile(async (receiptFile) => {
+    const privatePath = `${REPORT_ID}/${UPLOAD_ID}.webp`;
+    const mock = createMockClient(
+      [{ id: REPORT_ID, screenshot_url: null, screenshot_object_path: privatePath }],
+      {
+        "smartmap-bucket": new Map(),
+        "bug-report-screenshots": new Map(),
+      },
+    );
+
+    const dryRun = await runBugScreenshotMigration({
+      client: mock.client,
+      projectUrl: PROJECT_URL,
+      execute: false,
+      logger: silentLogger,
+    });
+    assert.equal(dryRun.publicPrefixEmpty, true);
+    assert.equal(dryRun.inventoryEvidence.publicPrefixEmpty, true);
+    assert.equal(dryRun.inventoryEvidence.remainingLegacyObjects, 0);
+    assert.equal(dryRun.retentionVerification.verifiedPrivateRows, 0);
+    assert.equal(dryRun.retentionVerification.unverifiedRows, 1);
+    assert.equal(dryRun.unverifiedPrivateRows, 1);
+    assert.equal(dryRun.complete, false);
+
+    const execRun = await runBugScreenshotMigration({
+      client: mock.client,
+      projectUrl: PROJECT_URL,
+      execute: true,
+      logger: silentLogger,
+      receiptStore: createFileReceiptStore(receiptFile),
+    });
+    assert.equal(execRun.publicPrefixEmpty, true);
+    assert.equal(execRun.inventoryEvidence.publicPrefixEmpty, true);
+    assert.equal(execRun.retentionVerification.verifiedPrivateRows, 0);
+    assert.equal(execRun.retentionVerification.unverifiedRows, 1);
+    assert.equal(execRun.complete, false);
+  });
+});
+
+test("full interrupted, resumed, and idempotent repeat run rehearsal with real file receipt store and lockfile", async () => {
+  await withTempReceiptFile(async (receiptFile) => {
+    const lockPath = `${receiptFile}.lock`;
+    const legacyPath1 = `bug-reports/${REPORT_ID}/${UPLOAD_ID}.webp`;
+    const legacyUrl1 = `${PROJECT_URL}/storage/v1/object/public/smartmap-bucket/${legacyPath1}`;
+    const privatePath1 = `${REPORT_ID}/${UPLOAD_ID}.webp`;
+    const payload1 = Buffer.from("RIFFxxxxWEBPVP8 rehearsal-object-1");
+
+    const legacyPath2 = `bug-reports/${REPORT_ID_2}/${UPLOAD_ID_2}.webp`;
+    const legacyUrl2 = `${PROJECT_URL}/storage/v1/object/public/smartmap-bucket/${legacyPath2}`;
+    const privatePath2 = `${REPORT_ID_2}/${UPLOAD_ID_2}.webp`;
+    const payload2 = Buffer.from("RIFFxxxxWEBPVP8 rehearsal-object-2");
+
+    const mock = createMockClient(
+      [
+        { id: REPORT_ID, screenshot_url: legacyUrl1, screenshot_object_path: null },
+        { id: REPORT_ID_2, screenshot_url: legacyUrl2, screenshot_object_path: null },
+      ],
+      {
+        "smartmap-bucket": new Map([
+          [legacyPath1, payload1],
+          [legacyPath2, payload2],
+        ]),
+        "bug-report-screenshots": new Map(),
+      },
+    );
+
+    // Stage 1: Interrupted before public delete.
+    mock.setFailRemove(true);
+    const run1 = await runBugScreenshotMigration({
+      client: mock.client,
+      projectUrl: PROJECT_URL,
+      execute: true,
+      logger: silentLogger,
+      receiptStore: createFileReceiptStore(receiptFile),
+    });
+    assert.equal(run1.complete, false);
+    assert.equal(run1.migrated, 0);
+    assert.equal(run1.retry, 2);
+    assert.equal(run1.remainingLegacyObjects, 2);
+    assert.equal(mock.rows[0]?.screenshot_url, legacyUrl1);
+    assert.equal(mock.rows[1]?.screenshot_url, legacyUrl2);
+    await assert.rejects(() => access(lockPath), { code: "ENOENT" });
+
+    // Stage 2: Resumed, public delete succeeds, interrupted before clearing screenshot_url.
+    mock.setFailRemove(false);
+    mock.setFailClearUrl(true);
+    const run2 = await runBugScreenshotMigration({
+      client: mock.client,
+      projectUrl: PROJECT_URL,
+      execute: true,
+      logger: silentLogger,
+      receiptStore: createFileReceiptStore(receiptFile),
+    });
+    assert.equal(run2.complete, false);
+    assert.equal(run2.retiredSources, 2);
+    assert.equal(run2.migrated, 0);
+    assert.equal(run2.retry, 2);
+    assert.equal(run2.remainingLegacyObjects, 0);
+    assert.equal(run2.inventoryEvidence.publicPrefixEmpty, true);
+    await assert.rejects(() => access(lockPath), { code: "ENOENT" });
+
+    // Stage 3: Resumed completion clears URLs after verifying durable receipt + live private bytes.
+    mock.setFailClearUrl(false);
+    const run3 = await runBugScreenshotMigration({
+      client: mock.client,
+      projectUrl: PROJECT_URL,
+      execute: true,
+      logger: silentLogger,
+      receiptStore: createFileReceiptStore(receiptFile),
+    });
+    assert.equal(run3.complete, true);
+    assert.equal(run3.candidates, 2);
+    assert.equal(run3.migrated, 2);
+    assert.equal(run3.retiredSources, 0);
+    assert.equal(run3.inventoryEvidence.publicPrefixEmpty, true);
+    assert.equal(run3.retentionVerification.verifiedMigratedRows, 2);
+    assert.equal(run3.retentionVerification.verifiedPrivateRows, 2);
+    assert.equal(run3.retentionVerification.unverifiedRows, 0);
+    assert.equal(mock.rows[0]?.screenshot_url, null);
+    assert.equal(mock.rows[0]?.screenshot_object_path, privatePath1);
+    assert.equal(mock.rows[1]?.screenshot_url, null);
+    assert.equal(mock.rows[1]?.screenshot_object_path, privatePath2);
+    await assert.rejects(() => access(lockPath), { code: "ENOENT" });
+
+    // Stage 4: Idempotent repeat run verifies already-private rows with zero writes/deletes.
+    const eventsBeforeRepeat = mock.events.length;
+    const run4 = await runBugScreenshotMigration({
+      client: mock.client,
+      projectUrl: PROJECT_URL,
+      execute: true,
+      logger: silentLogger,
+      receiptStore: createFileReceiptStore(receiptFile),
+    });
+    const repeatEvents = mock.events.slice(eventsBeforeRepeat);
+    assert.equal(run4.complete, true);
+    assert.equal(run4.candidates, 0);
+    assert.equal(run4.migrated, 0);
+    assert.equal(run4.alreadyPrivate, 2);
+    assert.equal(run4.inventoryEvidence.publicPrefixEmpty, true);
+    assert.equal(run4.retentionVerification.verifiedPrivateRows, 2);
+    assert.equal(run4.retentionVerification.unverifiedRows, 0);
+    assert.equal(
+      repeatEvents.some((e) => e.startsWith("upload:") || e.startsWith("remove:") || e.startsWith("update:")),
+      false,
+    );
+    await assert.rejects(() => access(lockPath), { code: "ENOENT" });
+  });
 });

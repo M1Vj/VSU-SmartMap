@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import {
   CHAT_ANSWER_CACHE_BEHAVIOR_VERSION,
   computeChatAnswerCacheExpiresAt,
+  computeEventFactHash,
   computeFacilityFactHash,
   computeFacilityPromptFactHash,
   createPromptFacilitySnapshot,
@@ -33,18 +34,96 @@ test("getChatQuestionHash produces stable hashes for equivalent questions", () =
 });
 
 test("getChatQuestionHash invalidates entries when release behavior changes", () => {
-  assert.equal(CHAT_ANSWER_CACHE_BEHAVIOR_VERSION, "v5");
-  const legacyV4Hash = createHash("sha256")
-    .update("v4|release-a|where is the library")
+  assert.equal(CHAT_ANSWER_CACHE_BEHAVIOR_VERSION, "v6");
+  const legacyV5Hash = createHash("sha256")
+    .update("v5|release-a|where is the library")
     .digest("hex");
   assert.notEqual(
     getChatQuestionHash("Where is the library?", "release-a"),
-    legacyV4Hash,
+    legacyV5Hash,
   );
   assert.notEqual(
     getChatQuestionHash("Where is the library?", "release-a"),
     getChatQuestionHash("Where is the library?", "release-b")
   );
+});
+
+test("computeEventFactHash is deterministic, id/eventId normalized, and sensitive to description and every event field", () => {
+  const baseEvent = {
+    id: "ev-orientation",
+    title: "Campus Orientation",
+    description: "Bring your student ID and registration form.",
+    startTime: "2026-12-06T01:00:00.000Z",
+    endTime: "2026-12-06T03:00:00.000Z",
+    locationId: "facility-gym-1",
+    locationText: "VSU Gymnasium",
+    category: "academic",
+  };
+
+  const baseHash = computeEventFactHash(baseEvent);
+  assert.equal(baseHash.length, 64);
+
+  // Equivalent shape using eventId and surrounding whitespace produces the exact same hash
+  assert.equal(
+    computeEventFactHash({
+      eventId: baseEvent.id,
+      title: `  ${baseEvent.title}  `,
+      description: `  ${baseEvent.description}  `,
+      startTime: baseEvent.startTime,
+      endTime: baseEvent.endTime,
+      locationId: baseEvent.locationId,
+      locationText: `  ${baseEvent.locationText}  `,
+      category: baseEvent.category,
+    }),
+    baseHash,
+  );
+
+  // Null/undefined/blank optional fields normalize identically
+  assert.equal(
+    computeEventFactHash({
+      id: "ev-minimal",
+      title: "Briefing",
+      description: null,
+      startTime: "2026-12-06T01:00:00.000Z",
+      endTime: "2026-12-06T02:00:00.000Z",
+      locationId: null,
+      locationText: null,
+      category: "academic",
+    }),
+    computeEventFactHash({
+      eventId: "ev-minimal",
+      title: "Briefing",
+      description: "   ",
+      startTime: "2026-12-06T01:00:00.000Z",
+      endTime: "2026-12-06T02:00:00.000Z",
+      locationId: undefined,
+      locationText: "",
+      category: "academic",
+    }),
+  );
+
+  // Every event grounding field — including description-only edits — changes the hash
+  const mutations = [
+    { ...baseEvent, id: "ev-orientation-2" },
+    { ...baseEvent, title: "Updated Campus Orientation" },
+    { ...baseEvent, description: "Bring your student ID, pen, and medical clearance." },
+    { ...baseEvent, description: null },
+    { ...baseEvent, startTime: "2026-12-06T01:30:00.000Z" },
+    { ...baseEvent, endTime: "2026-12-06T04:00:00.000Z" },
+    { ...baseEvent, locationId: "facility-aud-2" },
+    { ...baseEvent, locationId: null },
+    { ...baseEvent, locationText: "VSU Auditorium" },
+    { ...baseEvent, locationText: null },
+    { ...baseEvent, category: "cultural" },
+  ];
+
+  for (const mutated of mutations) {
+    assert.notEqual(
+      computeEventFactHash(mutated),
+      baseHash,
+      `expected event factHash change for mutation: ${JSON.stringify(mutated)}`,
+    );
+  }
 });
 
 test("computeFacilityFactHash is deterministic, room-order invariant, and sensitive to every grounding field", () => {
@@ -413,6 +492,7 @@ test("getCachedChatAnswer queries non-expired rows, maps fields, and bypasses bo
           endTime: "2026-12-05T04:00:00.000Z",
           locationId: "fac-lib",
           category: "academic",
+          factHash: "ev-hash-1",
         },
       ],
       boarding_houses: null,
@@ -444,6 +524,7 @@ test("getCachedChatAnswer queries non-expired rows, maps fields, and bypasses bo
         endTime: "2026-12-05T04:00:00.000Z",
         locationId: "fac-lib",
         category: "academic",
+        factHash: "ev-hash-1",
       },
     ],
     boardingHouses: undefined,
@@ -509,6 +590,7 @@ test("upsertCachedChatAnswer persists facility/event fields with TTL, bypasses b
           endTime: "2026-12-04T09:30:00.000Z",
           locationId: "fac-lib",
           category: "academic",
+          factHash: "ev-hash-soon",
         },
       ],
       model: "gemini-2.5-flash",
@@ -532,6 +614,7 @@ test("upsertCachedChatAnswer persists facility/event fields with TTL, bypasses b
           endTime: "2026-12-04T09:30:00.000Z",
           locationId: "fac-lib",
           category: "academic",
+          factHash: "ev-hash-soon",
         },
       ],
       boarding_houses: null,

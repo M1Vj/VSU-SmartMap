@@ -126,11 +126,14 @@ export function SuggestionRoomDiffView({
     reviewBinding.expectedTargetUpdatedAt ?? "",
   ].join(":");
   const lastRevisionKeyRef = useRef(reviewRevisionKey);
+  const reviewGenerationRef = useRef(0);
+  const editGenerationRef = useRef(0);
   const hasLocalEditsRef = useRef(false);
 
   useEffect(() => {
     if (lastRevisionKeyRef.current === reviewRevisionKey) return;
     lastRevisionKeyRef.current = reviewRevisionKey;
+    reviewGenerationRef.current += 1;
     setEditedPayload(payload);
     setDraftPayload(payload);
     setIsEditing(false);
@@ -157,6 +160,7 @@ export function SuggestionRoomDiffView({
   const approveDisabled = disabled || missingParentFacility || missingTargetRoom;
 
   const handleOpenEdit = () => {
+    editGenerationRef.current = reviewGenerationRef.current;
     setDraftPayload({ ...editedPayload });
     setIsEditing(true);
   };
@@ -167,6 +171,7 @@ export function SuggestionRoomDiffView({
   };
 
   const handleSaveEdit = () => {
+    if (editGenerationRef.current !== reviewGenerationRef.current) return;
     hasLocalEditsRef.current = true;
     setRevisionResetNotice(null);
     setEditedPayload({ ...draftPayload });
@@ -181,8 +186,10 @@ export function SuggestionRoomDiffView({
 
   const executeApprove = () => {
     setShowApproveDialog(false);
+    const generation = reviewGenerationRef.current;
     startTransition(async () => {
       const result = await approveSuggestion(suggestion.id, editedPayload, reviewBinding);
+      if (reviewGenerationRef.current !== generation) return;
       if (result?.error) {
         setError(result.error);
         toast.error("Failed to approve room suggestion");
@@ -203,8 +210,10 @@ export function SuggestionRoomDiffView({
 
   const executeReject = () => {
     setShowRejectDialog(false);
+    const generation = reviewGenerationRef.current;
     startTransition(async () => {
       const result = await rejectSuggestion(suggestion.id, rejectionReason || undefined);
+      if (reviewGenerationRef.current !== generation) return;
       if (result?.error) {
         setError(result.error);
         toast.error("Failed to reject room suggestion");

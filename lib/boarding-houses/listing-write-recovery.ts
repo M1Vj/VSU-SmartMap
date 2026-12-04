@@ -15,9 +15,13 @@ type StorageRemovalError = {
   code?: string;
 };
 
+type PendingWriteOperationStatus = "staged" | "committed" | "aborted";
+
 type PendingWriteOperationRow = {
   operation_id: string;
   listing_id: string;
+  status: PendingWriteOperationStatus;
+  staged_paths: string[] | null;
   retired_paths: string[] | null;
   created_at: string;
 };
@@ -159,8 +163,12 @@ export async function filterSafeRetiredListingPaths({
 }
 
 /**
- * Durable recovery consumer for committed `owner_listing_write_operations`
- * whose post-commit Storage retirement did not finish inline.
+ * Durable recovery consumer for pending `owner_listing_write_operations`:
+ * - `committed`: verifies `<listingId>/` namespace & live DB references, removes
+ *   unreferenced `retired_paths`, and marks `'reconciled'`.
+ * - `staged` / `aborted`: verifies `<listingId>/` namespace & live DB references
+ *   for `staged_paths` (preserving any path that is live in DB), removes only
+ *   confirmed-unreferenced staged objects, and marks `'reconciled'`.
  */
 export async function reconcilePendingOwnerListingWriteOperations(options?: {
   client?: ServiceClient;
@@ -191,8 +199,8 @@ export async function reconcilePendingOwnerListingWriteOperations(options?: {
 
   const { data, error } = await client
     .from("owner_listing_write_operations")
-    .select("operation_id, listing_id, retired_paths, created_at")
-    .eq("status", "committed")
+    .select("operation_id, listing_id, status, staged_paths, retired_paths, created_at")
+    .in("status", ["committed", "staged", "aborted"])
     .lt("created_at", cutoffIso)
     .order("created_at", { ascending: true })
     .limit(limit);
@@ -205,10 +213,17 @@ export async function reconcilePendingOwnerListingWriteOperations(options?: {
   let quarantinedPaths = 0;
 
   for (const op of rows) {
+    const expectedStatus: PendingWriteOperationStatus =
+      op.status === "staged" || op.status === "aborted" ? op.status : "committed";
+    const candidatePaths =
+      expectedStatus === "committed"
+        ? (op.retired_paths ?? [])
+        : (op.staged_paths ?? []);
+
     const filtered = await filterSafeRetiredListingPaths({
       serviceClient: client,
       listingId: op.listing_id,
-      candidatePaths: op.retired_paths ?? [],
+      candidatePaths,
     });
     quarantinedPaths += filtered.quarantined.length;
 
@@ -241,7 +256,7 @@ export async function reconcilePendingOwnerListingWriteOperations(options?: {
         reconciled_at: nowIso,
       })
       .eq("operation_id", op.operation_id)
-      .eq("status", "committed");
+      .eq("status", expectedStatus);
 
     if (reconcileError) {
       retry += 1;

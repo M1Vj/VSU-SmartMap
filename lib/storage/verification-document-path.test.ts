@@ -153,7 +153,7 @@ test("owner upload registers durable upload fence before storage upload and reta
   );
   assert.match(
     functionSource,
-    /if \(uploadError\)[\s\S]*uploadUncertain[\s\S]*upload_state: "upload_failed"[\s\S]*\.from\("owner_verification_documents"\)[\s\S]*\.update\(updatePatch\)[\s\S]*\.eq\("id", documentId\)/,
+    /if \(uploadError\)[\s\S]*isDeterministicRejection[\s\S]*upload_state: "upload_failed"[\s\S]*\.from\("owner_verification_documents"\)[\s\S]*\.update\(updatePatch\)[\s\S]*\.eq\("id", documentId\)/,
   );
   assert.doesNotMatch(functionSource, /console\.error\([^)]*,\s*\w+Error\)/);
   assert.doesNotMatch(functionSource, /\.delete\(\)/);

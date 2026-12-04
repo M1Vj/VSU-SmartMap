@@ -17,6 +17,7 @@ import type { Event } from "@/lib/types/events";
 import type { EventMatch } from "@/lib/types/chat";
 import type { AiKnowledgeChatContext } from "@/lib/types/ai-knowledge";
 import {
+  computeEventFactHash,
   computeFacilityPromptFactHash,
   createPromptFacilitySnapshot,
   type PromptFacilitySnapshot,
@@ -123,6 +124,7 @@ export type FindLocationPromptFacts = {
   facilitySnapshots?: Record<string, PromptFacilitySnapshot>;
   events: EventMatch[];
   eventDescriptions?: Record<string, string | null>;
+  eventFactHashes?: Record<string, string>;
   hasBoardingHouseContext: boolean;
 };
 
@@ -163,6 +165,7 @@ async function buildChatPrompt(
         facilitySnapshots: {},
         events: [],
         eventDescriptions: {},
+        eventFactHashes: {},
         hasBoardingHouseContext: false,
       },
     };
@@ -250,11 +253,15 @@ async function buildChatPrompt(
   const eventDescriptions: Record<string, string | null> = Object.fromEntries(
     rawEvents.map((event) => [event.id, event.description ?? null]),
   );
+  const eventFactHashes: Record<string, string> = Object.fromEntries(
+    rawEvents.map((event) => [event.id, computeEventFactHash(event)]),
+  );
   const promptFacts: FindLocationPromptFacts = {
     facilityFactHashes,
     facilitySnapshots,
     events: promptEvents,
     eventDescriptions,
+    eventFactHashes,
     hasBoardingHouseContext: includeBoardingHouses || boardingHousesContext.length > 0,
   };
 

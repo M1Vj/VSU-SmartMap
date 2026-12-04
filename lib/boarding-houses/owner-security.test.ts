@@ -594,6 +594,10 @@ function createMockServiceClient() {
             }
             return { data: null, error: null };
           }
+          if (op === "insert") {
+            actionState.events.push("db:op:reserve");
+            return { data: null, error: null };
+          }
           return { data: null, error: null };
         }
         if (table === "owner_profiles") {

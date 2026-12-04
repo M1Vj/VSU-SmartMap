@@ -18,18 +18,63 @@ const NON_ACL_ERROR_CODES = new Set([
   "40001",
 ]);
 
-function queryCatalogRows(sql) {
+const LOCAL_LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+
+function buildLocalPgEnv(rawDatabaseUrl, apiUrl) {
+  let dbUrl;
+  try {
+    dbUrl = new URL(rawDatabaseUrl);
+  } catch {
+    throw new Error("DATABASE_URL is not a valid PostgreSQL connection URL.");
+  }
+  if (dbUrl.protocol !== "postgres:" && dbUrl.protocol !== "postgresql:") {
+    throw new Error(`Refusing non-PostgreSQL DATABASE_URL protocol: ${dbUrl.protocol}`);
+  }
+  if (!LOCAL_LOOPBACK_HOSTS.has(dbUrl.hostname)) {
+    throw new Error(`Refusing non-local DATABASE_URL host: ${dbUrl.hostname}`);
+  }
+
+  const parsedApiUrl = new URL(apiUrl);
+  if (!LOCAL_LOOPBACK_HOSTS.has(parsedApiUrl.hostname)) {
+    throw new Error(`Refusing non-local Supabase API host: ${parsedApiUrl.hostname}`);
+  }
+  if (process.env.SUPABASE_DB_PORT && dbUrl.port && dbUrl.port !== String(process.env.SUPABASE_DB_PORT)) {
+    throw new Error(
+      `Refusing DATABASE_URL port ${dbUrl.port}; expected local SUPABASE_DB_PORT ${process.env.SUPABASE_DB_PORT}.`,
+    );
+  }
+
+  const pgEnv = {
+    ...process.env,
+    PGHOST: dbUrl.hostname.replace(/^\[|\]$/g, ""),
+    PGPORT: dbUrl.port || "5432",
+    PGDATABASE: decodeURIComponent(dbUrl.pathname.replace(/^\//, "")) || "postgres",
+    PGUSER: decodeURIComponent(dbUrl.username || "postgres"),
+  };
+  if (dbUrl.password) {
+    pgEnv.PGPASSWORD = decodeURIComponent(dbUrl.password);
+  } else {
+    delete pgEnv.PGPASSWORD;
+  }
+  // Never leak DATABASE_URL into child process environment or argv.
+  delete pgEnv.DATABASE_URL;
+  return pgEnv;
+}
+
+function queryCatalogRows(sql, apiUrl) {
   if (process.env.DATABASE_URL) {
+    const pgEnv = buildLocalPgEnv(process.env.DATABASE_URL, apiUrl);
     return execFileSync(
       "psql",
-      [process.env.DATABASE_URL, "-At", "-F", "|", "-c", sql],
-      { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+      ["-v", "ON_ERROR_STOP=1", "-At", "-F", "|", "-c", sql],
+      { encoding: "utf8", env: pgEnv, stdio: ["ignore", "pipe", "pipe"] },
     )
       .trim()
       .split("\n")
       .filter(Boolean);
   }
 
+  assertLocalSupabaseUrl(apiUrl);
   const container = process.env.SUPABASE_DB_CONTAINER || "supabase_db_vsu-smartmap";
   return execFileSync(
     "docker",
@@ -37,6 +82,8 @@ function queryCatalogRows(sql) {
       "exec",
       container,
       "psql",
+      "-v",
+      "ON_ERROR_STOP=1",
       "-U",
       "postgres",
       "-d",
@@ -146,6 +193,17 @@ async function main() {
   if (!publicListing || !pendingListing) throw new Error("Run npm run dev:bootstrap before qa:rls.");
 
   console.log("RLS adversarial matrix (loopback Supabase only)\n");
+
+  // Bind API and SQL connection paths to the exact same disposable local instance.
+  const sqlPublicListingIds = queryCatalogRows(
+    "SELECT id FROM public.boarding_house_listings WHERE slug = 'green-gate-residence' LIMIT 1;",
+    url,
+  );
+  check(
+    "SQL catalog path and Supabase API path target the exact same local disposable instance",
+    sqlPublicListingIds.length === 1 && sqlPublicListingIds[0] === publicListing.id,
+    `api=${publicListing.id}, sql=${sqlPublicListingIds.join(",") || "none"}`,
+  );
 
   const { data: publicRows, error: publicError } = await anon
     .from("boarding_house_listings")
@@ -278,21 +336,54 @@ async function main() {
     assertPermissionDenied(opError, `${roleName} is denied access to owner_listing_write_operations`);
   }
 
-  // Verify catalog existence, SECURITY DEFINER / search_path, and exact effective grants.
-  const criticalRpcs = [
-    "approve_owner_application",
-    "begin_owner_verification_document_upload_atomic",
-    "confirm_owner_verification_document_atomic",
-    "cancel_pending_owner_application_atomic",
-    "claim_expired_verification_documents",
-    "update_owner_listing_atomic",
-    "moderate_boarding_house_listing",
-    "approve_map_suggestion_atomic",
+  // Verify full-signature catalog identity, zero shadow overloads, SECURITY DEFINER / search_path, and exact effective grants.
+  const criticalRpcSignatures = [
+    [
+      "approve_owner_application",
+      "approve_owner_application(p_application_id uuid, p_reviewer_id uuid, p_reviewer_note text)",
+    ],
+    [
+      "begin_owner_verification_document_upload_atomic",
+      "begin_owner_verification_document_upload_atomic(p_application_id uuid, p_user_id uuid, p_document_id uuid, p_storage_path text, p_original_filename text, p_mime_type text, p_size_bytes bigint, p_delete_after timestamp with time zone)",
+    ],
+    [
+      "confirm_owner_verification_document_atomic",
+      "confirm_owner_verification_document_atomic(p_application_id uuid, p_user_id uuid, p_document_id uuid)",
+    ],
+    [
+      "cancel_pending_owner_application_atomic",
+      "cancel_pending_owner_application_atomic(p_application_id uuid, p_user_id uuid, p_reason text)",
+    ],
+    [
+      "claim_expired_verification_documents",
+      "claim_expired_verification_documents(p_now timestamp with time zone, p_limit integer, p_lease_seconds integer)",
+    ],
+    [
+      "record_verification_document_absence_check",
+      "record_verification_document_absence_check(p_document_id uuid, p_claim_token uuid, p_now timestamp with time zone, p_recheck_delay interval)",
+    ],
+    [
+      "complete_verification_document_deletion",
+      "complete_verification_document_deletion(p_document_id uuid, p_claim_token uuid, p_object_confirmed_removed boolean, p_now timestamp with time zone)",
+    ],
+    [
+      "update_owner_listing_atomic",
+      "update_owner_listing_atomic(p_listing_id uuid, p_owner_id uuid, p_actor_id uuid, p_expected_status text, p_expected_updated_at timestamp with time zone, p_requires_review boolean, p_listing_patch jsonb, p_offerings jsonb, p_photos jsonb, p_moderation_event_type text, p_operation_id uuid, p_staged_paths text[], p_retired_paths text[])",
+    ],
+    [
+      "moderate_boarding_house_listing",
+      "moderate_boarding_house_listing(p_listing_id uuid, p_action text, p_actor_id uuid, p_note text, p_expected_updated_at timestamp with time zone)",
+    ],
+    [
+      "approve_map_suggestion_atomic",
+      "approve_map_suggestion_atomic(p_suggestion_id uuid, p_reviewer_id uuid, p_facility_payload jsonb, p_room_payload jsonb, p_target_room_id uuid, p_expected_suggestion_type suggestion_type, p_expected_suggestion_revision timestamp with time zone, p_expected_parent_facility_id uuid, p_expected_target_updated_at timestamp with time zone)",
+    ],
   ];
-  const rpcSqlList = criticalRpcs.map((name) => `'${name}'`).join(", ");
+  const rpcSqlList = criticalRpcSignatures.map(([name]) => `'${name}'`).join(", ");
   const catalogEntries = queryCatalogRows(`
     SELECT
       p.proname,
+      p.proname || '(' || pg_catalog.replace(pg_catalog.pg_get_function_identity_arguments(p.oid), 'public.', '') || ')',
       p.prosecdef,
       p.proconfig = ARRAY['search_path=""'],
       pg_catalog.has_function_privilege('public', p.oid, 'EXECUTE'),
@@ -303,23 +394,30 @@ async function main() {
     JOIN pg_catalog.pg_namespace AS n ON n.oid = p.pronamespace
     WHERE n.nspname = 'public'
       AND p.proname IN (${rpcSqlList})
-    ORDER BY p.proname;
-  `);
-  const catalogByName = new Map(
-    catalogEntries.map((row) => [row.split("|")[0], row]),
-  );
-  for (const rpcName of criticalRpcs) {
-    const entry = catalogByName.get(rpcName);
+    ORDER BY p.proname, p.oid;
+  `, url);
+  const catalogBySignature = new Map();
+  const overloadCountsByName = new Map();
+  for (const row of catalogEntries) {
+    const [proname, fullSignature] = row.split("|");
+    catalogBySignature.set(fullSignature, row);
+    overloadCountsByName.set(proname, (overloadCountsByName.get(proname) ?? 0) + 1);
+  }
+  for (const [rpcName, expectedSignature] of criticalRpcSignatures) {
+    const overloadCount = overloadCountsByName.get(rpcName) ?? 0;
+    const entry = catalogBySignature.get(expectedSignature);
     check(
-      `catalog grants for ${rpcName} are SECURITY DEFINER, empty search_path, service_role-only`,
-      entry === `${rpcName}|t|t|f|f|f|t`,
-      entry ?? "missing from pg_proc",
+      `catalog full signature for ${rpcName} has zero shadow overloads and is SECURITY DEFINER, empty search_path, service_role-only`,
+      overloadCount === 1 && entry === `${rpcName}|${expectedSignature}|t|t|f|f|f|t`,
+      `overloads=${overloadCount}, entry=${entry ?? "missing expected signature"}`,
     );
   }
 
+  const expectedHelperSignature =
+    "is_valid_owner_verification_document_binding(p_bucket text, p_path text, p_user_id uuid, p_application_id uuid)";
   const helperCatalog = queryCatalogRows(`
     SELECT
-      p.proname,
+      p.proname || '(' || pg_catalog.replace(pg_catalog.pg_get_function_identity_arguments(p.oid), 'public.', '') || ')',
       p.provolatile,
       p.proconfig = ARRAY['search_path=""'],
       pg_catalog.has_function_privilege('public', p.oid, 'EXECUTE'),
@@ -330,11 +428,11 @@ async function main() {
     JOIN pg_catalog.pg_namespace AS n ON n.oid = p.pronamespace
     WHERE n.nspname = 'public'
       AND p.proname = 'is_valid_owner_verification_document_binding';
-  `);
+  `, url);
   check(
-    "is_valid_owner_verification_document_binding exists, is IMMUTABLE with empty search_path, and is service_role-only",
+    "is_valid_owner_verification_document_binding exact signature has zero shadow overloads, is IMMUTABLE with empty search_path, and is service_role-only",
     helperCatalog.length === 1
-      && helperCatalog[0] === "is_valid_owner_verification_document_binding|i|t|f|f|f|t",
+      && helperCatalog[0] === `${expectedHelperSignature}|i|t|f|f|f|t`,
     helperCatalog.join("; ") || "missing from pg_proc",
   );
 
@@ -369,6 +467,23 @@ async function main() {
     [
       "claim_expired_verification_documents",
       { p_now: "2026-01-01T00:00:00Z", p_limit: 1, p_lease_seconds: 900 },
+    ],
+    [
+      "record_verification_document_absence_check",
+      {
+        p_document_id: ZERO_UUID,
+        p_claim_token: ZERO_UUID,
+        p_now: "2026-01-01T00:00:00Z",
+      },
+    ],
+    [
+      "complete_verification_document_deletion",
+      {
+        p_document_id: ZERO_UUID,
+        p_claim_token: ZERO_UUID,
+        p_object_confirmed_removed: false,
+        p_now: "2026-01-01T00:00:00Z",
+      },
     ],
     [
       "update_owner_listing_atomic",
@@ -680,6 +795,22 @@ async function main() {
       createdListingIds.push(disposableListing.id);
 
       const operationId = randomUUID();
+      const preReserve = await service
+        .from("owner_listing_write_operations")
+        .insert({
+          operation_id: operationId,
+          listing_id: disposableListing.id,
+          actor_id: approveUserId,
+          status: "staged",
+          staged_paths: [],
+          retired_paths: [],
+        });
+      check(
+        "positive flow: pre-upload listing reservation inserts staged operation row",
+        !preReserve.error,
+        preReserve.error?.message,
+      );
+
       const updateResult = await service.rpc("update_owner_listing_atomic", {
         p_listing_id: disposableListing.id,
         p_owner_id: approvedOwnerProfile.id,
