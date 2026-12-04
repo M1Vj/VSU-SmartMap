@@ -261,8 +261,8 @@ export function isRetryableSupabaseError(error) {
   const record = /** @type {Record<string, unknown>} */ (error);
   const status = getNumericStatus(record);
 
-  if (status !== null && ((status >= 300 && status < 500) || status === 500)) {
-    return false;
+  if (status !== null && status > 0) {
+    return RETRYABLE_HTTP_STATUSES.has(status);
   }
 
   if (record.name === "AuthRetryableFetchError") {
@@ -455,7 +455,8 @@ async function readBoundedResponseText(response, maxBytes = MAX_HEALTH_ERROR_BOD
         text += decoder.decode();
       }
     } catch {
-      return { text: text.trim(), truncated };
+      text += decoder.decode();
+      return { text: text.trim(), truncated: true };
     } finally {
       await reader.cancel().catch(() => {});
     }

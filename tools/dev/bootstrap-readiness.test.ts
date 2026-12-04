@@ -75,7 +75,7 @@ test("isRetryableSupabaseError rejects permanent 4xx, constraint, and non-object
   assert.equal(isRetryableSupabaseError(undefined), false);
   assert.equal(isRetryableSupabaseError("fetch failed"), false);
 
-  for (const status of [301, 302, 400, 401, 403, 404, 422, 500]) {
+  for (const status of [301, 302, 400, 401, 403, 404, 422, 500, 501, 505]) {
     assert.equal(
       isRetryableSupabaseError(makeError("{}", { status })),
       false,
@@ -800,22 +800,32 @@ test("waitForSupabaseAuthReady fails fast on 3xx, 401, 403, and 500, and redacts
 });
 
 test("waitForSupabaseAuthReady preserves persistent 502 {} diagnostic without 1ms timeout cliff on async fetches", async () => {
-  for (const maxElapsedMs of [120, 125]) {
+  const cases = [
+    { maxElapsedMs: 2_000, expectedCalls: 4 },
+    { maxElapsedMs: 1_025, expectedCalls: 2 },
+  ];
+
+  for (const { maxElapsedMs, expectedCalls } of cases) {
+    let virtualNow = 0;
     let calls = 0;
-    let sawTinyTimeoutAbort = false;
-    const startedAt = Date.now();
+    let sawTimeoutAbort = false;
 
     await assert.rejects(
       () =>
         waitForSupabaseAuthReady("http://127.0.0.1:57321", {
           maxElapsedMs,
-          delayMs: 50,
+          delayMs: 500,
           backoffFactor: 1,
           requestTimeoutMs: 5_000,
+          now: () => virtualNow,
+          sleep: async (ms) => {
+            virtualNow += ms;
+          },
           fetchImpl: ((_url: string | URL | Request, init?: RequestInit) => {
             calls += 1;
             return new Promise<Response>((resolve, reject) => {
               const responseTimer = setTimeout(() => {
+                virtualNow += 10;
                 resolve({
                   ok: false,
                   status: 502,
@@ -826,7 +836,7 @@ test("waitForSupabaseAuthReady preserves persistent 502 {} diagnostic without 1m
               }, 10);
               init?.signal?.addEventListener("abort", () => {
                 clearTimeout(responseTimer);
-                sawTinyTimeoutAbort = true;
+                sawTimeoutAbort = true;
                 reject(new DOMException("Aborted", "AbortError"));
               });
             });
@@ -841,16 +851,16 @@ test("waitForSupabaseAuthReady preserves persistent 502 {} diagnostic without 1m
       },
     );
 
-    const elapsedMs = Date.now() - startedAt;
-    assert.equal(sawTinyTimeoutAbort, false, "must not abort final probe with a 1ms timeout cliff");
-    assert.ok(calls >= 2, `expected retries before budget exhaustion (got ${calls})`);
-    assert.ok(elapsedMs < maxElapsedMs + 250, `expected bounded completion, got ${elapsedMs}ms`);
+    assert.equal(sawTimeoutAbort, false, "must not abort final probe with a tiny timeout cliff");
+    assert.equal(calls, expectedCalls);
+    assert.ok(virtualNow <= maxElapsedMs, `expected virtual elapsed ${virtualNow}ms <= ${maxElapsedMs}ms`);
   }
 });
 
-test("waitForSupabaseAuthReady redacts secrets across stream truncation boundaries and preserves 401 when body read times out", async () => {
+test("waitForSupabaseAuthReady redacts secrets across stream truncation and mid-stream abort boundaries", async () => {
   const jwt =
     "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJyb2xlIjoic2VydmljZV9yb2xlIiwiZW1haWwiOiJhZG1pbkBleGFtcGxlLmNvbSJ9.signature12345";
+  const opaqueApiKey = "opaque_custom_stream_key_998877";
   const prefix = `Authorization: Bearer ${"x".repeat(8120)} `;
   const streamPayload = `${prefix}${jwt}`;
   const encoded = new TextEncoder().encode(streamPayload);
@@ -888,6 +898,64 @@ test("waitForSupabaseAuthReady redacts secrets across stream truncation boundari
     "truncated JWT payload must not leak across 8KiB stream cap",
   );
   assert.match(caughtTruncated.message, /\[REDACTED_JWT\]/);
+
+  const midStreamPartials = [
+    {
+      label: "partial JWT",
+      chunk: `Denied: ${jwt.slice(0, 62)}`,
+      forbidden: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+    },
+    {
+      label: "partial sb_secret",
+      chunk: "Denied: sb_secret_1234",
+      forbidden: "sb_secret_1234",
+    },
+    {
+      label: "partial opaque apiKey",
+      chunk: `Denied: ${opaqueApiKey.slice(0, 16)}`,
+      forbidden: opaqueApiKey.slice(0, 16),
+    },
+  ];
+
+  for (const { label, chunk, forbidden } of midStreamPartials) {
+    let abortCalls = 0;
+    let caughtAbort: unknown;
+    try {
+      await waitForSupabaseAuthReady("http://127.0.0.1:57321", {
+        apiKey: opaqueApiKey,
+        requestTimeoutMs: 25,
+        fetchImpl: (async (_url: string | URL | Request, init?: RequestInit) => {
+          abortCalls += 1;
+          return new Response(
+            new ReadableStream({
+              start(controller) {
+                controller.enqueue(new TextEncoder().encode(chunk));
+                init?.signal?.addEventListener("abort", () => {
+                  controller.error(new DOMException("Aborted", "AbortError"));
+                });
+              },
+            }),
+            { status: 401 },
+          );
+        }) as typeof fetch,
+        sleep: async () => {
+          throw new Error(`must not retry 401 on mid-stream abort (${label})`);
+        },
+      });
+    } catch (error) {
+      caughtAbort = error;
+    }
+
+    assert.equal(abortCalls, 1, `expected fail-fast single attempt for ${label}`);
+    assert.ok(caughtAbort instanceof Error);
+    assert.equal(caughtAbort.name, "AuthHealthCheckError");
+    assert.equal((caughtAbort as Error & { status?: number }).status, 401);
+    assert.equal(
+      caughtAbort.message.includes(forbidden),
+      false,
+      `mid-stream abort must redact ${label} (got: ${caughtAbort.message})`,
+    );
+  }
 
   let slowBodyCalls = 0;
   await assert.rejects(
