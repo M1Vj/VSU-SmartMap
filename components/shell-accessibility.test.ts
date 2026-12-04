@@ -3,9 +3,11 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import sitemap from "@/app/sitemap";
 import robots from "@/app/robots";
+import { metadata as geoDebugMetadata } from "@/app/geo-debug/layout";
+import nextConfig from "@/next.config";
 import { isAdminNavItemActive } from "@/components/admin/admin-sidebar";
 
-test("sitemap includes /boarding-houses and /schedule", () => {
+test("sitemap includes /boarding-houses and /schedule and omits /geo-debug", () => {
   const urls = sitemap().map((entry) => new URL(entry.url).pathname);
   assert.ok(urls.includes("/"));
   assert.ok(urls.includes("/schedule"));
@@ -14,22 +16,54 @@ test("sitemap includes /boarding-houses and /schedule", () => {
   assert.ok(urls.includes("/events"));
   assert.ok(urls.includes("/chat"));
   assert.ok(urls.includes("/info"));
+  assert.equal(
+    urls.some((pathname) => pathname === "/geo-debug" || pathname.startsWith("/geo-debug/")),
+    false,
+  );
 });
 
-test("robots disallows /admin/, /owner/, /api/, /offline, and /geo-debug", () => {
+test("robots disallows /admin/, /owner/, /api/, and /offline while allowing /geo-debug to be crawled for noindex", async () => {
   const result = robots();
   const rules = Array.isArray(result.rules) ? result.rules[0] : result.rules;
+  const allowed = Array.isArray(rules?.allow)
+    ? rules.allow
+    : rules?.allow
+      ? [rules.allow]
+      : [];
   const disallowed = Array.isArray(rules?.disallow)
     ? rules.disallow
     : rules?.disallow
       ? [rules.disallow]
       : [];
 
+  assert.equal(rules?.userAgent, "*");
+  assert.ok(allowed.includes("/"));
   assert.ok(disallowed.includes("/admin/"));
   assert.ok(disallowed.includes("/owner/"));
   assert.ok(disallowed.includes("/api/"));
   assert.ok(disallowed.includes("/offline"));
-  assert.ok(disallowed.includes("/geo-debug"));
+  assert.equal(
+    disallowed.some((entry) => entry === "/geo-debug" || entry.startsWith("/geo-debug/")),
+    false,
+  );
+  assert.match(String(result.sitemap ?? ""), /\/sitemap\.xml$/);
+
+  assert.deepEqual(geoDebugMetadata.robots, {
+    index: false,
+    follow: false,
+  });
+
+  const configuredHeaders = await nextConfig.headers?.();
+  const geoDebugHeaderRule = configuredHeaders?.find(
+    (entry) => entry.source === "/geo-debug/:path*",
+  );
+  assert.ok(geoDebugHeaderRule, "expected X-Robots-Tag header rule for /geo-debug/:path*");
+  assert.deepEqual(geoDebugHeaderRule.headers, [
+    {
+      key: "X-Robots-Tag",
+      value: "noindex, nofollow",
+    },
+  ]);
 });
 
 test("root layout configures media-query themeColor, interactiveWidget, gated SpeedInsights, and no global canonical", () => {
