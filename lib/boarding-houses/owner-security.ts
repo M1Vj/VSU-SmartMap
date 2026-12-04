@@ -29,6 +29,26 @@ export function isValidKeptOfferingImagePath(
 }
 
 /**
+ * Validates that a listing photo or room-offering photo path strictly resides
+ * inside `<listingId>/` (or `<listingId>/rooms/`) with a safe image filename,
+ * rejecting path traversal, backslashes, URL-encoding tricks, and cross-listing paths.
+ */
+export function isValidListingPhotoNamespacePath(
+  path: string | null | undefined,
+  listingId: string,
+): path is string {
+  if (!path || !isUuid(listingId)) return false;
+  if (path.includes("..") || path.includes("\\") || path.includes("%")) {
+    return false;
+  }
+  const pattern = new RegExp(
+    `^${listingId}/(?:rooms/)?[a-z0-9._-]+\\.(?:webp|png|jpe?g)$`,
+    "i",
+  );
+  return pattern.test(path);
+}
+
+/**
  * Verifies the `%PDF-` magic header bytes (0x25 0x50 0x44 0x46 0x2D) rather than
  * trusting the client-supplied MIME type.
  */

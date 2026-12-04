@@ -18,6 +18,7 @@ let rpcCalls: Array<{ name: string; args: Record<string, unknown> }> = [];
 let committedCount = 0;
 let deletedImages: Array<{ path: string; useServiceRole: boolean | undefined }> = [];
 let revalidatedFacilitiesCache = 0;
+let lastUpdatePatch: Record<string, unknown> | null = null;
 
 function makeServiceClient() {
   return {
@@ -73,6 +74,7 @@ function makeServiceClient() {
                     return { data: null, error: null };
                   }
                   callOrder.push(`claim:${String(patch.status)}`);
+                  lastUpdatePatch = { ...patch };
                   suggestionStore.set(id, {
                     ...existing,
                     status: patch.status as Suggestion["status"],
@@ -198,6 +200,7 @@ test.beforeEach(() => {
   committedCount = 0;
   deletedImages = [];
   revalidatedFacilitiesCache = 0;
+  lastUpdatePatch = null;
 });
 
 const DEFAULT_REVISION = "2026-01-01T00:00:00Z";
@@ -398,8 +401,9 @@ test("approveSuggestion EDIT_FACILITY persists image_url: null and deletes old i
   assert.ok(rpcIdx >= 0 && deleteIdx > rpcIdx);
 });
 
-test("approveSuggestion ADD_ROOM passes normalized room payload and parent facility binding to approve_map_suggestion_atomic", async () => {
+test("approveSuggestion ADD_ROOM passes normalized room payload and mandatory parent facility revision binding to approve_map_suggestion_atomic", async () => {
   const { approveSuggestion } = await actions;
+  facilitiesById.set(FACILITY_ID, makeFacility());
   suggestionStore.set(SUGGESTION_ID, {
     id: SUGGESTION_ID,
     type: "ADD_ROOM",
@@ -433,7 +437,7 @@ test("approveSuggestion ADD_ROOM passes normalized room payload and parent facil
   assert.equal(suggestionStore.get(SUGGESTION_ID)?.status, "APPROVED");
 });
 
-test("rejectSuggestion cleans up uploaded image for ADD_ROOM after claiming REJECTED", async () => {
+test("rejectSuggestion cleans up uploaded image for ADD_ROOM after claiming REJECTED and persists reviewer audit metadata", async () => {
   const { rejectSuggestion } = await actions;
   const uploadedUrl = "https://example.supabase.co/storage/v1/object/public/smartmap-bucket/suggestion-images/add-room.webp";
   suggestionStore.set(SUGGESTION_ID, {
@@ -454,6 +458,8 @@ test("rejectSuggestion cleans up uploaded image for ADD_ROOM after claiming REJE
   const result = await rejectSuggestion(SUGGESTION_ID, "Duplicate room");
   assert.deepEqual(result, { data: true });
   assert.equal(suggestionStore.get(SUGGESTION_ID)?.status, "REJECTED");
+  assert.equal(lastUpdatePatch?.reviewed_by, "admin-1");
+  assert.ok(typeof lastUpdatePatch?.reviewed_at === "string" && lastUpdatePatch.reviewed_at.length > 0);
   assert.deepEqual(deletedImages, [{ path: uploadedUrl, useServiceRole: true }]);
   assert.ok(callOrder.indexOf("claim:REJECTED") < callOrder.indexOf(`deleteImage:${uploadedUrl}`));
 });
@@ -573,7 +579,7 @@ test("approveSuggestion enforces mandatory separate reviewBinding, rejects smugg
   assert.match(staleFacilityTarget.error ?? "", /changed while your review was open.*reload/i);
   assert.equal(rpcCalls.length, 0);
 
-  // 4. ADD_ROOM: spoofed facilityId or mismatched parent binding rejected.
+  // 4. ADD_ROOM: missing parent revision, stale parent revision, or spoofed facilityId rejected.
   const addRoomId = "55555555-5555-4555-8555-555555555555";
   suggestionStore.set(addRoomId, {
     id: addRoomId,
@@ -585,6 +591,32 @@ test("approveSuggestion enforces mandatory separate reviewBinding, rejects smugg
     createdAt: DEFAULT_REVISION,
     updatedAt: DEFAULT_REVISION,
   });
+  const missingAddRoomParentRev = await approveSuggestion(
+    addRoomId,
+    { roomCode: "ICT 401", facilityId: FACILITY_ID },
+    {
+      expectedSuggestionType: "ADD_ROOM",
+      expectedSuggestionRevision: DEFAULT_REVISION,
+      expectedParentFacilityId: FACILITY_ID,
+      expectedTargetUpdatedAt: null,
+    },
+  );
+  assert.match(missingAddRoomParentRev.error ?? "", /missing review binding.*reload/i);
+  assert.equal(rpcCalls.length, 0);
+
+  const staleAddRoomParent = await approveSuggestion(
+    addRoomId,
+    { roomCode: "ICT 401", facilityId: FACILITY_ID },
+    {
+      expectedSuggestionType: "ADD_ROOM",
+      expectedSuggestionRevision: DEFAULT_REVISION,
+      expectedParentFacilityId: FACILITY_ID,
+      expectedTargetUpdatedAt: STALE_REVISION,
+    },
+  );
+  assert.match(staleAddRoomParent.error ?? "", /changed while your review was open.*reload/i);
+  assert.equal(rpcCalls.length, 0);
+
   const spoofedAddRoom = await approveSuggestion(
     addRoomId,
     { roomCode: "ICT 401", facilityId: OTHER_FACILITY_ID },
@@ -592,6 +624,7 @@ test("approveSuggestion enforces mandatory separate reviewBinding, rejects smugg
       expectedSuggestionType: "ADD_ROOM",
       expectedSuggestionRevision: DEFAULT_REVISION,
       expectedParentFacilityId: FACILITY_ID,
+      expectedTargetUpdatedAt: DEFAULT_REVISION,
     },
   );
   assert.match(spoofedAddRoom.error ?? "", /changed while your review was open.*reload/i);
@@ -639,7 +672,23 @@ test("approveSuggestion enforces mandatory separate reviewBinding, rejects smugg
   assert.match(missingRoomRevision.error ?? "", /missing review binding.*reload/i);
   assert.equal(rpcCalls.length, 0);
 
-  // Concurrent DB modification caught inside SQL FOR UPDATE transaction maps to reload guidance.
+  // Concurrent DB modification or stored room pointer mismatch caught inside SQL FOR UPDATE maps to reload guidance.
+  rpcError = { code: "40001", message: "target_room_mismatch" };
+  const sqlRoomMismatch = await approveSuggestion(
+    editRoomId,
+    { roomCode: "ICT 101" },
+    {
+      expectedSuggestionType: "EDIT_ROOM",
+      expectedSuggestionRevision: DEFAULT_REVISION,
+      expectedParentFacilityId: FACILITY_ID,
+      expectedRoomId: ROOM_ID,
+      expectedTargetUpdatedAt: DEFAULT_REVISION,
+    },
+  );
+  assert.match(sqlRoomMismatch.error ?? "", /changed while your review was open.*reload/i);
+  assert.equal(rpcCalls.length, 1);
+
+  rpcCalls = [];
   rpcError = { code: "40001", message: "target_modified_since_review" };
   const sqlConflict = await approveSuggestion(
     editRoomId,

@@ -6,8 +6,11 @@ import {
   CHAT_ANSWER_CACHE_BEHAVIOR_VERSION,
   computeChatAnswerCacheExpiresAt,
   computeFacilityFactHash,
+  computeFacilityPromptFactHash,
+  createPromptFacilitySnapshot,
   getCachedChatAnswer,
   getChatQuestionHash,
+  hasFacilityPromptDrift,
   isChatAnswerCacheEligible,
   normalizeChatQuestion,
   shouldBypassAnswerCacheForPayload,
@@ -30,13 +33,13 @@ test("getChatQuestionHash produces stable hashes for equivalent questions", () =
 });
 
 test("getChatQuestionHash invalidates entries when release behavior changes", () => {
-  assert.equal(CHAT_ANSWER_CACHE_BEHAVIOR_VERSION, "v4");
-  const legacyV3Hash = createHash("sha256")
-    .update("v3|release-a|where is the library")
+  assert.equal(CHAT_ANSWER_CACHE_BEHAVIOR_VERSION, "v5");
+  const legacyV4Hash = createHash("sha256")
+    .update("v4|release-a|where is the library")
     .digest("hex");
   assert.notEqual(
     getChatQuestionHash("Where is the library?", "release-a"),
-    legacyV3Hash,
+    legacyV4Hash,
   );
   assert.notEqual(
     getChatQuestionHash("Where is the library?", "release-a"),
@@ -120,14 +123,101 @@ test("computeFacilityFactHash is deterministic, room-order invariant, and sensit
   }
 });
 
-test("shouldBypassAnswerCacheForPayload returns true only when boardingHouses is non-empty", () => {
+test("computeFacilityPromptFactHash and hasFacilityPromptDrift match production query shapes and detect mid-turn edits", () => {
+  const promptContextShape = {
+    id: "fac-lib",
+    code: " LIB ",
+    name: "Main Library",
+    category: "library",
+    description: "Central campus library near the Upper Oval.",
+    rooms: [{ roomCode: "LIB-101", name: "Reading Hall" }],
+  };
+  const hydratedByIdsShape = {
+    id: "fac-lib",
+    code: "LIB",
+    name: "Main Library",
+    slug: "main-library",
+    category: "library",
+    description: "Central campus library near the Upper Oval.",
+    coordinates: { lat: 10.745, lng: 124.795 },
+    phone: "+63-53-565-0600",
+    updatedAt: "2026-12-01T08:00:00.000Z",
+  };
+
+  assert.equal(
+    computeFacilityPromptFactHash(promptContextShape),
+    computeFacilityPromptFactHash(hydratedByIdsShape),
+  );
+  const promptSnapshot = createPromptFacilitySnapshot(promptContextShape);
+  assert.equal(hasFacilityPromptDrift(promptSnapshot, hydratedByIdsShape), false);
+
+  for (const mutated of [
+    { ...hydratedByIdsShape, code: "MLIB" },
+    { ...hydratedByIdsShape, name: "University Main Library" },
+    { ...hydratedByIdsShape, category: "academic" },
+    { ...hydratedByIdsShape, description: "Relocated to temporary annex." },
+  ]) {
+    assert.notEqual(
+      computeFacilityPromptFactHash(mutated),
+      computeFacilityPromptFactHash(promptContextShape),
+    );
+    assert.equal(hasFacilityPromptDrift(promptSnapshot, mutated), true);
+  }
+
+  // When prompt snapshot carries full fields (e.g. full-fixture mocks), edits to extra fields also drift
+  const fullPromptFacility = {
+    ...hydratedByIdsShape,
+    rooms: [{ roomCode: "LIB-101", name: "Reading Hall", floor: 1 }],
+  };
+  const fullSnapshot = createPromptFacilitySnapshot(fullPromptFacility);
+  assert.equal(hasFacilityPromptDrift(fullSnapshot, fullPromptFacility), false);
+  assert.equal(
+    hasFacilityPromptDrift(fullSnapshot, { ...fullPromptFacility, phone: "+63-53-565-9999" }),
+    true,
+  );
+  assert.equal(
+    hasFacilityPromptDrift(fullSnapshot, { ...fullPromptFacility, updatedAt: "2026-12-04T09:00:00.000Z" }),
+    true,
+  );
+  assert.equal(
+    hasFacilityPromptDrift(fullSnapshot, {
+      ...fullPromptFacility,
+      rooms: [{ roomCode: "LIB-101", name: "Main Reading Hall", floor: 1 }],
+    }),
+    true,
+  );
+});
+
+test("shouldBypassAnswerCacheForPayload returns true for boardingHouses, boarding retrievedRecordIds, or hasBoardingHouseContext", () => {
   assert.equal(shouldBypassAnswerCacheForPayload({}), false);
   assert.equal(shouldBypassAnswerCacheForPayload({ boardingHouses: undefined }), false);
   assert.equal(shouldBypassAnswerCacheForPayload({ boardingHouses: null }), false);
   assert.equal(shouldBypassAnswerCacheForPayload({ boardingHouses: [] }), false);
   assert.equal(
     shouldBypassAnswerCacheForPayload({
+      retrievedRecordIds: ["facility:fac-1", "event:ev-1"],
+      hasBoardingHouseContext: false,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldBypassAnswerCacheForPayload({
       boardingHouses: [{ listingId: "bh-1", name: "Green Gate Residence" }],
+    }),
+    true,
+  );
+  assert.equal(
+    shouldBypassAnswerCacheForPayload({
+      boardingHouses: [],
+      retrievedRecordIds: ["facility:fac-1", "boarding:bh-1"],
+    }),
+    true,
+  );
+  assert.equal(
+    shouldBypassAnswerCacheForPayload({
+      boardingHouses: [],
+      retrievedRecordIds: [],
+      hasBoardingHouseContext: true,
     }),
     true,
   );

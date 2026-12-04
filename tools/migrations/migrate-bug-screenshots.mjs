@@ -54,16 +54,46 @@ function hasUnsafePathSegments(objectPath) {
   return segments.some((segment) => segment === "" || segment === "." || segment === "..");
 }
 
+export function normalizeProjectOrigin(projectUrl) {
+  if (typeof projectUrl !== "string" || !projectUrl.trim()) {
+    throw new Error("Invalid Supabase project URL.");
+  }
+  let parsed;
+  try {
+    parsed = new URL(projectUrl);
+  } catch {
+    throw new Error("Invalid Supabase project URL.");
+  }
+  const isHttps = parsed.protocol === "https:";
+  const isLocalHttp =
+    parsed.protocol === "http:" &&
+    (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost");
+  if (!isHttps && !isLocalHttp) {
+    throw new Error("Invalid Supabase project URL.");
+  }
+  return parsed.origin;
+}
+
+function isValidProjectOrigin(origin) {
+  if (typeof origin !== "string" || !origin) return false;
+  try {
+    return normalizeProjectOrigin(origin) === origin;
+  } catch {
+    return false;
+  }
+}
+
 function sourceKey(bucket, objectPath) {
   return `${bucket}:${objectPath}`;
 }
 
-function receiptKey({ reportId, sourceBucket, sourcePath, destinationPath }) {
-  return `${reportId.toLowerCase()}\0${sourceBucket}\0${sourcePath}\0${destinationPath.toLowerCase()}`;
+function receiptKey({ projectOrigin, reportId, sourceBucket, sourcePath, destinationPath }) {
+  return `${projectOrigin}\0${reportId.toLowerCase()}\0${sourceBucket}\0${sourcePath}\0${destinationPath.toLowerCase()}`;
 }
 
 function normalizeReceipt(entry) {
-  return {
+  const normalized = {
+    projectOrigin: normalizeProjectOrigin(entry.projectOrigin),
     reportId: entry.reportId.toLowerCase(),
     sourceBucket: entry.sourceBucket,
     sourcePath: entry.sourcePath,
@@ -72,10 +102,21 @@ function normalizeReceipt(entry) {
     byteLength: entry.byteLength,
     verifiedAt: entry.verifiedAt,
   };
+  if (typeof entry.retiredAt === "string") {
+    normalized.retiredAt = entry.retiredAt;
+  }
+  return normalized;
 }
 
-export function isValidReceipt(entry) {
+export function isValidReceipt(entry, expectedProjectOrigin) {
   if (!entry || typeof entry !== "object" || Array.isArray(entry)) return false;
+  if (!isValidProjectOrigin(entry.projectOrigin)) return false;
+  if (
+    expectedProjectOrigin !== undefined &&
+    entry.projectOrigin !== expectedProjectOrigin
+  ) {
+    return false;
+  }
   if (typeof entry.reportId !== "string" || !UUID_PATTERN.test(entry.reportId)) return false;
   if (entry.sourceBucket !== LEGACY_BUCKET && entry.sourceBucket !== PRIVATE_BUCKET) return false;
   if (typeof entry.sourcePath !== "string" || hasUnsafePathSegments(entry.sourcePath)) return false;
@@ -99,18 +140,26 @@ export function isValidReceipt(entry) {
   if (typeof entry.verifiedAt !== "string" || Number.isNaN(Date.parse(entry.verifiedAt))) {
     return false;
   }
+  if (
+    entry.retiredAt !== undefined &&
+    (typeof entry.retiredAt !== "string" || Number.isNaN(Date.parse(entry.retiredAt)))
+  ) {
+    return false;
+  }
   return true;
 }
 
-export function createMemoryReceiptStore(initialReceipts = []) {
+export function createMemoryReceiptStore(initialReceipts = [], options = {}) {
   const byKey = new Map();
   const bySource = new Map();
+  const seenOrigins = new Set();
 
   function indexReceipt(entry) {
     if (!isValidReceipt(entry)) {
       throw new Error("Invalid verified-copy receipt.");
     }
     const normalized = normalizeReceipt(entry);
+    seenOrigins.add(normalized.projectOrigin);
     const key = receiptKey(normalized);
     byKey.set(key, normalized);
     const sKey = sourceKey(normalized.sourceBucket, normalized.sourcePath);
@@ -127,18 +176,45 @@ export function createMemoryReceiptStore(initialReceipts = []) {
   }
 
   return {
+    durable: Boolean(options?.durable),
+    async assertProjectOrigin(projectOrigin) {
+      const normalizedOrigin = normalizeProjectOrigin(projectOrigin);
+      for (const origin of seenOrigins) {
+        if (origin !== normalizedOrigin) {
+          throw new Error(
+            "Receipt store contains entries bound to a different Supabase project origin.",
+          );
+        }
+      }
+    },
     async get(query) {
-      if (!query || typeof query.reportId !== "string") return null;
+      if (
+        !query ||
+        typeof query.projectOrigin !== "string" ||
+        typeof query.reportId !== "string"
+      ) {
+        return null;
+      }
       const found = byKey.get(receiptKey(query));
-      return found ? { ...found } : null;
+      if (!found || found.projectOrigin !== query.projectOrigin) return null;
+      return { ...found };
     },
     async set(entry) {
       indexReceipt(entry);
     },
-    async findBySource(sourceBucket, sourcePath) {
+    async findBySource(sourceBucket, sourcePath, projectOrigin) {
+      if (typeof projectOrigin !== "string" || !isValidProjectOrigin(projectOrigin)) {
+        return [];
+      }
       const sourceReceipts = bySource.get(sourceKey(sourceBucket, sourcePath));
       if (!sourceReceipts) return [];
-      return Array.from(sourceReceipts.values(), (entry) => ({ ...entry }));
+      const matches = [];
+      for (const entry of sourceReceipts.values()) {
+        if (entry.projectOrigin === projectOrigin) {
+          matches.push({ ...entry });
+        }
+      }
+      return matches;
     },
   };
 }
@@ -181,6 +257,11 @@ export function createFileReceiptStore(filePath) {
   }
 
   return {
+    durable: true,
+    async assertProjectOrigin(projectOrigin) {
+      await ensureLoaded();
+      return memory.assertProjectOrigin(projectOrigin);
+    },
     async get(query) {
       await ensureLoaded();
       return memory.get(query);
@@ -201,9 +282,9 @@ export function createFileReceiptStore(filePath) {
       }
       await memory.set(normalized);
     },
-    async findBySource(sourceBucket, sourcePath) {
+    async findBySource(sourceBucket, sourcePath, projectOrigin) {
       await ensureLoaded();
-      return memory.findBySource(sourceBucket, sourcePath);
+      return memory.findBySource(sourceBucket, sourcePath, projectOrigin);
     },
   };
 }
@@ -402,8 +483,8 @@ async function readObjectDetailed(client, bucket, objectPath) {
   };
 }
 
-async function verifyDestinationMatchesReceipt(client, receipt) {
-  if (!isValidReceipt(receipt)) return false;
+async function verifyDestinationMatchesReceipt(client, receipt, expectedProjectOrigin) {
+  if (!isValidReceipt(receipt, expectedProjectOrigin)) return false;
   const destRead = await readObjectDetailed(client, PRIVATE_BUCKET, receipt.destinationPath);
   return (
     destRead.status === "ok" &&
@@ -412,9 +493,17 @@ async function verifyDestinationMatchesReceipt(client, receipt) {
   );
 }
 
-async function ensureVerifiedCopy({ client, reportId, source, existingObjectPath, receiptStore }) {
+async function ensureVerifiedCopy({
+  client,
+  projectOrigin,
+  reportId,
+  source,
+  existingObjectPath,
+  receiptStore,
+}) {
   const normalizedReportId = reportId.toLowerCase();
   const receiptQuery = {
+    projectOrigin,
     reportId: normalizedReportId,
     sourceBucket: source.bucket,
     sourcePath: source.objectPath,
@@ -434,7 +523,7 @@ async function ensureVerifiedCopy({ client, reportId, source, existingObjectPath
         verifiedAt: new Date().toISOString(),
       });
       await receiptStore.set(receipt);
-      return { ok: true, receipt };
+      return { ok: true, receipt, sourceAlreadyMissing: false };
     }
 
     let destinationExisted = false;
@@ -458,7 +547,7 @@ async function ensureVerifiedCopy({ client, reportId, source, existingObjectPath
           verifiedAt: new Date().toISOString(),
         });
         await receiptStore.set(receipt);
-        return { ok: true, receipt };
+        return { ok: true, receipt, sourceAlreadyMissing: false };
       }
       if (existingDest.status === "invalid") {
         return { ok: false, reason: "unverified_resume" };
@@ -505,15 +594,15 @@ async function ensureVerifiedCopy({ client, reportId, source, existingObjectPath
       verifiedAt: new Date().toISOString(),
     });
     await receiptStore.set(receipt);
-    return { ok: true, receipt };
+    return { ok: true, receipt, sourceAlreadyMissing: false };
   }
 
   if (sourceRead.status === "missing") {
     const receipt = await receiptStore.get(receiptQuery);
-    if (receipt && isValidReceipt(receipt)) {
-      const matches = await verifyDestinationMatchesReceipt(client, receipt);
+    if (receipt && isValidReceipt(receipt, projectOrigin)) {
+      const matches = await verifyDestinationMatchesReceipt(client, receipt, projectOrigin);
       if (matches) {
-        return { ok: true, receipt };
+        return { ok: true, receipt, sourceAlreadyMissing: true };
       }
       return { ok: false, reason: "unverified_resume" };
     }
@@ -616,13 +705,86 @@ async function clearBugLegacyUrl(client, id, originalUrl, destinationPath) {
   return !error && count === 1;
 }
 
+function rowReferencesSource(row, projectUrl, sourceBucket, sourcePath) {
+  if (!row || typeof row.screenshot_url !== "string" || !row.screenshot_url) {
+    return false;
+  }
+  const legacyRef = extractLegacySourceRef(row.screenshot_url, projectUrl);
+  if (
+    legacyRef &&
+    legacyRef.bucket === sourceBucket &&
+    legacyRef.objectPath === sourcePath
+  ) {
+    return true;
+  }
+  if (typeof row.id === "string") {
+    const parsed = parseLegacyBugScreenshotUrl(row.screenshot_url, projectUrl, row.id);
+    if (parsed && parsed.bucket === sourceBucket && parsed.objectPath === sourcePath) {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function hasOtherLiveSourceReference({
+  client,
+  projectUrl,
+  excludeReportId,
+  sourceBucket,
+  sourcePath,
+}) {
+  const liveRows = await inventoryBugReports(client);
+  const normalizedExclude = excludeReportId ? excludeReportId.toLowerCase() : null;
+  for (const liveRow of liveRows) {
+    if (
+      normalizedExclude &&
+      typeof liveRow.id === "string" &&
+      liveRow.id.toLowerCase() === normalizedExclude
+    ) {
+      continue;
+    }
+    if (rowReferencesSource(liveRow, projectUrl, sourceBucket, sourcePath)) {
+      return { liveRows, hasOtherReference: true };
+    }
+  }
+  return { liveRows, hasOtherReference: false };
+}
+
+/**
+ * @param {{
+ *   client: any;
+ *   projectUrl: string;
+ *   execute?: boolean;
+ *   logger?: Console;
+ *   receiptStore?: any;
+ * }} options
+ */
 export async function runBugScreenshotMigration({
   client,
   projectUrl,
   execute = false,
   logger = console,
-  receiptStore = createMemoryReceiptStore(),
+  receiptStore,
 }) {
+  const projectOrigin = normalizeProjectOrigin(projectUrl);
+
+  if (execute) {
+    if (
+      !receiptStore ||
+      receiptStore.durable !== true ||
+      typeof receiptStore.get !== "function" ||
+      typeof receiptStore.set !== "function" ||
+      typeof receiptStore.findBySource !== "function"
+    ) {
+      throw new Error("--execute requires a durable --receipt-file <path>.");
+    }
+  }
+
+  const effectiveReceiptStore = receiptStore ?? createMemoryReceiptStore();
+  if (typeof effectiveReceiptStore.assertProjectOrigin === "function") {
+    await effectiveReceiptStore.assertProjectOrigin(projectOrigin);
+  }
+
   const [reportRows, legacyObjects, privateObjects] = await Promise.all([
     inventoryBugReports(client),
     inventoryStorageObjects(client, LEGACY_BUCKET, LEGACY_PREFIX),
@@ -632,6 +794,7 @@ export async function runBugScreenshotMigration({
   const rowsById = new Map();
   const sourceReferences = new Map();
   const parsedCandidates = [];
+  const accountedRemainingLegacyPaths = new Set();
   let alreadyPrivate = 0;
   let invalidScreenshotUrls = 0;
   let quarantined = 0;
@@ -664,6 +827,9 @@ export async function runBugScreenshotMigration({
     if (!source) {
       invalidScreenshotUrls += 1;
       quarantined += 1;
+      if (legacyRef && legacyRef.bucket === LEGACY_BUCKET) {
+        accountedRemainingLegacyPaths.add(legacyRef.objectPath);
+      }
       continue;
     }
 
@@ -676,6 +842,9 @@ export async function runBugScreenshotMigration({
       row.screenshot_object_path !== source.destinationPath
     ) {
       quarantined += 1;
+      if (source.bucket === LEGACY_BUCKET) {
+        accountedRemainingLegacyPaths.add(source.objectPath);
+      }
       continue;
     }
 
@@ -693,12 +862,15 @@ export async function runBugScreenshotMigration({
   for (const candidate of parsedCandidates) {
     const sKey = sourceKey(candidate.source.bucket, candidate.source.objectPath);
     if (ambiguousSourceKeys.has(sKey)) {
+      if (candidate.source.bucket === LEGACY_BUCKET) {
+        accountedRemainingLegacyPaths.add(candidate.source.objectPath);
+      }
       continue;
     }
     candidates.push(candidate);
   }
 
-  // Reconcile legacy storage objects against DB rows and durable receipts.
+  // Reconcile legacy storage objects against DB rows and durable project-bound receipts.
   const leftoverVerifiedRetirements = [];
   let unreconciledLegacyObjects = 0;
   for (const objectPath of legacyObjects) {
@@ -706,11 +878,11 @@ export async function runBugScreenshotMigration({
     if (sourceReferences.has(sKey)) continue;
 
     const receipts =
-      typeof receiptStore.findBySource === "function"
-        ? await receiptStore.findBySource(LEGACY_BUCKET, objectPath)
+      typeof effectiveReceiptStore.findBySource === "function"
+        ? await effectiveReceiptStore.findBySource(LEGACY_BUCKET, objectPath, projectOrigin)
         : [];
     const matchingReceipt = receipts.find((receipt) => {
-      if (!isValidReceipt(receipt)) return false;
+      if (!isValidReceipt(receipt, projectOrigin)) return false;
       const matchedRow = rowsById.get(receipt.reportId.toLowerCase());
       return Boolean(
         matchedRow &&
@@ -731,15 +903,17 @@ export async function runBugScreenshotMigration({
       });
     } else {
       unreconciledLegacyObjects += 1;
+      accountedRemainingLegacyPaths.add(objectPath);
     }
   }
 
-  const ambiguousReferences = ambiguousSourceKeys.size;
+  let ambiguousReferences = ambiguousSourceKeys.size;
   let unverifiedResume = 0;
   let retry = 0;
   let migrated = 0;
   let retiredSources = 0;
   let pendingLeftoverRetirements = leftoverVerifiedRetirements.length;
+  let remainingLegacyObjects = legacyObjects.size;
 
   const buildResult = () => {
     const unresolved = {
@@ -757,6 +931,7 @@ export async function runBugScreenshotMigration({
     };
     const complete =
       unresolved.total === 0 &&
+      remainingLegacyObjects === 0 &&
       migrated === candidates.length &&
       pendingLeftoverRetirements === 0;
 
@@ -771,6 +946,7 @@ export async function runBugScreenshotMigration({
       quarantined,
       ambiguousReferences,
       unreconciledLegacyObjects,
+      remainingLegacyObjects,
       retry,
       inventory: {
         totalRows: reportRows.length,
@@ -787,27 +963,32 @@ export async function runBugScreenshotMigration({
     return result;
   }
 
-  const remainingSourceRefs = new Map(
-    Array.from(sourceReferences.entries(), ([sKey, refs]) => [sKey, new Set(refs)]),
-  );
-  const retirementQueue = new Map();
-
-  // Phase 1: Copy + byte-verify + durable receipt + update DB rows.
+  // Crash-safe execution order per candidate:
+  // 1) Copy + SHA-256 verify + persist fsynced project-bound receipt.
+  // 2) Set screenshot_object_path while preserving screenshot_url as recoverable pointer.
+  // 3) Re-verify live DB references + durable project-bound receipt + live destination bytes,
+  //    then retire the public legacy object BEFORE clearing screenshot_url.
+  // 4) Clear screenshot_url strictly AFTER public deletion succeeds (or confirmed 404 with valid receipt)
+  //    and record retiredAt in the durable receipt.
   for (const { row, source } of candidates) {
     try {
       const sKey = sourceKey(source.bucket, source.objectPath);
       const copyResult = await ensureVerifiedCopy({
         client,
+        projectOrigin,
         reportId: row.id,
         source,
         existingObjectPath: row.screenshot_object_path,
-        receiptStore,
+        receiptStore: effectiveReceiptStore,
       });
       if (!copyResult.ok) {
         if (copyResult.reason === "unverified_resume") {
           unverifiedResume += 1;
         } else {
           retry += 1;
+        }
+        if (source.bucket === LEGACY_BUCKET) {
+          accountedRemainingLegacyPaths.add(source.objectPath);
         }
         continue;
       }
@@ -821,7 +1002,70 @@ export async function runBugScreenshotMigration({
         );
         if (!pathUpdated) {
           retry += 1;
+          if (source.bucket === LEGACY_BUCKET) {
+            accountedRemainingLegacyPaths.add(source.objectPath);
+          }
           continue;
+        }
+      }
+
+      const sourceIsDestination =
+        source.bucket === PRIVATE_BUCKET && source.objectPath === source.destinationPath;
+
+      if (!sourceIsDestination) {
+        // Re-verify durable project-bound receipt and live destination bytes before retirement.
+        const persistedReceipt = await effectiveReceiptStore.get({
+          projectOrigin,
+          reportId: copyResult.receipt.reportId,
+          sourceBucket: source.bucket,
+          sourcePath: source.objectPath,
+          destinationPath: source.destinationPath,
+        });
+        if (
+          !persistedReceipt ||
+          !isValidReceipt(persistedReceipt, projectOrigin) ||
+          persistedReceipt.sha256 !== copyResult.receipt.sha256 ||
+          persistedReceipt.byteLength !== copyResult.receipt.byteLength ||
+          !(await verifyDestinationMatchesReceipt(client, persistedReceipt, projectOrigin))
+        ) {
+          unverifiedResume += 1;
+          if (source.bucket === LEGACY_BUCKET) {
+            accountedRemainingLegacyPaths.add(source.objectPath);
+          }
+          continue;
+        }
+
+        if (!copyResult.sourceAlreadyMissing) {
+          // Live DB re-check: verify no OTHER bug_reports row references this legacy source.
+          const { hasOtherReference } = await hasOtherLiveSourceReference({
+            client,
+            projectUrl,
+            excludeReportId: row.id,
+            sourceBucket: source.bucket,
+            sourcePath: source.objectPath,
+          });
+          if (hasOtherReference) {
+            if (!ambiguousSourceKeys.has(sKey)) {
+              ambiguousSourceKeys.add(sKey);
+              ambiguousReferences += 1;
+            }
+            if (source.bucket === LEGACY_BUCKET) {
+              accountedRemainingLegacyPaths.add(source.objectPath);
+            }
+            continue;
+          }
+
+          const { error: removeError } = await client.storage
+            .from(source.bucket)
+            .remove([source.objectPath]);
+          if (removeError && !isMissingObjectError(removeError)) {
+            retry += 1;
+            if (source.bucket === LEGACY_BUCKET) {
+              accountedRemainingLegacyPaths.add(source.objectPath);
+            }
+            continue;
+          }
+          retiredSources += 1;
         }
       }
 
@@ -836,49 +1080,53 @@ export async function runBugScreenshotMigration({
         continue;
       }
 
-      const refs = remainingSourceRefs.get(sKey);
-      if (refs) {
-        refs.delete(row.id);
-      }
+      await effectiveReceiptStore.set({
+        ...copyResult.receipt,
+        retiredAt: new Date().toISOString(),
+      });
       migrated += 1;
-
-      const sourceIsDestination =
-        source.bucket === PRIVATE_BUCKET && source.objectPath === source.destinationPath;
-      if (!sourceIsDestination && legacyObjects.has(source.objectPath)) {
-        retirementQueue.set(sKey, {
-          sKey,
-          source,
-          receipt: copyResult.receipt,
-          fromLeftover: false,
-        });
-      }
     } catch {
       retry += 1;
+      if (source.bucket === LEGACY_BUCKET) {
+        accountedRemainingLegacyPaths.add(source.objectPath);
+      }
     }
   }
 
-  for (const leftover of leftoverVerifiedRetirements) {
-    if (!retirementQueue.has(leftover.sKey)) {
-      retirementQueue.set(leftover.sKey, {
-        ...leftover,
-        fromLeftover: true,
-      });
-    }
-  }
-
-  // Phase 2: Retire legacy sources ONLY after complete reference reconciliation
-  // and durable receipt + live destination SHA-256 verification.
-  for (const item of retirementQueue.values()) {
+  // Retire leftover legacy objects that already have cleared DB rows + durable project-bound receipts.
+  for (const item of leftoverVerifiedRetirements) {
     try {
-      const remainingRefs = remainingSourceRefs.get(item.sKey);
-      if (
-        ambiguousSourceKeys.has(item.sKey) ||
-        (remainingRefs && remainingRefs.size > 0)
-      ) {
+      const { liveRows, hasOtherReference } = await hasOtherLiveSourceReference({
+        client,
+        projectUrl,
+        excludeReportId: null,
+        sourceBucket: item.source.bucket,
+        sourcePath: item.source.objectPath,
+      });
+      if (hasOtherReference) {
+        if (!ambiguousSourceKeys.has(item.sKey)) {
+          ambiguousSourceKeys.add(item.sKey);
+          ambiguousReferences += 1;
+        }
+        accountedRemainingLegacyPaths.add(item.source.objectPath);
         continue;
       }
 
-      const persistedReceipt = await receiptStore.get({
+      const liveTargetRow = liveRows.find(
+        (r) => typeof r.id === "string" && r.id.toLowerCase() === item.receipt.reportId,
+      );
+      if (
+        !liveTargetRow ||
+        liveTargetRow.screenshot_url ||
+        liveTargetRow.screenshot_object_path !== item.receipt.destinationPath
+      ) {
+        unverifiedResume += 1;
+        accountedRemainingLegacyPaths.add(item.source.objectPath);
+        continue;
+      }
+
+      const persistedReceipt = await effectiveReceiptStore.get({
+        projectOrigin,
         reportId: item.receipt.reportId,
         sourceBucket: item.source.bucket,
         sourcePath: item.source.objectPath,
@@ -886,11 +1134,13 @@ export async function runBugScreenshotMigration({
       });
       if (
         !persistedReceipt ||
+        !isValidReceipt(persistedReceipt, projectOrigin) ||
         persistedReceipt.sha256 !== item.receipt.sha256 ||
         persistedReceipt.byteLength !== item.receipt.byteLength ||
-        !(await verifyDestinationMatchesReceipt(client, persistedReceipt))
+        !(await verifyDestinationMatchesReceipt(client, persistedReceipt, projectOrigin))
       ) {
         unverifiedResume += 1;
+        accountedRemainingLegacyPaths.add(item.source.objectPath);
         continue;
       }
 
@@ -899,15 +1149,32 @@ export async function runBugScreenshotMigration({
         .remove([item.source.objectPath]);
       if (removeError && !isMissingObjectError(removeError)) {
         retry += 1;
+        accountedRemainingLegacyPaths.add(item.source.objectPath);
         continue;
       }
 
+      await effectiveReceiptStore.set({
+        ...persistedReceipt,
+        retiredAt: new Date().toISOString(),
+      });
       retiredSources += 1;
-      if (item.fromLeftover) {
-        pendingLeftoverRetirements -= 1;
-      }
+      pendingLeftoverRetirements -= 1;
     } catch {
       retry += 1;
+      accountedRemainingLegacyPaths.add(item.source.objectPath);
+    }
+  }
+
+  // Step 5: Re-list public source prefix before declaring completion.
+  const postRunLegacyObjects = await inventoryStorageObjects(
+    client,
+    LEGACY_BUCKET,
+    LEGACY_PREFIX,
+  );
+  remainingLegacyObjects = postRunLegacyObjects.size;
+  for (const objectPath of postRunLegacyObjects) {
+    if (!accountedRemainingLegacyPaths.has(objectPath)) {
+      unreconciledLegacyObjects += 1;
     }
   }
 
@@ -928,7 +1195,7 @@ export function parseCliArgs(args) {
       const value = arg.slice("--receipt-file=".length).trim();
       if (!value) {
         throw new Error(
-          "Usage: node tools/migrations/migrate-bug-screenshots.mjs [--execute] [--receipt-file <path>]",
+          "Usage: node tools/migrations/migrate-bug-screenshots.mjs [--execute --receipt-file <path>]",
         );
       }
       receiptFile = value;
@@ -936,14 +1203,14 @@ export function parseCliArgs(args) {
       const value = args[i + 1]?.trim();
       if (!value || value.startsWith("--")) {
         throw new Error(
-          "Usage: node tools/migrations/migrate-bug-screenshots.mjs [--execute] [--receipt-file <path>]",
+          "Usage: node tools/migrations/migrate-bug-screenshots.mjs [--execute --receipt-file <path>]",
         );
       }
       receiptFile = value;
       i += 1;
     } else {
       throw new Error(
-        "Usage: node tools/migrations/migrate-bug-screenshots.mjs [--execute] [--receipt-file <path>]",
+        "Usage: node tools/migrations/migrate-bug-screenshots.mjs [--execute --receipt-file <path>]",
       );
     }
   }
@@ -951,15 +1218,31 @@ export function parseCliArgs(args) {
   return { execute, receiptFile };
 }
 
-async function main() {
-  const { execute, receiptFile } = parseCliArgs(process.argv.slice(2));
-  const projectUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
-  const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+/**
+ * @param {string[]} [argv]
+ * @param {Record<string, string | undefined>} [env]
+ * @param {Console} [logger]
+ * @param {typeof createClient} [clientFactory]
+ */
+export async function runCli(
+  argv = process.argv.slice(2),
+  env = process.env,
+  logger = console,
+  clientFactory = createClient,
+) {
+  const { execute, receiptFile } = parseCliArgs(argv);
+  if (execute && !receiptFile) {
+    logger.error("--execute requires a durable --receipt-file <path>.");
+    return { exitCode: 1, result: null };
+  }
+
+  const projectUrl = env.NEXT_PUBLIC_SUPABASE_URL;
+  const serviceRoleKey = env.SUPABASE_SERVICE_ROLE_KEY;
   if (!projectUrl || !serviceRoleKey) {
     throw new Error("Required Supabase environment variables are unavailable.");
   }
 
-  const client = createClient(projectUrl, serviceRoleKey, {
+  const client = clientFactory(projectUrl, serviceRoleKey, {
     auth: { persistSession: false, autoRefreshToken: false },
   });
   const receiptStore = receiptFile
@@ -969,17 +1252,26 @@ async function main() {
     client,
     projectUrl,
     execute,
+    logger,
     receiptStore,
   });
 
-  if (execute && !result.complete) {
-    process.exitCode = 1;
+  return {
+    exitCode: execute && !result.complete ? 1 : 0,
+    result,
+  };
+}
+
+async function main() {
+  const { exitCode } = await runCli();
+  if (exitCode !== 0) {
+    process.exitCode = exitCode;
   }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  main().catch(() => {
-    console.error("Bug screenshot migration failed.");
+  main().catch((error) => {
+    console.error(error instanceof Error ? error.message : "Bug screenshot migration failed.");
     process.exitCode = 1;
   });
 }

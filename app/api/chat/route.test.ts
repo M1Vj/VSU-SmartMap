@@ -5,8 +5,12 @@ import { runWithKeyRotation } from "@/lib/ai/gemini";
 import { validateGroundedLocationResponse } from "@/lib/ai/ops/grounding";
 import {
   computeFacilityFactHash,
+  computeFacilityPromptFactHash,
+  createPromptFacilitySnapshot,
+  hasFacilityPromptDrift,
   shouldBypassAnswerCacheForPayload,
 } from "../../../lib/ai/answer-cache.ts";
+import type { FindLocationPromptFacts } from "@/lib/ai/flows/find-location";
 
 let executeCalls = 0;
 let lastExecuteAbortSignal: AbortSignal | undefined;
@@ -28,6 +32,10 @@ let generatedBoardingHouses: Array<{ listingId: string; name: string }> | undefi
 let generatedFollowUps: string[] | undefined = undefined;
 let generatedUsage: { promptTokenCount?: number; candidatesTokenCount?: number; totalTokenCount?: number } | undefined = undefined;
 let generatedGroundingOutcomeOverride: "pass" | "warn" | "fail" | undefined = undefined;
+let generatedRetrievedRecordIds: string[] | undefined = undefined;
+let generatedHasBoardingHouseContext: boolean | undefined = undefined;
+let generatedPromptFactsOverride: FindLocationPromptFacts | null | undefined = undefined;
+let onAfterGenerate: (() => void) | undefined = undefined;
 let finalizations: Array<Record<string, unknown>> = [];
 let cacheReads = 0;
 let cacheWrites: Array<Record<string, unknown>> = [];
@@ -124,6 +132,34 @@ mock.module("@/lib/ai/flows/find-location", {
       const effectiveGrounding = generatedGroundingOutcomeOverride
         ? { ...grounding, outcome: generatedGroundingOutcomeOverride }
         : grounding;
+      const facilityFactHashes: Record<string, string> = {};
+      const facilitySnapshots: Record<string, ReturnType<typeof createPromptFacilitySnapshot>> = {};
+      for (const facility of fallbackFacilities) {
+        facilityFactHashes[facility.id] = computeFacilityPromptFactHash(facility);
+        facilitySnapshots[facility.id] = createPromptFacilitySnapshot(facility);
+      }
+      const promptFacts: FindLocationPromptFacts | undefined =
+        generatedPromptFactsOverride === null
+          ? undefined
+          : generatedPromptFactsOverride ?? {
+              facilityFactHashes,
+              facilitySnapshots,
+              events: mockEventsData.map((event) => ({
+                eventId: event.id,
+                title: event.title,
+                startTime: event.startTime,
+                endTime: event.endTime,
+                ...(event.locationId ? { locationId: event.locationId } : {}),
+                locationText: event.locationText ?? undefined,
+                category: event.category,
+              })),
+              hasBoardingHouseContext:
+                generatedHasBoardingHouseContext ?? mockBoardingData.length > 0,
+            };
+      const retrievedRecordIds = generatedRetrievedRecordIds ?? [];
+      if (onAfterGenerate) {
+        onAfterGenerate();
+      }
       return {
         output: effectiveGrounding.response,
         operations: {
@@ -133,7 +169,8 @@ mock.module("@/lib/ai/flows/find-location", {
             ...(generatedUsage ? { usageMetadata: generatedUsage } : {}),
           },
           grounding: effectiveGrounding,
-          retrievedRecordIds: [],
+          retrievedRecordIds,
+          ...(promptFacts ? { promptFacts } : {}),
         },
       };
     },
@@ -143,6 +180,8 @@ mock.module("@/lib/ai/flows/find-location", {
 mock.module("@/lib/ai/answer-cache", {
   namedExports: {
     computeFacilityFactHash,
+    computeFacilityPromptFactHash,
+    hasFacilityPromptDrift,
     shouldBypassAnswerCacheForPayload,
     async getCachedChatAnswer() {
       cacheReads += 1;
@@ -259,6 +298,10 @@ test.beforeEach(() => {
   generatedFollowUps = undefined;
   generatedUsage = undefined;
   generatedGroundingOutcomeOverride = undefined;
+  generatedRetrievedRecordIds = undefined;
+  generatedHasBoardingHouseContext = undefined;
+  generatedPromptFactsOverride = undefined;
+  onAfterGenerate = undefined;
   finalizations = [];
   cacheReads = 0;
   cacheWrites = [];
@@ -1188,3 +1231,173 @@ test("same-ID event edit (title, startTime, locationText, or locationId) forces 
     assert.equal(finalizations[0]?.cacheState, "miss", `cacheState for ${label}`);
   }
 });
+
+for (const streaming of [false, true]) {
+  test(`mid-turn facility mutation between prompt generation and hydration skips cache write (${streaming ? "SSE" : "JSON"})`, async () => {
+    const promptFacility: MockFacilityFixture = {
+      id: "fac-registrar",
+      code: "REG",
+      name: "Office of the University Registrar",
+      slug: "registrar",
+      category: "office",
+      description: "Located on the 1st floor of the Administration Building.",
+      coordinates: { lat: 10.7455, lng: 124.7945 },
+      updatedAt: "2026-12-01T08:00:00.000Z",
+    };
+    const mutatedFacility: MockFacilityFixture = {
+      ...promptFacility,
+      description: "Relocated to the 2nd floor of the Student Services Annex.",
+      updatedAt: "2026-12-04T09:15:00.000Z",
+    };
+
+    fallbackFacilities = [promptFacility];
+    generatedFacilities = [{ facilityId: promptFacility.id, name: promptFacility.name }];
+    generatedContent = "The Registrar is on the 1st floor of the Administration Building.";
+    onAfterGenerate = () => {
+      // Simulate DB edit occurring strictly between prompt retrieval and card hydration
+      fallbackFacilities = [mutatedFacility];
+    };
+
+    const { POST } = await routeModule;
+    const response = await POST(request("Where is the Registrar?", streaming));
+    assert.equal(response.status, 200);
+    await response.text();
+
+    assert.equal(executeCalls, 1);
+    assert.equal(finalizations.length, 1);
+    assert.equal(finalizations[0]?.outcome, "live");
+    assert.equal(cacheWrites.length, 0);
+  });
+
+  test(`mid-turn event mutation between prompt generation and hydration drops stale card and skips cache write (${streaming ? "SSE" : "JSON"})`, async () => {
+    const promptEvent = {
+      id: "ev-midturn-1",
+      title: "Campus Orientation",
+      startTime: "2026-12-06T01:00:00.000Z",
+      endTime: "2026-12-06T03:00:00.000Z",
+      locationText: "VSU Gymnasium",
+      locationId: "facility-gym-1",
+      category: "academic",
+    };
+    const mutatedEvent = {
+      ...promptEvent,
+      locationText: "VSU Auditorium",
+      locationId: "facility-auditorium-2",
+    };
+
+    mockEventsData = [promptEvent];
+    generatedEvents = [
+      {
+        eventId: promptEvent.id,
+        title: promptEvent.title,
+        startTime: promptEvent.startTime,
+        endTime: promptEvent.endTime,
+        locationText: promptEvent.locationText,
+        category: promptEvent.category,
+      },
+    ];
+    generatedContent = "Campus Orientation is at VSU Gymnasium at 9:00 AM.";
+    onAfterGenerate = () => {
+      // Simulate DB edit occurring strictly between prompt retrieval and card hydration
+      mockEventsData = [mutatedEvent];
+    };
+
+    const { POST } = await routeModule;
+    const response = await POST(request("When is Campus Orientation?", streaming));
+    assert.equal(response.status, 200);
+
+    let payload: Record<string, unknown>;
+    if (streaming) {
+      const text = await response.text();
+      const finalLine = text.split("\n").find((line) => line.startsWith('data: {"type":"final"'));
+      assert.ok(finalLine, text);
+      payload = JSON.parse(finalLine.slice(6));
+    } else {
+      payload = await response.json();
+    }
+
+    assert.equal(payload.events, undefined);
+    assert.equal(executeCalls, 1);
+    assert.equal(finalizations.length, 1);
+    assert.equal(finalizations[0]?.outcome, "live");
+    assert.equal(cacheWrites.length, 0);
+  });
+}
+
+test("mid-turn event locationId-only edit and cardless prompt-event edit both skip cache write", async () => {
+  const { POST } = await routeModule;
+  const promptEvent = {
+    id: "ev-loc-drift",
+    title: "Research Colloquium",
+    startTime: "2026-12-06T02:00:00.000Z",
+    endTime: "2026-12-06T04:00:00.000Z",
+    locationText: "Main Auditorium",
+    locationId: "facility-aud-1",
+    category: "academic",
+  };
+
+  // LocationId changes mid-turn even though emitted event omits locationId
+  mockEventsData = [promptEvent];
+  generatedEvents = [
+    {
+      eventId: promptEvent.id,
+      title: promptEvent.title,
+      startTime: promptEvent.startTime,
+      endTime: promptEvent.endTime,
+      locationText: promptEvent.locationText,
+      category: promptEvent.category,
+    },
+  ];
+  generatedContent = "Research Colloquium is at Main Auditorium.";
+  onAfterGenerate = () => {
+    mockEventsData = [{ ...promptEvent, locationId: "facility-aud-2" }];
+  };
+  const locRes = await POST(request("Where is the Research Colloquium?", false));
+  assert.equal(locRes.status, 200);
+  await locRes.json();
+  assert.equal(cacheWrites.length, 0);
+
+  // Event in prompt context mutates mid-turn even when model emits no event cards
+  mockEventsData = [promptEvent];
+  generatedEvents = [];
+  generatedContent = "Research Colloquium starts at 10:00 AM.";
+  onAfterGenerate = () => {
+    mockEventsData = [{ ...promptEvent, startTime: "2026-12-06T05:00:00.000Z" }];
+  };
+  const cardlessRes = await POST(request("What time is the Research Colloquium?", false));
+  assert.equal(cardlessRes.status, 200);
+  await cardlessRes.json();
+  assert.equal(cacheWrites.length, 0);
+});
+
+for (const streaming of [false, true]) {
+  test(`boarding-house retrieved context bypasses cache write even when model emits no boardingHouses cards (${streaming ? "SSE" : "JSON"})`, async () => {
+    const { POST } = await routeModule;
+
+    // Case C1: retrievedRecordIds includes boarding: entry while boardingHouses is empty and promptFacts is absent
+    generatedBoardingHouses = [];
+    generatedRetrievedRecordIds = ["boarding:bh-1"];
+    generatedPromptFactsOverride = null;
+    generatedContent = "No boarding houses under ₱1,500 were found right now.";
+
+    const byRecordIdRes = await POST(request("Any boarding houses under 1500?", streaming));
+    assert.equal(byRecordIdRes.status, 200);
+    await byRecordIdRes.text();
+    assert.equal(cacheWrites.length, 0);
+
+    // Case C2: promptFacts.hasBoardingHouseContext is true even with empty retrievedRecordIds and empty cards
+    generatedBoardingHouses = [];
+    generatedRetrievedRecordIds = [];
+    generatedPromptFactsOverride = {
+      facilityFactHashes: {},
+      events: [],
+      hasBoardingHouseContext: true,
+    };
+    generatedContent = "No matching off-campus listings right now.";
+
+    const byPromptFlagRes = await POST(request("Any bedspace under 1200?", streaming));
+    assert.equal(byPromptFlagRes.status, 200);
+    await byPromptFlagRes.text();
+    assert.equal(cacheWrites.length, 0);
+  });
+}

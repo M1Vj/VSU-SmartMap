@@ -1,7 +1,7 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useState, useTransition } from "react";
+import { useEffect, useRef, useState, useTransition } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -108,6 +108,7 @@ export function SuggestionRoomDiffView({
   const [pending, startTransition] = useTransition();
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [revisionResetNotice, setRevisionResetNotice] = useState<string | null>(null);
   const [zoomImage, setZoomImage] = useState<string | null>(null);
 
   const [showApproveDialog, setShowApproveDialog] = useState(false);
@@ -115,8 +116,45 @@ export function SuggestionRoomDiffView({
   const [rejectionReason, setRejectionReason] = useState("");
 
   const router = useRouter();
-  const disabled = pending || suggestion.status !== "PENDING";
+  const reviewRevisionKey = [
+    suggestion.id,
+    suggestion.status,
+    reviewBinding.expectedSuggestionType,
+    reviewBinding.expectedSuggestionRevision,
+    reviewBinding.expectedParentFacilityId ?? "",
+    reviewBinding.expectedRoomId ?? "",
+    reviewBinding.expectedTargetUpdatedAt ?? "",
+  ].join(":");
+  const lastRevisionKeyRef = useRef(reviewRevisionKey);
+  const hasLocalEditsRef = useRef(false);
+
+  useEffect(() => {
+    if (lastRevisionKeyRef.current === reviewRevisionKey) return;
+    lastRevisionKeyRef.current = reviewRevisionKey;
+    setEditedPayload(payload);
+    setDraftPayload(payload);
+    setIsEditing(false);
+    setShowApproveDialog(false);
+    setError(null);
+    if (hasLocalEditsRef.current) {
+      setRevisionResetNotice(
+        "A newer review revision was loaded. Your unsaved draft edits were reset to match the latest data.",
+      );
+      hasLocalEditsRef.current = false;
+    } else {
+      setRevisionResetNotice(null);
+    }
+  }, [reviewRevisionKey, payload]);
+
   const isEditRoom = suggestion.type === "EDIT_ROOM";
+  const missingParentFacility =
+    suggestion.type === "ADD_ROOM"
+    && (!targetFacility || !reviewBinding.expectedParentFacilityId || !reviewBinding.expectedTargetUpdatedAt);
+  const missingTargetRoom =
+    isEditRoom
+    && (!currentRoom || !reviewBinding.expectedRoomId || !reviewBinding.expectedTargetUpdatedAt);
+  const disabled = pending || suggestion.status !== "PENDING";
+  const approveDisabled = disabled || missingParentFacility || missingTargetRoom;
 
   const handleOpenEdit = () => {
     setDraftPayload({ ...editedPayload });
@@ -129,6 +167,8 @@ export function SuggestionRoomDiffView({
   };
 
   const handleSaveEdit = () => {
+    hasLocalEditsRef.current = true;
+    setRevisionResetNotice(null);
     setEditedPayload({ ...draftPayload });
     setIsEditing(false);
   };
@@ -203,6 +243,33 @@ export function SuggestionRoomDiffView({
             <span className="text-muted-foreground">Target Facility:</span>{" "}
             <span className="font-medium">{targetFacility.name}</span>
           </p>
+        </div>
+      )}
+
+      {revisionResetNotice && (
+        <div
+          role="status"
+          className="rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200"
+        >
+          {revisionResetNotice}
+        </div>
+      )}
+
+      {missingParentFacility && (
+        <div
+          role="alert"
+          className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive"
+        >
+          The parent facility could not be loaded or is missing a revision token. Approval is disabled until the parent facility is available; reload the page or reject the suggestion.
+        </div>
+      )}
+
+      {missingTargetRoom && (
+        <div
+          role="alert"
+          className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive"
+        >
+          The target room could not be loaded or is missing a revision token. Approval is disabled until the room is loaded; reload the page or reject the suggestion.
         </div>
       )}
 
@@ -356,7 +423,7 @@ export function SuggestionRoomDiffView({
       </div>
 
       <div className="flex flex-wrap gap-3">
-        <Button onClick={handleApproveClick} disabled={disabled}>
+        <Button onClick={handleApproveClick} disabled={approveDisabled}>
           {pending ? "Working..." : "Approve"}
         </Button>
         <Button onClick={handleRejectClick} disabled={disabled} variant="outline">

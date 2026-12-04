@@ -27,6 +27,8 @@ const cleanupModule = import("./verification-documents.ts");
 
 type ClaimRow = {
   id: string;
+  user_id?: string | null;
+  application_id?: string | null;
   storage_bucket: string;
   storage_path: string;
   claim_token: string;
@@ -65,6 +67,22 @@ function retentionClient(
       }
       throw new Error(`unexpected RPC ${name}`);
     },
+    from(table: string) {
+      return {
+        update(patch: Record<string, unknown>) {
+          return {
+            async eq(col: string, value: unknown) {
+              actions.push(`update:${table}:${col}=${String(value)}:${String(patch.upload_state)}`);
+              return { error: null };
+            },
+            async in(col: string, values: unknown[]) {
+              actions.push(`update:${table}:${col}=${values.join(",")}:${String(patch.upload_state)}`);
+              return { error: null };
+            },
+          };
+        },
+      };
+    },
     storage: {
       from(bucket: string) {
         return {
@@ -81,6 +99,8 @@ function retentionClient(
 function row(overrides: Partial<ClaimRow> = {}): ClaimRow {
   return {
     id: DOCUMENT_ID,
+    user_id: USER_ID,
+    application_id: APPLICATION_ID,
     storage_bucket: "boarding-house-verification",
     storage_path: PATH,
     claim_token: CLAIM_TOKEN,
@@ -125,7 +145,7 @@ test("bounds claims at 100 and removes storage before completing the exact claim
     now: NOW,
     batchSize: 10_000,
   });
-  assert.deepEqual(result, { scanned: 1, reclaimed: 1, retry: 0 });
+  assert.deepEqual(result, { scanned: 1, reclaimed: 1, retry: 0, quarantined: 0 });
   assert.deepEqual(client.actions, [
     `claim:${NOW.toISOString()}:100:900`,
     `remove:boarding-house-verification/${PATH}`,
@@ -141,7 +161,7 @@ test("treats a confirmed missing object as removed before completing", async () 
   const { reclaimExpiredVerificationDocuments } = await cleanupModule;
   assert.deepEqual(
     await reclaimExpiredVerificationDocuments({ client: client as never, now: NOW }),
-    { scanned: 1, reclaimed: 1, retry: 0 },
+    { scanned: 1, reclaimed: 1, retry: 0, quarantined: 0 },
   );
   assert.match(client.actions.at(-1) ?? "", /^complete:/);
 });
@@ -153,7 +173,7 @@ test("releases the exact claim when storage removal fails", async () => {
   const { reclaimExpiredVerificationDocuments } = await cleanupModule;
   assert.deepEqual(
     await reclaimExpiredVerificationDocuments({ client: client as never, now: NOW }),
-    { scanned: 1, reclaimed: 0, retry: 1 },
+    { scanned: 1, reclaimed: 0, retry: 1, quarantined: 0 },
   );
   assert.match(client.actions.at(-1) ?? "", /^release:/);
 });
@@ -163,12 +183,12 @@ test("retains the claimed row for stale-lease retry when completion fails", asyn
   const { reclaimExpiredVerificationDocuments } = await cleanupModule;
   assert.deepEqual(
     await reclaimExpiredVerificationDocuments({ client: client as never, now: NOW }),
-    { scanned: 1, reclaimed: 0, retry: 1 },
+    { scanned: 1, reclaimed: 0, retry: 1, quarantined: 0 },
   );
   assert.equal(client.actions.some((action) => action.startsWith("release:")), false);
 });
 
-test("releases invalid bucket and unsafe path claims without touching storage", async () => {
+test("releases and quarantines invalid bucket, unsafe path, or cross-user claims without touching storage", async () => {
   const client = retentionClient([
     row({ storage_bucket: "smartmap-bucket" }),
     row({
@@ -176,14 +196,93 @@ test("releases invalid bucket and unsafe path claims without touching storage", 
       claim_token: "66666666-6666-4666-8666-666666666666",
       storage_path: `${USER_ID}/${APPLICATION_ID}/../private.pdf`,
     }),
+    row({
+      id: "77777777-7777-4777-8777-777777777777",
+      claim_token: "88888888-8888-4888-8888-888888888888",
+      user_id: "99999999-9999-4999-8999-999999999999",
+    }),
   ]);
   const { reclaimExpiredVerificationDocuments } = await cleanupModule;
   assert.deepEqual(
     await reclaimExpiredVerificationDocuments({ client: client as never, now: NOW }),
-    { scanned: 2, reclaimed: 0, retry: 2 },
+    { scanned: 3, reclaimed: 0, retry: 3, quarantined: 3 },
   );
   assert.equal(client.actions.some((action) => action.startsWith("remove:")), false);
-  assert.equal(client.actions.filter((action) => action.startsWith("release:")).length, 2);
+  assert.equal(client.actions.filter((action) => action.startsWith("release:")).length, 3);
+  assert.equal(client.actions.filter((action) => action.endsWith(":quarantined")).length, 3);
+});
+
+test("signBoundVerificationDocuments signs only contract-valid docs and quarantines mismatched rows without deleting objects", async () => {
+  const { signBoundVerificationDocuments } = await cleanupModule;
+  const client = retentionClient([]);
+  const signCalls: Array<{ bucket: string; paths: string[] }> = [];
+  const applicationUserById = new Map([[APPLICATION_ID, USER_ID]]);
+
+  const signed = await signBoundVerificationDocuments({
+    rows: [
+      {
+        id: "doc-valid",
+        application_id: APPLICATION_ID,
+        user_id: USER_ID,
+        storage_bucket: "boarding-house-verification",
+        storage_path: PATH,
+        original_filename: "card.pdf",
+        size_bytes: 2048,
+        upload_state: "confirmed",
+      },
+      {
+        id: "doc-wrong-bucket",
+        application_id: APPLICATION_ID,
+        user_id: USER_ID,
+        storage_bucket: "boarding-house-photos",
+        storage_path: PATH,
+        original_filename: "evil.pdf",
+        size_bytes: 1024,
+        upload_state: "confirmed",
+      },
+      {
+        id: "doc-traversal",
+        application_id: APPLICATION_ID,
+        user_id: USER_ID,
+        storage_bucket: "boarding-house-verification",
+        storage_path: `${USER_ID}/${APPLICATION_ID}/identity-1-../secret.pdf`,
+        original_filename: "secret.pdf",
+        size_bytes: 512,
+        upload_state: "confirmed",
+      },
+      {
+        id: "doc-already-quarantined",
+        application_id: APPLICATION_ID,
+        user_id: USER_ID,
+        storage_bucket: "boarding-house-verification",
+        storage_path: `${USER_ID}/${APPLICATION_ID}/authority-1720000000000-permit.pdf`,
+        original_filename: "permit.pdf",
+        size_bytes: 512,
+        upload_state: "quarantined",
+      },
+    ],
+    applicationUserById,
+    signPaths: async (bucket, paths) => {
+      signCalls.push({ bucket, paths });
+      return paths.map((p) => `https://signed.test/${bucket}/${p}`);
+    },
+    serviceClient: client as never,
+  });
+
+  assert.deepEqual(signCalls, [
+    { bucket: "boarding-house-verification", paths: [PATH] },
+  ]);
+  const docs = signed.get(APPLICATION_ID) ?? [];
+  assert.equal(docs.length, 4);
+  assert.equal(docs.find((d) => d.id === "doc-valid")?.url, `https://signed.test/boarding-house-verification/${PATH}`);
+  assert.equal(docs.find((d) => d.id === "doc-wrong-bucket")?.url, null);
+  assert.equal(docs.find((d) => d.id === "doc-traversal")?.url, null);
+  assert.equal(docs.find((d) => d.id === "doc-already-quarantined")?.url, null);
+  assert.ok(
+    client.actions.includes("update:owner_verification_documents:id=doc-wrong-bucket,doc-traversal:quarantined"),
+    `expected mismatched rows to be quarantined, got: ${client.actions.join("; ")}`,
+  );
+  assert.equal(client.actions.some((a) => a.startsWith("remove:")), false);
 });
 
 test("claim failures use a generic cleanup error", async () => {

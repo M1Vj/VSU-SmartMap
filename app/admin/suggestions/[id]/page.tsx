@@ -67,11 +67,16 @@ export default async function SuggestionDetailPage(props: { params: Promise<{ id
   if (isRoomSuggestion) {
     const parsedPayload = roomSchema.partial().safeParse(suggestion.payload);
     const expectedParentFacilityId =
-      currentRoom?.facility_id ?? targetFacility?.id ?? resolvedFacilityId ?? null;
+      suggestion.type === "ADD_ROOM"
+        ? (targetFacility?.id ?? null)
+        : (currentRoom?.facility_id ?? targetFacility?.id ?? resolvedFacilityId ?? null);
     const expectedRoomId =
       suggestion.type === "EDIT_ROOM"
         ? (currentRoom?.id ?? payloadRoomId ?? suggestion.targetId ?? null)
         : null;
+    const targetParentRevision = targetFacility
+      ? (targetFacility.updatedAt || targetFacility.createdAt || null)
+      : null;
     const payload = {
       ...(parsedPayload.success ? parsedPayload.data : {}),
       ...(expectedParentFacilityId ? { facilityId: expectedParentFacilityId } : {}),
@@ -84,7 +89,7 @@ export default async function SuggestionDetailPage(props: { params: Promise<{ id
       expectedTargetUpdatedAt:
         suggestion.type === "EDIT_ROOM"
           ? (currentRoom?.updated_at ?? currentRoom?.created_at ?? null)
-          : (targetFacility?.updatedAt ?? targetFacility?.createdAt ?? null),
+          : targetParentRevision,
     };
 
     return (

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test, { mock } from "node:test";
 
 const LISTING_UUID = "123e4567-e89b-12d3-a456-426614174000";
+const OTHER_LISTING_UUID = "999e4567-e89b-12d3-a456-426614174999";
 const VALID_ROOM_PATH = `${LISTING_UUID}/rooms/abcdef01-2345-4678-9abc-def012345678.webp`;
 const APPROVED_PHOTO_1 = `${LISTING_UUID}/approved-old-1.webp`;
 const APPROVED_PHOTO_2 = `${LISTING_UUID}/approved-old-2.webp`;
@@ -13,8 +14,11 @@ type DocRecord = {
   id: string;
   application_id: string;
   user_id: string;
+  storage_bucket: string;
   storage_path: string;
   uploaded_at: string | null;
+  upload_state: "uploading" | "confirmed" | "upload_failed" | "quarantined";
+  upload_started_at: string | null;
   delete_after: string | null;
   deletion_started_at: string | null;
 };
@@ -32,6 +36,15 @@ type MockState = {
   listingStatus: string;
   verificationStatus: string;
   listingUpdatedAt: string;
+  listingThumbnailUrl: string | null;
+  existingPhotos: Array<{ id: string; storage_bucket: string; storage_path: string }>;
+  existingOfferings: Array<{
+    id: string;
+    label: string;
+    image_path: string | null;
+    has_aircon: boolean;
+    private_bathroom: boolean;
+  }>;
   existingPendingApplicationId: string | null;
   // Listing RPC controls
   listingRpcError: { code?: string; message: string } | null;
@@ -46,6 +59,7 @@ type MockState = {
   confirmAttempts: number;
   cancelRpcError: { message: string } | null;
   cancelRpcThrows: Error | null;
+  cancelRpcOverrideReturn: Array<Record<string, unknown>> | null;
   storageRemoveError: { message: string } | null;
   storageRemoveThrows: Error | null;
   // State tracking
@@ -64,6 +78,20 @@ const state: MockState = {
   listingStatus: "published",
   verificationStatus: "verified",
   listingUpdatedAt: LISTING_UPDATED_AT,
+  listingThumbnailUrl: APPROVED_PHOTO_1,
+  existingPhotos: [
+    { id: "photo-approved-1", storage_bucket: "boarding-house-photos", storage_path: APPROVED_PHOTO_1 },
+    { id: "photo-approved-2", storage_bucket: "boarding-house-photos", storage_path: APPROVED_PHOTO_2 },
+  ],
+  existingOfferings: [
+    {
+      id: "offering-old-1",
+      label: "Standard Bedspace",
+      image_path: VALID_ROOM_PATH,
+      has_aircon: false,
+      private_bathroom: false,
+    },
+  ],
   existingPendingApplicationId: null,
   listingRpcError: null,
   listingRpcThrows: null,
@@ -76,6 +104,7 @@ const state: MockState = {
   confirmAttempts: 0,
   cancelRpcError: null,
   cancelRpcThrows: null,
+  cancelRpcOverrideReturn: null,
   storageRemoveError: null,
   storageRemoveThrows: null,
   docs: [],
@@ -93,6 +122,20 @@ function resetState(overrides?: Partial<MockState>) {
   state.listingStatus = "published";
   state.verificationStatus = "verified";
   state.listingUpdatedAt = LISTING_UPDATED_AT;
+  state.listingThumbnailUrl = APPROVED_PHOTO_1;
+  state.existingPhotos = [
+    { id: "photo-approved-1", storage_bucket: "boarding-house-photos", storage_path: APPROVED_PHOTO_1 },
+    { id: "photo-approved-2", storage_bucket: "boarding-house-photos", storage_path: APPROVED_PHOTO_2 },
+  ];
+  state.existingOfferings = [
+    {
+      id: "offering-old-1",
+      label: "Standard Bedspace",
+      image_path: VALID_ROOM_PATH,
+      has_aircon: false,
+      private_bathroom: false,
+    },
+  ];
   state.existingPendingApplicationId = null;
   state.listingRpcError = null;
   state.listingRpcThrows = null;
@@ -105,6 +148,7 @@ function resetState(overrides?: Partial<MockState>) {
   state.confirmAttempts = 0;
   state.cancelRpcError = null;
   state.cancelRpcThrows = null;
+  state.cancelRpcOverrideReturn = null;
   state.storageRemoveError = null;
   state.storageRemoveThrows = null;
   state.docs = [];
@@ -118,6 +162,33 @@ function resetState(overrides?: Partial<MockState>) {
   if (overrides) Object.assign(state, overrides);
 }
 
+function applyCommittedListingUpdateToMockDb(args: Record<string, unknown>) {
+  const photos = args.p_photos as
+    | { delete_ids?: string[]; inserts?: Array<{ storage_path: string }> }
+    | undefined;
+  const deleteIds = new Set(photos?.delete_ids ?? []);
+  state.existingPhotos = state.existingPhotos.filter((p) => !deleteIds.has(p.id));
+  for (const ins of photos?.inserts ?? []) {
+    state.existingPhotos.push({
+      id: `inserted-${ins.storage_path}`,
+      storage_bucket: "boarding-house-photos",
+      storage_path: ins.storage_path,
+    });
+  }
+  const offerings = (args.p_offerings as Array<{ label: string; image_path?: string | null }>) ?? [];
+  state.existingOfferings = offerings.map((o, idx) => ({
+    id: `offering-next-${idx}`,
+    label: o.label,
+    image_path: o.image_path ?? null,
+    has_aircon: false,
+    private_bathroom: false,
+  }));
+  const patch = args.p_listing_patch as { thumbnail_url?: string | null } | undefined;
+  if (patch && "thumbnail_url" in patch) {
+    state.listingThumbnailUrl = patch.thumbnail_url ?? null;
+  }
+}
+
 function createMockServiceClient() {
   return {
     async rpc(name: string, args: Record<string, unknown>) {
@@ -128,6 +199,7 @@ function createMockServiceClient() {
         if (state.onListingRpcCall) state.onListingRpcCall(args);
         if (state.listingRpcThrows) throw state.listingRpcThrows;
         if (state.listingRpcError) return { data: null, error: state.listingRpcError };
+        applyCommittedListingUpdateToMockDb(args);
         const opId = typeof args.p_operation_id === "string" ? args.p_operation_id : "";
         if (opId) {
           state.operations.set(opId, {
@@ -149,6 +221,23 @@ function createMockServiceClient() {
         };
       }
 
+      if (name === "begin_owner_verification_document_upload_atomic") {
+        state.events.push(`db:doc:begin:${String(args.p_storage_path)}`);
+        state.docs.push({
+          id: String(args.p_document_id),
+          application_id: String(args.p_application_id),
+          user_id: String(args.p_user_id),
+          storage_bucket: "boarding-house-verification",
+          storage_path: String(args.p_storage_path),
+          uploaded_at: null,
+          upload_state: "uploading",
+          upload_started_at: new Date().toISOString(),
+          delete_after: String(args.p_delete_after),
+          deletion_started_at: null,
+        });
+        return { data: null, error: null };
+      }
+
       if (name === "confirm_owner_verification_document_atomic") {
         const idx = state.confirmAttempts;
         state.confirmAttempts += 1;
@@ -158,16 +247,21 @@ function createMockServiceClient() {
           (d) =>
             d.id === args.p_document_id &&
             d.application_id === args.p_application_id &&
-            d.user_id === args.p_user_id,
+            d.user_id === args.p_user_id &&
+            d.upload_state === "uploading",
         );
         if (!doc) return { data: null, error: { message: "verification_document_not_found" } };
         doc.uploaded_at = new Date().toISOString();
+        doc.upload_state = "confirmed";
         return { data: null, error: null };
       }
 
       if (name === "cancel_pending_owner_application_atomic") {
         if (state.cancelRpcThrows) throw state.cancelRpcThrows;
         if (state.cancelRpcError) return { data: null, error: state.cancelRpcError };
+        if (state.cancelRpcOverrideReturn) {
+          return { data: state.cancelRpcOverrideReturn, error: null };
+        }
         const matching = state.docs.filter(
           (d) => d.application_id === args.p_application_id && d.user_id === args.p_user_id,
         );
@@ -177,7 +271,16 @@ function createMockServiceClient() {
           doc.delete_after = nowIso;
         }
         return {
-          data: matching.map((d) => ({ id: d.id, storage_path: d.storage_path })),
+          data: matching
+            .filter((d) => d.upload_state !== "quarantined")
+            .map((d) => ({
+              id: d.id,
+              storage_bucket: d.storage_bucket,
+              storage_path: d.storage_path,
+              upload_state: d.upload_state,
+              can_delete_immediately:
+                d.upload_state === "confirmed" || d.upload_state === "upload_failed",
+            })),
           error: null,
         };
       }
@@ -239,41 +342,40 @@ function createMockServiceClient() {
           }
         }
         if (table === "owner_verification_documents") {
-          if (op === "insert" && payload) {
-            state.events.push(`db:doc:insert:${String(payload.storage_path)}`);
-            state.docs.push({
-              id: String(payload.id),
-              application_id: String(payload.application_id),
-              user_id: String(payload.user_id),
-              storage_path: String(payload.storage_path),
-              uploaded_at: (payload.uploaded_at as string | null) ?? null,
-              delete_after: (payload.delete_after as string | null) ?? null,
-              deletion_started_at: null,
-            });
-            return { data: null, error: null };
-          }
           if (op === "update" && payload) {
-            state.events.push(`db:doc:update:${String(eqFilters.id)}`);
-            const doc = state.docs.find((d) => d.id === eqFilters.id);
-            if (doc && "delete_after" in payload) {
-              doc.delete_after = (payload.delete_after as string | null) ?? null;
+            state.events.push(`db:doc:update:${String(eqFilters.id ?? (inFilters.id ?? []).join(","))}`);
+            const targetIds = inFilters.id ? (inFilters.id as string[]) : eqFilters.id ? [String(eqFilters.id)] : [];
+            for (const doc of state.docs) {
+              if (targetIds.length > 0 && !targetIds.includes(doc.id)) continue;
+              if ("delete_after" in payload) {
+                doc.delete_after = (payload.delete_after as string | null) ?? null;
+              }
+              if ("upload_state" in payload) {
+                doc.upload_state = payload.upload_state as DocRecord["upload_state"];
+              }
+              if ("uploaded_at" in payload) {
+                doc.uploaded_at = (payload.uploaded_at as string | null) ?? null;
+              }
             }
             return { data: null, error: null };
           }
           if (op === "delete") {
             const ids = (inFilters.id ?? []) as string[];
+            const allowedStates = (inFilters.upload_state ?? []) as string[];
             state.events.push(`db:doc:delete:${ids.join(",")}`);
             const remaining: DocRecord[] = [];
             for (const doc of state.docs) {
               const matchesId = ids.length === 0 || ids.includes(doc.id);
               const matchesApp = !eqFilters.application_id || doc.application_id === eqFilters.application_id;
               const matchesUser = !eqFilters.user_id || doc.user_id === eqFilters.user_id;
+              const matchesState =
+                allowedStates.length === 0 || allowedStates.includes(doc.upload_state);
               const matchesUploaded =
                 !("uploaded_at" in isFilters) || doc.uploaded_at === isFilters.uploaded_at;
               const matchesDeleting =
                 !("deletion_started_at" in isFilters) ||
                 doc.deletion_started_at === isFilters.deletion_started_at;
-              if (matchesId && matchesApp && matchesUser && matchesUploaded && matchesDeleting) {
+              if (matchesId && matchesApp && matchesUser && matchesState && matchesUploaded && matchesDeleting) {
                 state.deletedDocIds.push(doc.id);
               } else {
                 remaining.push(doc);
@@ -303,6 +405,16 @@ function createMockServiceClient() {
           }
         }
         if (table === "boarding_house_listings") {
+          if (inFilters.thumbnail_url) {
+            const candidates = inFilters.thumbnail_url as string[];
+            return {
+              data:
+                state.listingThumbnailUrl && candidates.includes(state.listingThumbnailUrl)
+                  ? [{ thumbnail_url: state.listingThumbnailUrl }]
+                  : [],
+              error: null,
+            };
+          }
           return {
             data: {
               id: LISTING_UUID,
@@ -326,33 +438,32 @@ function createMockServiceClient() {
           };
         }
         if (table === "boarding_house_offerings") {
+          if (inFilters.image_path) {
+            const candidates = inFilters.image_path as string[];
+            return {
+              data: state.existingOfferings
+                .filter((o) => o.image_path && candidates.includes(o.image_path))
+                .map((o) => ({ image_path: o.image_path })),
+              error: null,
+            };
+          }
           return {
-            data: [
-              {
-                id: "offering-old-1",
-                label: "Standard Bedspace",
-                image_path: VALID_ROOM_PATH,
-                has_aircon: false,
-                private_bathroom: false,
-              },
-            ],
+            data: state.existingOfferings,
             error: null,
           };
         }
         if (table === "boarding_house_photos") {
+          if (inFilters.storage_path) {
+            const candidates = inFilters.storage_path as string[];
+            return {
+              data: state.existingPhotos
+                .filter((p) => candidates.includes(p.storage_path))
+                .map((p) => ({ storage_path: p.storage_path })),
+              error: null,
+            };
+          }
           return {
-            data: [
-              {
-                id: "photo-approved-1",
-                storage_bucket: "boarding-house-photos",
-                storage_path: APPROVED_PHOTO_1,
-              },
-              {
-                id: "photo-approved-2",
-                storage_bucket: "boarding-house-photos",
-                storage_path: APPROVED_PHOTO_2,
-              },
-            ],
+            data: state.existingPhotos,
             error: null,
           };
         }
@@ -526,7 +637,7 @@ function makeListingUpdateFormData(): FormData {
 // Blocker #1 & #3: Serialized application confirmation, rollback, and withdrawal
 // ============================================================================
 
-test("submitOwnerApplication pre-registers docs with uploaded_at: null and confirms via locked confirm_owner_verification_document_atomic RPC", async () => {
+test("submitOwnerApplication registers durable upload fence via begin_owner_verification_document_upload_atomic and confirms via locked RPC", async () => {
   resetState();
   const { submitOwnerApplication } = await ownerActions;
 
@@ -535,8 +646,13 @@ test("submitOwnerApplication pre-registers docs with uploaded_at: null and confi
   assert.equal(state.docs.length, 2);
   for (const doc of state.docs) {
     assert.ok(typeof doc.uploaded_at === "string");
+    assert.equal(doc.upload_state, "confirmed");
   }
 
+  const beginCalls = state.rpcCalls.filter(
+    (c) => c.name === "begin_owner_verification_document_upload_atomic",
+  );
+  assert.equal(beginCalls.length, 2);
   const confirmCalls = state.rpcCalls.filter(
     (c) => c.name === "confirm_owner_verification_document_atomic",
   );
@@ -546,14 +662,14 @@ test("submitOwnerApplication pre-registers docs with uploaded_at: null and confi
   assert.equal(confirmCalls[0]?.args.p_document_id, state.docs[0]?.id);
   assert.equal(confirmCalls[1]?.args.p_document_id, state.docs[1]?.id);
 
-  // Ordering: doc insert -> storage upload -> locked confirm RPC for each document.
-  const firstInsert = state.events.findIndex((e) => e.startsWith("db:doc:insert:"));
+  // Ordering: fenced begin RPC -> storage upload -> locked confirm RPC for each document.
+  const firstBegin = state.events.findIndex((e) => e.startsWith("db:doc:begin:"));
   const firstUpload = state.events.findIndex((e) => e.startsWith("storage:upload:"));
   const firstConfirm = state.events.indexOf("rpc:confirm_owner_verification_document_atomic");
-  assert.ok(firstInsert >= 0 && firstUpload > firstInsert && firstConfirm > firstUpload);
+  assert.ok(firstBegin >= 0 && firstUpload > firstBegin && firstConfirm > firstUpload);
 });
 
-test("submitOwnerApplication locks & cancels application BEFORE removing files on lost upload response and includes pre-registered path", async () => {
+test("submitOwnerApplication retains unresolved thrown upload metadata (upload_state='uploading') while cleaning up terminal confirmed doc on cancellation", async () => {
   resetState({ uploadBehaviorByAttempt: ["ok", "throw"] });
   const { submitOwnerApplication } = await ownerActions;
 
@@ -567,9 +683,13 @@ test("submitOwnerApplication locks & cancels application BEFORE removing files o
   assert.ok(removeIdx > cancelIdx, "storage.remove must run strictly AFTER locked cancel RPC");
   assert.ok(deleteMetaIdx > removeIdx, "DB metadata delete must run strictly AFTER storage.remove succeeds");
 
-  // BOTH the uploaded identity doc AND the thrown/uncertain authority doc path must be removed!
-  assert.equal(state.removedPaths.length, 2);
-  assert.equal(state.docs.length, 0);
+  // Confirmed identity doc is cleaned up immediately; thrown/unresolved authority doc stays retained in 'uploading' state for grace-delayed retention purge!
+  assert.equal(state.removedPaths.length, 1);
+  assert.match(state.removedPaths[0] ?? "", /\/identity-/);
+  assert.equal(state.docs.length, 1);
+  assert.equal(state.docs[0]?.upload_state, "uploading");
+  assert.equal(state.docs[0]?.uploaded_at, null);
+  assert.ok(state.docs[0]?.delete_after !== null);
 });
 
 test("submitOwnerApplication aborts storage deletion if cancel_pending_owner_application_atomic fails (e.g. already approved)", async () => {
@@ -604,7 +724,7 @@ test("submitOwnerApplication retains owner_verification_documents metadata with 
   }
 });
 
-test("withdrawPendingOwnerApplication cancels under lock first, cleans storage, then removes metadata", async () => {
+test("withdrawPendingOwnerApplication cancels under lock first, cleans terminal bound storage, and quarantines unmatched historical paths without deleting objects", async () => {
   resetState({
     existingPendingApplicationId: APPLICATION_ID,
     docs: [
@@ -612,8 +732,23 @@ test("withdrawPendingOwnerApplication cancels under lock first, cleans storage, 
         id: "doc-1",
         application_id: APPLICATION_ID,
         user_id: OWNER_USER_ID,
+        storage_bucket: "boarding-house-verification",
         storage_path: `${OWNER_USER_ID}/${APPLICATION_ID}/identity-1-id.pdf`,
+        uploaded_at: "2026-12-01T00:00:00Z",
+        upload_state: "confirmed",
+        upload_started_at: "2026-12-01T00:00:00Z",
+        delete_after: "2027-01-01T00:00:00Z",
+        deletion_started_at: null,
+      },
+      {
+        id: "doc-historical-foreign",
+        application_id: APPLICATION_ID,
+        user_id: OWNER_USER_ID,
+        storage_bucket: "boarding-house-verification",
+        storage_path: "foreign-user/other-app/identity-1-evil.pdf",
         uploaded_at: null,
+        upload_state: "confirmed",
+        upload_started_at: "2026-12-01T00:00:00Z",
         delete_after: "2027-01-01T00:00:00Z",
         deletion_started_at: null,
       },
@@ -635,6 +770,8 @@ test("withdrawPendingOwnerApplication cancels under lock first, cleans storage, 
     `${OWNER_USER_ID}/${APPLICATION_ID}/identity-1-id.pdf`,
   ]);
   assert.deepEqual(state.deletedDocIds, ["doc-1"]);
+  const quarantined = state.docs.find((d) => d.id === "doc-historical-foreign");
+  assert.equal(quarantined?.upload_state, "quarantined");
   assert.ok(state.revalidatedPaths.includes("/owner/apply"));
 });
 
@@ -646,8 +783,11 @@ test("withdrawPendingOwnerApplication fails cleanly without touching storage if 
         id: "doc-1",
         application_id: APPLICATION_ID,
         user_id: OWNER_USER_ID,
+        storage_bucket: "boarding-house-verification",
         storage_path: `${OWNER_USER_ID}/${APPLICATION_ID}/identity-1-id.pdf`,
         uploaded_at: "2026-12-01T00:00:00Z",
+        upload_state: "confirmed",
+        upload_started_at: "2026-12-01T00:00:00Z",
         delete_after: "2027-01-01T00:00:00Z",
         deletion_started_at: null,
       },
@@ -699,6 +839,7 @@ test("updateOwnerListing reconciles committed write via durable operation receip
     listingRpcThrows: new Error("ECONNRESET after commit"),
     onListingRpcCall: (args) => {
       // Simulate Postgres committing the transaction + durable operation receipt before socket dropped.
+      applyCommittedListingUpdateToMockDb(args);
       const opId = String(args.p_operation_id);
       state.operations.set(opId, {
         operation_id: opId,
@@ -781,4 +922,24 @@ test("updateOwnerListing leaves receipt in committed status when retired storage
     "committed",
     "receipt must remain committed when retired cleanup failed",
   );
+});
+
+test("updateOwnerListing quarantines out-of-namespace historical listing photo paths without deleting them", async () => {
+  const foreignPhotoPath = `${OTHER_LISTING_UUID}/foreign-secret.webp`;
+  resetState({
+    existingPhotos: [
+      { id: "photo-approved-1", storage_bucket: "boarding-house-photos", storage_path: APPROVED_PHOTO_1 },
+      { id: "photo-approved-2", storage_bucket: "boarding-house-photos", storage_path: foreignPhotoPath },
+    ],
+  });
+  const { updateOwnerListing } = await ownerActions;
+
+  const result = await updateOwnerListing(LISTING_UUID, makeListingUpdateFormData());
+  assert.equal(result.error, undefined);
+  assert.equal(
+    state.removedPaths.includes(foreignPhotoPath),
+    false,
+    "cross-listing historical photo path must NEVER be deleted",
+  );
+  assert.deepEqual(state.removedPaths, [VALID_ROOM_PATH]);
 });

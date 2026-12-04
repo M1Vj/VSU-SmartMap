@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test, { mock } from "node:test";
 
 const VALID_BUG_ID = "550e8400-e29b-41d4-a716-446655440000";
+const OTHER_BUG_ID = "770e8400-e29b-41d4-a716-446655440099";
 const VALID_UPLOAD_ID = "6ba7b810-9dad-11d1-80b4-00c04fd430c8";
 
 let isAdmin = true;
@@ -27,9 +28,16 @@ let fetchReportResult: {
   },
   error: null,
 };
+let otherLegacyRows: Array<{ id: string; screenshot_url: string | null }> = [];
+let refCheckError: { message: string } | null = null;
 let deleteError: { message: string } | null = null;
 let deletedIds: string[] = [];
 let removedPaths: Array<{ bucket: string; paths: string[] }> = [];
+let removeErrorsByBucket: Record<
+  string,
+  { status?: number; statusCode?: number | string; code?: string; message: string } | Error | null
+> = {};
+let events: string[] = [];
 
 mock.module("next/cache", {
   namedExports: {
@@ -83,7 +91,33 @@ mock.module("@/lib/supabase/server-client", {
                 eq() {
                   return {
                     async maybeSingle() {
+                      events.push("db:fetch");
                       return fetchReportResult;
+                    },
+                  };
+                },
+                neq(_col: string, excludeId: string) {
+                  return {
+                    not(_col2: string, _op: string, _val: unknown) {
+                      return {
+                        order(_orderCol: string, _opts: { ascending: boolean }) {
+                          return {
+                            async range(from: number, to: number) {
+                              events.push("db:ref-check");
+                              if (refCheckError) {
+                                return { data: null, error: refCheckError };
+                              }
+                              const filtered = otherLegacyRows.filter(
+                                (r) => r.id !== excludeId && r.screenshot_url !== null,
+                              );
+                              return {
+                                data: filtered.slice(from, to + 1),
+                                error: null,
+                              };
+                            },
+                          };
+                        },
+                      };
                     },
                   };
                 },
@@ -92,6 +126,7 @@ mock.module("@/lib/supabase/server-client", {
             delete() {
               return {
                 async eq(_column: string, id: string) {
+                  events.push(`db:delete:${id}`);
                   deletedIds.push(id);
                   return { error: deleteError };
                 },
@@ -103,7 +138,15 @@ mock.module("@/lib/supabase/server-client", {
           from(bucket: string) {
             return {
               async remove(paths: string[]) {
+                events.push(`storage:remove:${bucket}:${paths.join(",")}`);
                 removedPaths.push({ bucket, paths });
+                const configuredError = removeErrorsByBucket[bucket];
+                if (configuredError instanceof Error) {
+                  throw configuredError;
+                }
+                if (configuredError) {
+                  return { data: null, error: configuredError };
+                }
                 return { data: [], error: null };
               },
             };
@@ -132,9 +175,13 @@ function reset() {
     },
     error: null,
   };
+  otherLegacyRows = [];
+  refCheckError = null;
   deleteError = null;
   deletedIds = [];
   removedPaths = [];
+  removeErrorsByBucket = {};
+  events = [];
 }
 
 test.beforeEach(reset);
@@ -255,7 +302,7 @@ test("updateBugReportStatusAction handles not-found and DB errors safely", async
   assert.deepEqual(errResult, { error: "Failed to update bug report status." });
 });
 
-test("deleteBugReportAction enforces auth, removes valid screenshot, and ignores unsafe URLs", async () => {
+test("deleteBugReportAction enforces auth and deletes owned Storage objects BEFORE deleting DB row", async () => {
   const { deleteBugReportAction } = await actionsModule;
 
   isAdmin = false;
@@ -265,6 +312,7 @@ test("deleteBugReportAction enforces auth, removes valid screenshot, and ignores
   );
   assert.equal(serviceClientCreations, 0);
 
+  // Owned legacy screenshot URL: ref check -> storage remove -> DB delete
   reset();
   const okResult = await deleteBugReportAction(VALID_BUG_ID);
   assert.deepEqual(okResult, { success: true });
@@ -276,23 +324,11 @@ test("deleteBugReportAction enforces auth, removes valid screenshot, and ignores
     },
   ]);
   assert.deepEqual(revalidatedPaths, ["/admin/bugs", "/admin"]);
+  const legacyRemoveIdx = events.findIndex((e) => e.startsWith("storage:remove:smartmap-bucket:"));
+  const dbDeleteIdx = events.indexOf(`db:delete:${VALID_BUG_ID}`);
+  assert.ok(legacyRemoveIdx >= 0 && dbDeleteIdx > legacyRemoveIdx);
 
-  // Unsafe foreign URL must not trigger storage removal
-  reset();
-  fetchReportResult = {
-    data: {
-      id: VALID_BUG_ID,
-      screenshot_object_path: null,
-      screenshot_url:
-        "https://evil.example/storage/v1/object/public/smartmap-bucket/facilities/123/hero.webp",
-    },
-    error: null,
-  };
-  const safeSkipResult = await deleteBugReportAction(VALID_BUG_ID);
-  assert.deepEqual(safeSkipResult, { success: true });
-  assert.equal(removedPaths.length, 0);
-
-  // Private screenshot_object_path removes from bug-report-screenshots bucket
+  // Owned private screenshot_object_path: storage remove -> DB delete
   reset();
   fetchReportResult = {
     data: {
@@ -310,18 +346,163 @@ test("deleteBugReportAction enforces auth, removes valid screenshot, and ignores
       paths: [`${VALID_BUG_ID}/${VALID_UPLOAD_ID}.webp`],
     },
   ]);
+  assert.ok(
+    events.indexOf(`db:delete:${VALID_BUG_ID}`) >
+      events.findIndex((e) => e.startsWith("storage:remove:bug-report-screenshots:")),
+  );
+});
 
-  // Malformed private screenshot_object_path is ignored safely
+test("deleteBugReportAction rejects and skips deleting any Storage path outside the target bug report's exact <bugId>/ folder", async () => {
+  const { deleteBugReportAction } = await actionsModule;
+
+  const unownedCases: Array<{
+    label: string;
+    screenshot_object_path: string | null;
+    screenshot_url: string | null;
+  }> = [
+    {
+      label: "cross-report private screenshot_object_path",
+      screenshot_object_path: `${OTHER_BUG_ID}/${VALID_UPLOAD_ID}.webp`,
+      screenshot_url: null,
+    },
+    {
+      label: "malformed traversal private screenshot_object_path",
+      screenshot_object_path: `../${VALID_UPLOAD_ID}.webp`,
+      screenshot_url: null,
+    },
+    {
+      label: "cross-report legacy URL",
+      screenshot_object_path: null,
+      screenshot_url: `https://project.supabase.co/storage/v1/object/public/smartmap-bucket/bug-reports/${OTHER_BUG_ID}/${VALID_UPLOAD_ID}.webp`,
+    },
+    {
+      label: "cross-report relative legacy path",
+      screenshot_object_path: null,
+      screenshot_url: `bug-reports/${OTHER_BUG_ID}/screenshot-1.webp`,
+    },
+    {
+      label: "broad hex folder legacy path",
+      screenshot_object_path: null,
+      screenshot_url: `https://project.supabase.co/storage/v1/object/public/smartmap-bucket/bug-reports/deadbeef/shot.webp`,
+    },
+    {
+      label: "non-webp legacy filename inside report folder",
+      screenshot_object_path: null,
+      screenshot_url: `https://project.supabase.co/storage/v1/object/public/smartmap-bucket/bug-reports/${VALID_BUG_ID}/shot.png`,
+    },
+    {
+      label: "foreign origin legacy URL",
+      screenshot_object_path: null,
+      screenshot_url:
+        "https://evil.example/storage/v1/object/public/smartmap-bucket/facilities/123/hero.webp",
+    },
+  ];
+
+  for (const tc of unownedCases) {
+    reset();
+    fetchReportResult = {
+      data: {
+        id: VALID_BUG_ID,
+        screenshot_object_path: tc.screenshot_object_path,
+        screenshot_url: tc.screenshot_url,
+      },
+      error: null,
+    };
+    const result = await deleteBugReportAction(VALID_BUG_ID);
+    assert.deepEqual(result, { success: true }, tc.label);
+    assert.equal(removedPaths.length, 0, `Must NEVER call storage.remove for: ${tc.label}`);
+    assert.deepEqual(deletedIds, [VALID_BUG_ID], tc.label);
+  }
+});
+
+test("deleteBugReportAction skips legacy object deletion if another bug_reports row still references it", async () => {
+  const { deleteBugReportAction } = await actionsModule;
+  const sharedUrl = `https://project.supabase.co/storage/v1/object/public/smartmap-bucket/bug-reports/${VALID_BUG_ID}/${VALID_UPLOAD_ID}.webp`;
+
   reset();
   fetchReportResult = {
     data: {
       id: VALID_BUG_ID,
-      screenshot_object_path: `../${VALID_UPLOAD_ID}.webp`,
+      screenshot_object_path: null,
+      screenshot_url: sharedUrl,
+    },
+    error: null,
+  };
+  otherLegacyRows = [
+    {
+      id: OTHER_BUG_ID,
+      screenshot_url: `${sharedUrl}?shared=1`,
+    },
+  ];
+
+  const result = await deleteBugReportAction(VALID_BUG_ID);
+  assert.deepEqual(result, { success: true });
+  assert.equal(removedPaths.length, 0);
+  assert.deepEqual(deletedIds, [VALID_BUG_ID]);
+});
+
+test("deleteBugReportAction preserves the bug_reports row and returns retryable error when Storage removal or ref check fails", async () => {
+  const { deleteBugReportAction } = await actionsModule;
+
+  // Case 1: Private storage removal returns 500 error -> DB row preserved!
+  reset();
+  fetchReportResult = {
+    data: {
+      id: VALID_BUG_ID,
+      screenshot_object_path: `${VALID_BUG_ID}/${VALID_UPLOAD_ID}.webp`,
       screenshot_url: null,
     },
     error: null,
   };
-  const malformedPrivateResult = await deleteBugReportAction(VALID_BUG_ID);
-  assert.deepEqual(malformedPrivateResult, { success: true });
+  removeErrorsByBucket["bug-report-screenshots"] = {
+    status: 500,
+    message: "Storage timeout",
+  };
+  const privateErr = await deleteBugReportAction(VALID_BUG_ID);
+  assert.ok(privateErr.error);
+  assert.match(privateErr.error, /retry/i);
+  assert.equal(deletedIds.length, 0);
+  assert.equal(revalidatedPaths.length, 0);
+
+  // Case 2: Legacy storage removal throws network error -> DB row preserved!
+  reset();
+  removeErrorsByBucket["smartmap-bucket"] = new Error("Network reset");
+  const legacyErr = await deleteBugReportAction(VALID_BUG_ID);
+  assert.ok(legacyErr.error);
+  assert.match(legacyErr.error, /retry/i);
+  assert.equal(deletedIds.length, 0);
+  assert.equal(revalidatedPaths.length, 0);
+
+  // Case 3: Reference check query fails -> neither storage nor DB row deleted!
+  reset();
+  refCheckError = { message: "DB connection error" };
+  const refErr = await deleteBugReportAction(VALID_BUG_ID);
+  assert.ok(refErr.error);
+  assert.match(refErr.error, /retry/i);
   assert.equal(removedPaths.length, 0);
+  assert.equal(deletedIds.length, 0);
+  assert.equal(revalidatedPaths.length, 0);
+});
+
+test("deleteBugReportAction deletes DB row cleanly when Storage removal returns 404 (object already gone)", async () => {
+  const { deleteBugReportAction } = await actionsModule;
+
+  reset();
+  fetchReportResult = {
+    data: {
+      id: VALID_BUG_ID,
+      screenshot_object_path: `${VALID_BUG_ID}/${VALID_UPLOAD_ID}.webp`,
+      screenshot_url: null,
+    },
+    error: null,
+  };
+  removeErrorsByBucket["bug-report-screenshots"] = {
+    status: 404,
+    message: "Object not found",
+  };
+
+  const result = await deleteBugReportAction(VALID_BUG_ID);
+  assert.deepEqual(result, { success: true });
+  assert.deepEqual(deletedIds, [VALID_BUG_ID]);
+  assert.deepEqual(revalidatedPaths, ["/admin/bugs", "/admin"]);
 });

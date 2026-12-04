@@ -7,7 +7,7 @@ import { canAccessOwnerArea } from "@/lib/auth/roles";
 import { getSupabaseServiceRoleClient } from "@/lib/supabase/server-client";
 import { OwnerApplicationForm } from "@/components/owner/owner-application-form";
 import { WithdrawApplicationButton } from "@/components/owner/withdraw-application-button";
-import { VERIFICATION_DOCUMENT_BUCKET } from "@/lib/storage/verification-document-path";
+import { isValidOwnerVerificationDocumentBinding } from "@/lib/storage/verification-document-path";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -25,6 +25,7 @@ type VerificationDocumentRow = {
   storage_bucket: string;
   storage_path: string;
   uploaded_at: string | null;
+  upload_state: string | null;
   deletion_started_at: string | null;
   delete_after: string | null;
 };
@@ -39,20 +40,25 @@ function hasConfirmedVerificationDocuments(
     /[.*+?^${}()|[\]\\]/g,
     "\\$&",
   );
-  const identityPattern = new RegExp(
-    `^${escapedPrefix}identity-[0-9]{1,16}-[a-z0-9.-]*$`,
-    "i",
-  );
-  const authorityPattern = new RegExp(
-    `^${escapedPrefix}authority-[0-9]{1,16}-[a-z0-9.-]*$`,
-    "i",
-  );
+  const identityPattern = new RegExp(`^${escapedPrefix}identity-`, "i");
+  const authorityPattern = new RegExp(`^${escapedPrefix}authority-`, "i");
 
   let hasIdentity = false;
   let hasAuthority = false;
   for (const doc of docs) {
-    if (doc.storage_bucket !== VERIFICATION_DOCUMENT_BUCKET) continue;
-    if (!doc.uploaded_at || doc.deletion_started_at) continue;
+    if (
+      !isValidOwnerVerificationDocumentBinding({
+        storageBucket: doc.storage_bucket,
+        storagePath: doc.storage_path,
+        userId,
+        applicationId,
+      })
+    ) {
+      continue;
+    }
+    if (doc.upload_state !== "confirmed" || !doc.uploaded_at || doc.deletion_started_at) {
+      continue;
+    }
     if (doc.delete_after && Date.parse(doc.delete_after) <= nowMs) continue;
     if (identityPattern.test(doc.storage_path)) hasIdentity = true;
     if (authorityPattern.test(doc.storage_path)) hasAuthority = true;
@@ -80,7 +86,7 @@ export default async function OwnerApplyPage() {
   if (application?.status === "pending") {
     const { data: docRows } = await serviceClient
       .from("owner_verification_documents")
-      .select("id, storage_bucket, storage_path, uploaded_at, deletion_started_at, delete_after")
+      .select("id, storage_bucket, storage_path, uploaded_at, upload_state, deletion_started_at, delete_after")
       .eq("application_id", application.id)
       .eq("user_id", session.user.id);
     pendingDocumentsConfirmed = hasConfirmedVerificationDocuments(

@@ -19,10 +19,12 @@ import {
   computeListingRequiresReview,
   hasPdfMagicBytes,
   isValidKeptOfferingImagePath,
+  isValidListingPhotoNamespacePath,
   normalizeVerificationDocumentFilename,
   resolveListingAmenityFlags,
   type ExistingOfferingSnapshot,
 } from "@/lib/boarding-houses/owner-security";
+import { filterSafeRetiredListingPaths } from "@/lib/boarding-houses/listing-write-recovery";
 import {
   assertOwnerAction,
   getAuthorizedSession,
@@ -34,6 +36,7 @@ import { STORAGE_LIMITS } from "@/lib/constants/storage";
 import {
   VERIFICATION_DOCUMENT_BUCKET,
   buildVerificationDocumentPath,
+  isValidOwnerVerificationDocumentBinding,
   type VerificationDocumentLabel,
 } from "@/lib/storage/verification-document-path";
 import {
@@ -140,28 +143,41 @@ async function lookupListingWriteOperation(
 
 async function finalizeCommittedListingMedia(
   serviceClient: ReturnType<typeof getSupabaseServiceRoleClient>,
+  listingId: string,
   operationId: string,
   retiredPaths: string[],
 ): Promise<void> {
   let retiredCleanupSucceeded = true;
   if (retiredPaths.length > 0) {
-    try {
-      const { error: storageCleanupError } = await serviceClient.storage
-        .from(PHOTO_BUCKET)
-        .remove(retiredPaths);
-      if (storageCleanupError) {
-        retiredCleanupSucceeded = false;
-        console.error(
-          "updateOwnerListing post-commit storage cleanup failed",
-          storageCleanupError,
-        );
-      }
-    } catch (cleanupThrown) {
+    const filtered = await filterSafeRetiredListingPaths({
+      serviceClient,
+      listingId,
+      candidatePaths: retiredPaths,
+    });
+    if (!filtered.ok) {
       retiredCleanupSucceeded = false;
       console.error(
-        "updateOwnerListing post-commit storage cleanup threw",
-        cleanupThrown,
+        "updateOwnerListing post-commit reference validation failed",
       );
+    } else if (filtered.safeToDelete.length > 0) {
+      try {
+        const { error: storageCleanupError } = await serviceClient.storage
+          .from(PHOTO_BUCKET)
+          .remove(filtered.safeToDelete);
+        if (storageCleanupError) {
+          retiredCleanupSucceeded = false;
+          console.error(
+            "updateOwnerListing post-commit storage cleanup failed",
+            storageCleanupError,
+          );
+        }
+      } catch (cleanupThrown) {
+        retiredCleanupSucceeded = false;
+        console.error(
+          "updateOwnerListing post-commit storage cleanup threw",
+          cleanupThrown,
+        );
+      }
     }
   }
 
@@ -191,7 +207,10 @@ async function finalizeCommittedListingMedia(
 
 type CancelledDocumentRow = {
   id?: string | null;
+  storage_bucket?: string | null;
   storage_path?: string | null;
+  upload_state?: string | null;
+  can_delete_immediately?: boolean | null;
 };
 
 async function cancelAndCleanupPendingOwnerApplication(
@@ -243,27 +262,64 @@ async function cancelAndCleanupPendingOwnerApplication(
   const cancelledRows = Array.isArray(cancelData)
     ? (cancelData as CancelledDocumentRow[])
     : [];
-  const docIds = Array.from(
-    new Set(
-      cancelledRows
-        .map((row) => row.id)
-        .filter((id): id is string => typeof id === "string" && id.length > 0),
-    ),
-  );
-  const paths = Array.from(
-    new Set(
-      cancelledRows
-        .map((row) => row.storage_path)
-        .filter((path): path is string => typeof path === "string" && path.length > 0),
-    ),
-  );
 
-  if (paths.length > 0) {
+  const quarantineDocIds: string[] = [];
+  const immediateDocIds: string[] = [];
+  const immediatePaths: string[] = [];
+
+  for (const row of cancelledRows) {
+    const docId = typeof row.id === "string" && row.id.length > 0 ? row.id : null;
+    const bucket = row.storage_bucket ?? VERIFICATION_DOCUMENT_BUCKET;
+    const path = row.storage_path ?? null;
+
+    if (
+      !isValidOwnerVerificationDocumentBinding({
+        storageBucket: bucket,
+        storagePath: path,
+        userId,
+        applicationId,
+      })
+    ) {
+      // Quarantine unmatched historical paths without ever deleting Storage objects.
+      if (docId) quarantineDocIds.push(docId);
+      continue;
+    }
+
+    // Cancellation must NEVER finalize/delete metadata for an unresolved upload
+    // (`upload_state = 'uploading'`). Retain it with expedited delete_after for
+    // the scheduled retention purger once external Storage work has settled.
+    const isTerminalUploadState =
+      row.can_delete_immediately === true
+      && (row.upload_state === "confirmed" || row.upload_state === "upload_failed");
+    if (!isTerminalUploadState) {
+      continue;
+    }
+
+    if (docId) immediateDocIds.push(docId);
+    if (path) immediatePaths.push(path);
+  }
+
+  if (quarantineDocIds.length > 0) {
+    try {
+      await serviceClient
+        .from("owner_verification_documents")
+        .update({ upload_state: "quarantined", uploaded_at: null })
+        .eq("application_id", applicationId)
+        .in("id", Array.from(new Set(quarantineDocIds)));
+    } catch {
+      console.error("cancelAndCleanupPendingOwnerApplication quarantine update threw");
+    }
+  }
+
+  const uniqueImmediateDocIds = Array.from(new Set(immediateDocIds));
+  const uniqueImmediatePaths = Array.from(new Set(immediatePaths));
+
+  if (uniqueImmediatePaths.length > 0) {
     let storageRemoved = false;
     try {
       const { error: storageCleanupError } = await serviceClient.storage
         .from(VERIFICATION_DOCUMENT_BUCKET)
-        .remove(paths);
+        .remove(uniqueImmediatePaths);
       if (storageCleanupError) {
         console.error(
           "cancelAndCleanupPendingOwnerApplication storage cleanup failed",
@@ -282,14 +338,15 @@ async function cancelAndCleanupPendingOwnerApplication(
     // Retain owner_verification_documents rows (with expedited delete_after)
     // whenever Storage removal fails or is uncertain so the retention purger
     // finishes cleaning up the private bytes.
-    if (storageRemoved && docIds.length > 0) {
+    if (storageRemoved && uniqueImmediateDocIds.length > 0) {
       try {
         const { error: confirmDeleteError } = await serviceClient
           .from("owner_verification_documents")
           .delete()
           .eq("application_id", applicationId)
           .eq("user_id", userId)
-          .in("id", docIds)
+          .in("id", uniqueImmediateDocIds)
+          .in("upload_state", ["confirmed", "upload_failed"])
           .is("uploaded_at", null)
           .is("deletion_started_at", null);
         if (confirmDeleteError) {
@@ -943,7 +1000,7 @@ export async function updateOwnerListing(
     );
   const pathsToDeleteAfterCommit = Array.from(
     new Set([...removedGalleryPaths, ...orphanOfferingImagePaths]),
-  );
+  ).filter((path) => isValidListingPhotoNamespacePath(path, current.id));
 
   const aggregates = deriveListingAggregates(parsed.data.offerings);
   const amenityFlags = resolveListingAmenityFlags({
@@ -1098,10 +1155,12 @@ export async function updateOwnerListing(
   }
 
   // Only after the atomic Postgres transaction is confirmed committed (either
-  // directly or via its durable operation receipt), remove retired objects and
-  // mark the operation reconciled once cleanup succeeds.
+  // directly or via its durable operation receipt), validate namespace and live
+  // references, remove retired objects, and mark the operation reconciled once
+  // cleanup succeeds.
   await finalizeCommittedListingMedia(
     serviceClient,
+    current.id,
     operationId,
     pathsToDeleteAfterCommit,
   );
@@ -1136,6 +1195,24 @@ export async function updateOwnerListing(
   };
 }
 
+function isUncertainStorageUploadError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return true;
+  const record = error as { status?: unknown; statusCode?: unknown; message?: unknown };
+  const status =
+    typeof record.statusCode === "number"
+      ? record.statusCode
+      : typeof record.status === "number"
+        ? record.status
+        : typeof record.statusCode === "string" && /^\d+$/.test(record.statusCode)
+          ? Number(record.statusCode)
+          : null;
+  if (status !== null && status >= 500) return true;
+  const message = typeof record.message === "string" ? record.message : "";
+  return /timeout|timed out|etimedout|econnreset|socket|network|fetch failed|502|503|504/i.test(
+    message,
+  );
+}
+
 async function uploadVerificationDocument({
   applicationId,
   userId,
@@ -1150,6 +1227,7 @@ async function uploadVerificationDocument({
   const serviceClient = getSupabaseServiceRoleClient();
   const documentId = randomUUID();
   const now = Date.now();
+  const deleteAfterIso = new Date(now + 90 * 24 * 60 * 60 * 1000).toISOString();
   const normalizedFilename = normalizeVerificationDocumentFilename(
     document.originalFilename,
     document.contentType,
@@ -1161,27 +1239,36 @@ async function uploadVerificationDocument({
     timestamp: now,
     filename: normalizedFilename,
   });
-  const { error: rowError } = await serviceClient
-    .from("owner_verification_documents")
-    .insert({
-      id: documentId,
-      application_id: applicationId,
-      user_id: userId,
-      storage_bucket: VERIFICATION_DOCUMENT_BUCKET,
-      storage_path: storagePath,
-      original_filename: document.originalFilename,
-      mime_type: document.contentType,
-      size_bytes: document.bytes.byteLength,
-      uploaded_at: null,
-      delete_after: new Date(now + 90 * 24 * 60 * 60 * 1000).toISOString(),
-    });
 
-  if (rowError) {
-    console.error("uploadVerificationDocument row insert failed");
+  // Durable upload fence: register row under the owner_applications FOR UPDATE
+  // lock in upload_state = 'uploading' before starting external Storage work.
+  let beginError: unknown = null;
+  try {
+    const beginResult = await serviceClient.rpc(
+      "begin_owner_verification_document_upload_atomic",
+      {
+        p_application_id: applicationId,
+        p_user_id: userId,
+        p_document_id: documentId,
+        p_storage_path: storagePath,
+        p_original_filename: document.originalFilename,
+        p_mime_type: document.contentType,
+        p_size_bytes: document.bytes.byteLength,
+        p_delete_after: deleteAfterIso,
+      },
+    );
+    beginError = beginResult.error;
+  } catch {
+    beginError = new Error("begin upload rpc threw");
+  }
+
+  if (beginError) {
+    console.error("uploadVerificationDocument upload fence registration failed");
     return { error: "Could not save your documents. Please try again." };
   }
 
   let uploadError: unknown = null;
+  let uploadUncertain = false;
   try {
     const uploadResult = await serviceClient.storage
       .from(VERIFICATION_DOCUMENT_BUCKET)
@@ -1190,15 +1277,25 @@ async function uploadVerificationDocument({
         upsert: false,
       });
     uploadError = uploadResult.error;
+    if (uploadError) {
+      uploadUncertain = isUncertainStorageUploadError(uploadError);
+    }
   } catch {
     uploadError = new Error("storage upload threw");
+    uploadUncertain = true;
   }
 
   if (uploadError) {
     console.error("uploadVerificationDocument upload failed");
+    // On definitive rejection, mark terminal `upload_failed` + expedite delete_after.
+    // On uncertain/thrown upload, keep `upload_state = 'uploading'` so cancellation
+    // will not finalize metadata while external Storage work may still be in flight.
+    const updatePatch = uploadUncertain
+      ? { delete_after: new Date(now).toISOString() }
+      : { upload_state: "upload_failed", delete_after: new Date(now).toISOString() };
     const { error: retentionError } = await serviceClient
       .from("owner_verification_documents")
-      .update({ delete_after: new Date(now).toISOString() })
+      .update(updatePatch)
       .eq("id", documentId);
     if (retentionError) {
       console.error("uploadVerificationDocument retention expedite failed");

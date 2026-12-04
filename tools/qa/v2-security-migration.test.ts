@@ -38,22 +38,51 @@ test("v2 security migration creates private bug-report-screenshots bucket and st
   );
 });
 
-test("v2 security migration reconciles verified retained pending docs and hardens owner application RPCs under a shared row lock", async () => {
+test("v2 security migration enforces single strict verification path contract, upload fence, positive metadata reconciliation, quarantine, and retention claim hardening", async () => {
   const sql = await migrationSql();
   assert.match(
     sql,
-    /ALTER TABLE public\.owner_verification_documents ADD COLUMN IF NOT EXISTS uploaded_at TIMESTAMPTZ/,
+    /ALTER TABLE public\.owner_verification_documents ADD COLUMN IF NOT EXISTS uploaded_at TIMESTAMPTZ, ADD COLUMN IF NOT EXISTS upload_state TEXT NOT NULL DEFAULT 'uploading', ADD COLUMN IF NOT EXISTS upload_started_at TIMESTAMPTZ/,
   );
-  // Verified evidence reconciliation joins storage.objects and validates bucket, path binding, and non-zero size.
   assert.match(
     sql,
-    /UPDATE public\.owner_verification_documents AS doc SET uploaded_at = COALESCE\(obj\.created_at, doc\.created_at, pg_catalog\.now\(\)\) FROM public\.owner_applications AS app JOIN storage\.objects AS obj ON obj\.bucket_id = 'boarding-house-verification'/,
+    /owner_verification_documents_upload_state_check CHECK \( upload_state IN \('uploading', 'confirmed', 'upload_failed', 'quarantined'\) \)/,
+  );
+  assert.match(
+    sql,
+    /CREATE OR REPLACE FUNCTION public\.is_valid_owner_verification_document_binding\( p_bucket TEXT, p_path TEXT, p_user_id UUID, p_application_id UUID \) RETURNS BOOLEAN LANGUAGE sql IMMUTABLE SET search_path = ''/,
+  );
+  assert.match(sql, /p_path NOT LIKE '%\.\.%'/);
+  assert.match(sql, /\/\(identity\|authority\)-\[0-9\]\{1,16\}-\[a-z0-9\.-\]\+\$/);
+  assert.match(
+    sql,
+    /REVOKE ALL ON FUNCTION public\.is_valid_owner_verification_document_binding\(TEXT, TEXT, UUID, UUID\) FROM PUBLIC, anon, authenticated, service_role/,
+  );
+  assert.match(
+    sql,
+    /GRANT EXECUTE ON FUNCTION public\.is_valid_owner_verification_document_binding\(TEXT, TEXT, UUID, UUID\) TO service_role/,
+  );
+
+  // Migration quarantines unmatched rows without deleting any Storage object.
+  assert.match(
+    sql,
+    /UPDATE public\.owner_verification_documents AS doc SET upload_state = 'quarantined', uploaded_at = NULL WHERE NOT public\.is_valid_owner_verification_document_binding/,
+  );
+
+  // Verified evidence reconciliation requires strict path binding AND positive trustworthy metadata size (NO IS NULL escape hatch!).
+  assert.match(
+    sql,
+    /UPDATE public\.owner_verification_documents AS doc SET uploaded_at = COALESCE\(obj\.created_at, doc\.created_at, pg_catalog\.now\(\)\), upload_state = 'confirmed' FROM public\.owner_applications AS app JOIN storage\.objects AS obj ON obj\.bucket_id = 'boarding-house-verification'/,
   );
   assert.match(sql, /AND app\.status = 'pending'::public\.owner_application_status/);
   assert.match(sql, /AND obj\.name = doc\.storage_path/);
   assert.match(sql, /AND doc\.uploaded_at IS NULL/);
-  assert.match(sql, /\/\(identity\|authority\)-\[0-9\]\{1,16\}-\[a-z0-9\.-\]\*\$/);
-  assert.match(sql, /\(obj\.metadata->>'size'\)::BIGINT > 0/);
+  assert.match(sql, /AND \(obj\.metadata->>'size'\) IS NOT NULL AND \(obj\.metadata->>'size'\) ~ '\^\[1-9\]\[0-9\]\*\$'/);
+  assert.doesNotMatch(
+    sql,
+    /\(obj\.metadata->>'size'\) IS NULL/,
+    "reconciliation must never allow NULL/unknown object size",
+  );
 
   assert.match(
     sql,
@@ -76,11 +105,10 @@ test("v2 security migration reconciles verified retained pending docs and harden
     /CREATE OR REPLACE FUNCTION public\.approve_owner_application\( p_application_id UUID, p_reviewer_id UUID, p_reviewer_note TEXT DEFAULT NULL \)[\s\S]*SECURITY DEFINER SET search_path = ''/,
   );
   assert.match(sql, /FROM public\.owner_applications WHERE id = p_application_id FOR UPDATE/);
-  assert.match(sql, /doc\.storage_bucket = 'boarding-house-verification'/);
-  const uploadedAtChecks = sql.match(/doc\.uploaded_at IS NOT NULL/g) ?? [];
-  assert.equal(uploadedAtChecks.length, 2, "both identity and authority queries must require uploaded_at IS NOT NULL");
-  assert.match(sql, /\/identity-\[0-9\]\{1,16\}-\[a-z0-9\.-\]\*\$/);
-  assert.match(sql, /\/authority-\[0-9\]\{1,16\}-\[a-z0-9\.-\]\*\$/);
+  const confirmedStateChecks = sql.match(/doc\.upload_state = 'confirmed' AND doc\.uploaded_at IS NOT NULL/g) ?? [];
+  assert.equal(confirmedStateChecks.length, 2, "both identity and authority queries must require upload_state = 'confirmed' and uploaded_at IS NOT NULL");
+  assert.match(sql, /\/identity-\[0-9\]\{1,16\}-\[a-z0-9\.-\]\+\$/);
+  assert.match(sql, /\/authority-\[0-9\]\{1,16\}-\[a-z0-9\.-\]\+\$/);
   assert.match(sql, /IF NOT \(v_has_identity AND v_has_authority\) THEN RAISE EXCEPTION/);
   assert.match(
     sql,
@@ -91,11 +119,27 @@ test("v2 security migration reconciles verified retained pending docs and harden
     /GRANT EXECUTE ON FUNCTION public\.approve_owner_application\(UUID, UUID, TEXT\) TO service_role/,
   );
 
+  // Durable upload fence RPC under owner_applications FOR UPDATE lock.
+  assert.match(
+    sql,
+    /CREATE OR REPLACE FUNCTION public\.begin_owner_verification_document_upload_atomic\( p_application_id UUID, p_user_id UUID, p_document_id UUID, p_storage_path TEXT, p_original_filename TEXT, p_mime_type TEXT, p_size_bytes BIGINT, p_delete_after TIMESTAMPTZ \)[\s\S]*SECURITY DEFINER SET search_path = ''/,
+  );
+  assert.match(
+    sql,
+    /REVOKE ALL ON FUNCTION public\.begin_owner_verification_document_upload_atomic\( UUID, UUID, UUID, TEXT, TEXT, TEXT, BIGINT, TIMESTAMPTZ \) FROM PUBLIC, anon, authenticated, service_role/,
+  );
+  assert.match(
+    sql,
+    /GRANT EXECUTE ON FUNCTION public\.begin_owner_verification_document_upload_atomic\( UUID, UUID, UUID, TEXT, TEXT, TEXT, BIGINT, TIMESTAMPTZ \) TO service_role/,
+  );
+
   // Confirm and cancel RPCs share the exact same owner_applications FOR UPDATE lock.
   assert.match(
     sql,
     /CREATE OR REPLACE FUNCTION public\.confirm_owner_verification_document_atomic\( p_application_id UUID, p_user_id UUID, p_document_id UUID \)[\s\S]*SECURITY DEFINER SET search_path = ''/,
   );
+  assert.match(sql, /SET uploaded_at = pg_catalog\.now\(\), upload_state = 'confirmed'/);
+  assert.match(sql, /AND upload_state = 'uploading'/);
   assert.match(
     sql,
     /REVOKE ALL ON FUNCTION public\.confirm_owner_verification_document_atomic\(UUID, UUID, UUID\) FROM PUBLIC, anon, authenticated, service_role/,
@@ -107,12 +151,12 @@ test("v2 security migration reconciles verified retained pending docs and harden
 
   assert.match(
     sql,
-    /CREATE OR REPLACE FUNCTION public\.cancel_pending_owner_application_atomic\( p_application_id UUID, p_user_id UUID, p_reason TEXT DEFAULT NULL \)[\s\S]*SECURITY DEFINER SET search_path = ''/,
+    /CREATE OR REPLACE FUNCTION public\.cancel_pending_owner_application_atomic\( p_application_id UUID, p_user_id UUID, p_reason TEXT DEFAULT NULL \) RETURNS TABLE \( id UUID, storage_bucket TEXT, storage_path TEXT, upload_state TEXT, can_delete_immediately BOOLEAN \)[\s\S]*SECURITY DEFINER SET search_path = ''/,
   );
   assert.match(sql, /SET status = 'withdrawn'::public\.owner_application_status/);
   assert.match(
     sql,
-    /UPDATE public\.owner_verification_documents AS doc SET uploaded_at = NULL, delete_after = LEAST\(COALESCE\(doc\.delete_after, pg_catalog\.now\(\)\), pg_catalog\.now\(\)\)/,
+    /\(doc\.upload_state IN \('confirmed', 'upload_failed'\)\) AS can_delete_immediately/,
   );
   assert.match(
     sql,
@@ -121,6 +165,22 @@ test("v2 security migration reconciles verified retained pending docs and harden
   assert.match(
     sql,
     /GRANT EXECUTE ON FUNCTION public\.cancel_pending_owner_application_atomic\(UUID, UUID, TEXT\) TO service_role/,
+  );
+
+  // Retention claim RPC enforces strict binding, skips quarantined rows, and applies a 10-minute grace window to uploading rows.
+  assert.match(
+    sql,
+    /CREATE OR REPLACE FUNCTION public\.claim_expired_verification_documents\( p_now TIMESTAMPTZ, p_limit INTEGER DEFAULT 100, p_lease_seconds INTEGER DEFAULT 900 \) RETURNS TABLE \( id UUID, user_id UUID, application_id UUID, storage_bucket TEXT, storage_path TEXT, claim_token UUID \)[\s\S]*SECURITY DEFINER SET search_path = ''/,
+  );
+  assert.match(sql, /AND document\.upload_state <> 'quarantined'/);
+  assert.match(sql, /< p_now - INTERVAL '10 minutes'/);
+  assert.match(
+    sql,
+    /REVOKE ALL ON FUNCTION public\.claim_expired_verification_documents\(TIMESTAMPTZ, INTEGER, INTEGER\) FROM PUBLIC, anon, authenticated, service_role/,
+  );
+  assert.match(
+    sql,
+    /GRANT EXECUTE ON FUNCTION public\.claim_expired_verification_documents\(TIMESTAMPTZ, INTEGER, INTEGER\) TO service_role/,
   );
 });
 
@@ -198,8 +258,12 @@ test("v2 security migration revokes direct authenticated boarding-house writes a
   );
 });
 
-test("v2 security migration creates atomic map suggestion approval RPC with mandatory review bindings and target row locks", async () => {
+test("v2 security migration creates atomic map suggestion approval RPC with mandatory review bindings, stored room lock binding, and reviewer audit columns", async () => {
   const sql = await migrationSql();
+  assert.match(
+    sql,
+    /ALTER TABLE public\.suggestions ADD COLUMN IF NOT EXISTS reviewed_by UUID REFERENCES auth\.users\(id\) ON DELETE SET NULL, ADD COLUMN IF NOT EXISTS reviewed_at TIMESTAMPTZ/,
+  );
   assert.match(
     sql,
     /DROP FUNCTION IF EXISTS public\.approve_map_suggestion_atomic\( UUID, UUID, JSONB, JSONB, UUID \)/,
@@ -216,15 +280,20 @@ test("v2 security migration creates atomic map suggestion approval RPC with mand
   assert.match(sql, /RAISE EXCEPTION 'suggestion_stale_review' USING ERRCODE = '40001'/);
   assert.match(sql, /FROM public\.facilities WHERE id = v_suggestion\.target_id FOR UPDATE/);
   assert.match(sql, /FROM public\.facilities WHERE id = v_facility_id FOR UPDATE/);
+  assert.match(
+    sql,
+    /ELSIF v_suggestion\.type = 'ADD_ROOM'::public\.suggestion_type THEN IF p_expected_parent_facility_id IS NULL OR p_expected_target_updated_at IS NULL THEN RAISE EXCEPTION 'missing_review_binding' USING ERRCODE = '22023'/,
+  );
   assert.match(sql, /FROM public\.rooms WHERE id = p_target_room_id FOR UPDATE/);
   assert.match(sql, /IF v_room\.facility_id <> p_expected_parent_facility_id THEN RAISE EXCEPTION 'target_facility_mismatch' USING ERRCODE = '40001'/);
+  assert.match(sql, /RAISE EXCEPTION 'target_room_mismatch' USING ERRCODE = '40001'/);
   assert.match(sql, /RAISE EXCEPTION 'target_modified_since_review' USING ERRCODE = '40001'/);
   for (const type of ["ADD_FACILITY", "EDIT_FACILITY", "ADD_ROOM", "EDIT_ROOM"]) {
     assert.match(sql, new RegExp(`'${type}'::public\\.suggestion_type`));
   }
   assert.match(
     sql,
-    /UPDATE public\.suggestions SET status = 'APPROVED'::public\.suggestion_status, target_id = v_target_id/,
+    /UPDATE public\.suggestions SET status = 'APPROVED'::public\.suggestion_status, target_id = v_target_id, payload = v_audit_payload, reviewed_by = p_reviewer_id, reviewed_at = pg_catalog\.now\(\)/,
   );
   assert.match(
     sql,
@@ -301,7 +370,7 @@ test("v2 security migration requires mandatory revision token in moderate_boardi
 test("every SECURITY DEFINER function in v2 security migration uses empty search_path", async () => {
   const sql = await migrationSql();
   const definerBlocks = sql.match(/SECURITY DEFINER[^$]*AS \$\$/g) ?? [];
-  assert.equal(definerBlocks.length, 7, "expected 7 SECURITY DEFINER functions");
+  assert.equal(definerBlocks.length, 9, "expected 9 SECURITY DEFINER functions");
   for (const block of definerBlocks) {
     assert.match(block, /SET search_path = ''/);
   }

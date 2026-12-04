@@ -5,6 +5,7 @@ import { timingSafeEqual } from "node:crypto";
 
 import { NextResponse } from "next/server";
 
+import { reconcilePendingOwnerListingWriteOperations } from "@/lib/boarding-houses/listing-write-recovery";
 import { reclaimExpiredEventProofs } from "@/lib/storage/event-proofs";
 import { reclaimExpiredPendingUploads } from "@/lib/storage/pending-uploads";
 import { reclaimExpiredVerificationDocuments } from "@/lib/storage/verification-documents";
@@ -72,12 +73,14 @@ export async function GET(request: Request) {
     pendingUploads,
     eventProofs,
     verificationDocuments,
+    listingWriteOperations,
     chatOps,
     rateLimitBuckets,
   ] = await Promise.allSettled([
     reclaimExpiredPendingUploads(),
     reclaimExpiredEventProofs(),
     reclaimExpiredVerificationDocuments(),
+    reconcilePendingOwnerListingWriteOperations(),
     purgeAiChatOpsData(),
     cleanupRateLimitBuckets(),
   ]);
@@ -85,6 +88,7 @@ export async function GET(request: Request) {
     pendingUploads.status === "rejected"
     || eventProofs.status === "rejected"
     || verificationDocuments.status === "rejected"
+    || listingWriteOperations.status === "rejected"
     || chatOps.status === "rejected"
     || rateLimitBuckets.status === "rejected"
   ) {
@@ -94,6 +98,7 @@ export async function GET(request: Request) {
     pendingUploads: pendingUploads.value,
     eventProofs: eventProofs.value,
     verificationDocuments: verificationDocuments.value,
+    listingWriteOperations: listingWriteOperations.value,
     chatOps: chatOps.value,
     rateLimitBuckets: rateLimitBuckets.value,
   }, 200);

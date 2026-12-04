@@ -248,9 +248,14 @@ async function claimPendingSuggestion(
   client: SupabaseAdminClient,
   id: string,
   status: "APPROVED" | "REJECTED",
+  reviewerId: string,
   adminNote?: string | null,
 ) {
-  const patch: Record<string, unknown> = { status };
+  const patch: Record<string, unknown> = {
+    status,
+    reviewed_by: reviewerId,
+    reviewed_at: new Date().toISOString(),
+  };
   if (adminNote !== undefined) {
     patch.admin_note = adminNote;
   }
@@ -282,6 +287,7 @@ function mapAtomicApprovalError(error?: { code?: string | null; message?: string
     message.includes("suggestion_stale_review") ||
     message.includes("target_modified_since_review") ||
     message.includes("target_facility_mismatch") ||
+    message.includes("target_room_mismatch") ||
     message.includes("target_binding_mismatch")
   ) {
     return STALE_REVIEW_ERROR;
@@ -427,7 +433,7 @@ export async function approveSuggestion(
       if (!canonicalFacilityId) {
         return { error: "Missing target facility for room." };
       }
-      if (!expectedParentFacilityId) {
+      if (!expectedParentFacilityId || !expectedTargetUpdatedAt) {
         return { error: MISSING_REVIEW_BINDING_ERROR };
       }
       if (expectedParentFacilityId !== canonicalFacilityId) {
@@ -435,6 +441,22 @@ export async function approveSuggestion(
       }
       const overrideFacilityId = readNonEmptyString(overrideObj.facilityId);
       if (overrideFacilityId !== null && overrideFacilityId !== canonicalFacilityId) {
+        return { error: STALE_REVIEW_ERROR };
+      }
+
+      const { data: parentFacility } = await getFacilityById({
+        id: canonicalFacilityId,
+        client,
+      });
+      if (!parentFacility) {
+        return {
+          error:
+            "The parent facility could not be loaded. Reload the suggestions queue to verify the target before approving.",
+        };
+      }
+      const parentFacilityRevision =
+        parentFacility.updatedAt || parentFacility.createdAt;
+      if (!parentFacilityRevision || parentFacilityRevision !== expectedTargetUpdatedAt) {
         return { error: STALE_REVIEW_ERROR };
       }
 
@@ -576,7 +598,13 @@ export async function rejectSuggestion(id: string, reason?: string) {
     return { error: "Suggestion already processed." };
   }
 
-  const claim = await claimPendingSuggestion(client, id, "REJECTED", reason ?? null);
+  const claim = await claimPendingSuggestion(
+    client,
+    id,
+    "REJECTED",
+    admin.user.id,
+    reason ?? null,
+  );
   if (!claim.ok) {
     return { error: claim.error };
   }

@@ -37,42 +37,113 @@ ALTER TABLE public.bug_reports
   );
 
 -- ============================================================================
--- 2. Harden owner application approval: require server-confirmed identity & authority docs
+-- 2. Harden owner application approval: single strict path contract, upload fence,
+--    positive metadata reconciliation, quarantine, and retention claim hardening
 -- ============================================================================
 
 ALTER TABLE public.owner_verification_documents
-  ADD COLUMN IF NOT EXISTS uploaded_at TIMESTAMPTZ;
+  ADD COLUMN IF NOT EXISTS uploaded_at TIMESTAMPTZ,
+  ADD COLUMN IF NOT EXISTS upload_state TEXT NOT NULL DEFAULT 'uploading',
+  ADD COLUMN IF NOT EXISTS upload_started_at TIMESTAMPTZ;
+
+ALTER TABLE public.owner_verification_documents
+  DROP CONSTRAINT IF EXISTS owner_verification_documents_upload_state_check;
+
+ALTER TABLE public.owner_verification_documents
+  ADD CONSTRAINT owner_verification_documents_upload_state_check CHECK (
+    upload_state IN ('uploading', 'confirmed', 'upload_failed', 'quarantined')
+  );
+
+CREATE OR REPLACE FUNCTION public.is_valid_owner_verification_document_binding(
+  p_bucket TEXT,
+  p_path TEXT,
+  p_user_id UUID,
+  p_application_id UUID
+)
+RETURNS BOOLEAN
+LANGUAGE sql
+IMMUTABLE
+SET search_path = ''
+AS $$
+  SELECT
+    p_user_id IS NOT NULL
+    AND p_application_id IS NOT NULL
+    AND p_bucket = 'boarding-house-verification'
+    AND p_path IS NOT NULL
+    AND pg_catalog.btrim(p_path) <> ''
+    AND pg_catalog.octet_length(p_path) <= 1024
+    AND p_path NOT LIKE '%..%'
+    AND p_path NOT LIKE '%\\%'
+    AND p_path ~* (
+      '^' || p_user_id::TEXT || '/' || p_application_id::TEXT
+      || '/(identity|authority)-[0-9]{1,16}-[a-z0-9.-]+$'
+    );
+$$;
+
+REVOKE ALL ON FUNCTION public.is_valid_owner_verification_document_binding(TEXT, TEXT, UUID, UUID)
+  FROM PUBLIC, anon, authenticated, service_role;
+GRANT EXECUTE ON FUNCTION public.is_valid_owner_verification_document_binding(TEXT, TEXT, UUID, UUID)
+  TO service_role;
+
+-- Quarantine historical rows that fail the strict bucket/user/application/path
+-- contract without deleting any underlying Storage object.
+UPDATE public.owner_verification_documents AS doc
+SET upload_state = 'quarantined',
+    uploaded_at = NULL
+WHERE NOT public.is_valid_owner_verification_document_binding(
+  doc.storage_bucket,
+  doc.storage_path,
+  doc.user_id,
+  doc.application_id
+)
+OR EXISTS (
+  SELECT 1
+  FROM public.owner_applications AS app
+  WHERE app.id = doc.application_id
+    AND app.user_id <> doc.user_id
+);
+
+-- Keep already-confirmed valid rows aligned with upload_state = 'confirmed'.
+UPDATE public.owner_verification_documents AS doc
+SET upload_state = 'confirmed'
+FROM public.owner_applications AS app
+WHERE doc.application_id = app.id
+  AND doc.user_id = app.user_id
+  AND doc.uploaded_at IS NOT NULL
+  AND doc.upload_state <> 'confirmed'
+  AND public.is_valid_owner_verification_document_binding(
+    doc.storage_bucket,
+    doc.storage_path,
+    app.user_id,
+    app.id
+  );
 
 -- Reconcile pre-existing pending owner applications ONLY when a real,
--- non-empty, correctly path-bound object is retained in storage.objects.
--- Missing, expired, or unbound metadata stays NULL so approval remains blocked
--- and the applicant can safely withdraw and re-submit.
+-- positively sized, strictly path-bound object is retained in storage.objects.
+-- Rows with unknown/missing metadata size remain unconfirmed so approval stays
+-- blocked while preserving the applicant's withdrawal recovery path.
 UPDATE public.owner_verification_documents AS doc
-SET uploaded_at = COALESCE(obj.created_at, doc.created_at, pg_catalog.now())
+SET uploaded_at = COALESCE(obj.created_at, doc.created_at, pg_catalog.now()),
+    upload_state = 'confirmed'
 FROM public.owner_applications AS app
 JOIN storage.objects AS obj
   ON obj.bucket_id = 'boarding-house-verification'
 WHERE doc.application_id = app.id
   AND app.status = 'pending'::public.owner_application_status
   AND doc.user_id = app.user_id
-  AND doc.storage_bucket = 'boarding-house-verification'
-  AND doc.storage_path IS NOT NULL
-  AND pg_catalog.btrim(doc.storage_path) <> ''
+  AND public.is_valid_owner_verification_document_binding(
+    doc.storage_bucket,
+    doc.storage_path,
+    app.user_id,
+    app.id
+  )
   AND obj.name = doc.storage_path
   AND doc.uploaded_at IS NULL
+  AND doc.upload_state <> 'quarantined'
   AND doc.deletion_started_at IS NULL
   AND (doc.delete_after IS NULL OR doc.delete_after > pg_catalog.now())
-  AND doc.storage_path ~* (
-    '^' || app.user_id::TEXT || '/' || app.id::TEXT
-    || '/(identity|authority)-[0-9]{1,16}-[a-z0-9.-]*$'
-  )
-  AND (
-    (obj.metadata->>'size') IS NULL
-    OR (
-      (obj.metadata->>'size') ~ '^[0-9]+$'
-      AND (obj.metadata->>'size')::BIGINT > 0
-    )
-  );
+  AND (obj.metadata->>'size') IS NOT NULL
+  AND (obj.metadata->>'size') ~ '^[1-9][0-9]*$';
 
 -- Verification document registration and Storage uploads must go strictly
 -- through server-side service_role actions so uploaded_at is server-confirmed.
@@ -125,15 +196,19 @@ BEGIN
     FROM public.owner_verification_documents AS doc
     WHERE doc.application_id = p_application_id
       AND doc.user_id = app.user_id
-      AND doc.storage_bucket = 'boarding-house-verification'
-      AND doc.storage_path IS NOT NULL
-      AND pg_catalog.btrim(doc.storage_path) <> ''
+      AND public.is_valid_owner_verification_document_binding(
+        doc.storage_bucket,
+        doc.storage_path,
+        app.user_id,
+        p_application_id
+      )
+      AND doc.upload_state = 'confirmed'
       AND doc.uploaded_at IS NOT NULL
       AND doc.deletion_started_at IS NULL
       AND (doc.delete_after IS NULL OR doc.delete_after > pg_catalog.now())
       AND doc.storage_path ~* (
         '^' || app.user_id::TEXT || '/' || p_application_id::TEXT
-        || '/identity-[0-9]{1,16}-[a-z0-9.-]*$'
+        || '/identity-[0-9]{1,16}-[a-z0-9.-]+$'
       )
   )
   INTO v_has_identity;
@@ -143,15 +218,19 @@ BEGIN
     FROM public.owner_verification_documents AS doc
     WHERE doc.application_id = p_application_id
       AND doc.user_id = app.user_id
-      AND doc.storage_bucket = 'boarding-house-verification'
-      AND doc.storage_path IS NOT NULL
-      AND pg_catalog.btrim(doc.storage_path) <> ''
+      AND public.is_valid_owner_verification_document_binding(
+        doc.storage_bucket,
+        doc.storage_path,
+        app.user_id,
+        p_application_id
+      )
+      AND doc.upload_state = 'confirmed'
       AND doc.uploaded_at IS NOT NULL
       AND doc.deletion_started_at IS NULL
       AND (doc.delete_after IS NULL OR doc.delete_after > pg_catalog.now())
       AND doc.storage_path ~* (
         '^' || app.user_id::TEXT || '/' || p_application_id::TEXT
-        || '/authority-[0-9]{1,16}-[a-z0-9.-]*$'
+        || '/authority-[0-9]{1,16}-[a-z0-9.-]+$'
       )
   )
   INTO v_has_authority;
@@ -202,6 +281,98 @@ REVOKE ALL ON FUNCTION public.approve_owner_application(UUID, UUID, TEXT)
 GRANT EXECUTE ON FUNCTION public.approve_owner_application(UUID, UUID, TEXT)
   TO service_role;
 
+CREATE OR REPLACE FUNCTION public.begin_owner_verification_document_upload_atomic(
+  p_application_id UUID,
+  p_user_id UUID,
+  p_document_id UUID,
+  p_storage_path TEXT,
+  p_original_filename TEXT,
+  p_mime_type TEXT,
+  p_size_bytes BIGINT,
+  p_delete_after TIMESTAMPTZ
+)
+RETURNS VOID
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+  app public.owner_applications%ROWTYPE;
+BEGIN
+  IF p_application_id IS NULL
+     OR p_user_id IS NULL
+     OR p_document_id IS NULL
+     OR p_original_filename IS NULL
+     OR pg_catalog.btrim(p_original_filename) = ''
+     OR p_mime_type IS NULL
+     OR pg_catalog.btrim(p_mime_type) = ''
+     OR p_size_bytes IS NULL
+     OR p_size_bytes <= 0
+     OR p_delete_after IS NULL
+  THEN
+    RAISE EXCEPTION 'invalid_verification_document_upload' USING ERRCODE = '22023';
+  END IF;
+
+  IF NOT public.is_valid_owner_verification_document_binding(
+    'boarding-house-verification',
+    p_storage_path,
+    p_user_id,
+    p_application_id
+  ) THEN
+    RAISE EXCEPTION 'invalid_verification_document_path' USING ERRCODE = '22023';
+  END IF;
+
+  SELECT * INTO app
+  FROM public.owner_applications
+  WHERE id = p_application_id
+  FOR UPDATE;
+
+  IF NOT FOUND OR app.user_id <> p_user_id THEN
+    RAISE EXCEPTION 'application_not_found' USING ERRCODE = 'P0002';
+  END IF;
+
+  IF app.status <> 'pending'::public.owner_application_status THEN
+    RAISE EXCEPTION 'application_not_pending' USING ERRCODE = 'P0002';
+  END IF;
+
+  INSERT INTO public.owner_verification_documents (
+    id,
+    application_id,
+    user_id,
+    storage_bucket,
+    storage_path,
+    original_filename,
+    mime_type,
+    size_bytes,
+    uploaded_at,
+    upload_state,
+    upload_started_at,
+    delete_after
+  )
+  VALUES (
+    p_document_id,
+    p_application_id,
+    p_user_id,
+    'boarding-house-verification',
+    p_storage_path,
+    p_original_filename,
+    p_mime_type,
+    p_size_bytes,
+    NULL,
+    'uploading',
+    pg_catalog.now(),
+    p_delete_after
+  );
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.begin_owner_verification_document_upload_atomic(
+  UUID, UUID, UUID, TEXT, TEXT, TEXT, BIGINT, TIMESTAMPTZ
+) FROM PUBLIC, anon, authenticated, service_role;
+GRANT EXECUTE ON FUNCTION public.begin_owner_verification_document_upload_atomic(
+  UUID, UUID, UUID, TEXT, TEXT, TEXT, BIGINT, TIMESTAMPTZ
+) TO service_role;
+
 CREATE OR REPLACE FUNCTION public.confirm_owner_verification_document_atomic(
   p_application_id UUID,
   p_user_id UUID,
@@ -234,11 +405,19 @@ BEGIN
   END IF;
 
   UPDATE public.owner_verification_documents
-  SET uploaded_at = pg_catalog.now()
+  SET uploaded_at = pg_catalog.now(),
+      upload_state = 'confirmed'
   WHERE id = p_document_id
     AND application_id = p_application_id
     AND user_id = p_user_id
-    AND deletion_started_at IS NULL;
+    AND upload_state = 'uploading'
+    AND deletion_started_at IS NULL
+    AND public.is_valid_owner_verification_document_binding(
+      storage_bucket,
+      storage_path,
+      p_user_id,
+      p_application_id
+    );
 
   GET DIAGNOSTICS v_updated = ROW_COUNT;
   IF v_updated <> 1 THEN
@@ -252,6 +431,8 @@ REVOKE ALL ON FUNCTION public.confirm_owner_verification_document_atomic(UUID, U
 GRANT EXECUTE ON FUNCTION public.confirm_owner_verification_document_atomic(UUID, UUID, UUID)
   TO service_role;
 
+DROP FUNCTION IF EXISTS public.cancel_pending_owner_application_atomic(UUID, UUID, TEXT);
+
 CREATE OR REPLACE FUNCTION public.cancel_pending_owner_application_atomic(
   p_application_id UUID,
   p_user_id UUID,
@@ -259,7 +440,10 @@ CREATE OR REPLACE FUNCTION public.cancel_pending_owner_application_atomic(
 )
 RETURNS TABLE (
   id UUID,
-  storage_path TEXT
+  storage_bucket TEXT,
+  storage_path TEXT,
+  upload_state TEXT,
+  can_delete_immediately BOOLEAN
 )
 LANGUAGE plpgsql
 SECURITY DEFINER
@@ -294,19 +478,135 @@ BEGIN
       )
   WHERE public.owner_applications.id = p_application_id;
 
+  -- Quarantine any historical or mismatched rows without returning them for deletion.
+  UPDATE public.owner_verification_documents AS doc
+  SET uploaded_at = NULL,
+      upload_state = 'quarantined'
+  WHERE doc.application_id = p_application_id
+    AND (
+      doc.user_id <> p_user_id
+      OR NOT public.is_valid_owner_verification_document_binding(
+        doc.storage_bucket,
+        doc.storage_path,
+        p_user_id,
+        p_application_id
+      )
+    );
+
   RETURN QUERY
   UPDATE public.owner_verification_documents AS doc
   SET uploaded_at = NULL,
       delete_after = LEAST(COALESCE(doc.delete_after, pg_catalog.now()), pg_catalog.now())
   WHERE doc.application_id = p_application_id
     AND doc.user_id = p_user_id
-  RETURNING doc.id, doc.storage_path;
+    AND doc.upload_state <> 'quarantined'
+    AND public.is_valid_owner_verification_document_binding(
+      doc.storage_bucket,
+      doc.storage_path,
+      p_user_id,
+      p_application_id
+    )
+  RETURNING
+    doc.id,
+    doc.storage_bucket,
+    doc.storage_path,
+    doc.upload_state,
+    (doc.upload_state IN ('confirmed', 'upload_failed')) AS can_delete_immediately;
 END;
 $$;
 
 REVOKE ALL ON FUNCTION public.cancel_pending_owner_application_atomic(UUID, UUID, TEXT)
   FROM PUBLIC, anon, authenticated, service_role;
 GRANT EXECUTE ON FUNCTION public.cancel_pending_owner_application_atomic(UUID, UUID, TEXT)
+  TO service_role;
+
+DROP FUNCTION IF EXISTS public.claim_expired_verification_documents(TIMESTAMPTZ, INTEGER, INTEGER);
+
+CREATE OR REPLACE FUNCTION public.claim_expired_verification_documents(
+  p_now TIMESTAMPTZ,
+  p_limit INTEGER DEFAULT 100,
+  p_lease_seconds INTEGER DEFAULT 900
+)
+RETURNS TABLE (
+  id UUID,
+  user_id UUID,
+  application_id UUID,
+  storage_bucket TEXT,
+  storage_path TEXT,
+  claim_token UUID
+)
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+BEGIN
+  IF p_now IS NULL OR p_limit IS NULL OR p_lease_seconds IS NULL OR
+     p_limit < 1 OR p_limit > 100 OR
+     p_lease_seconds < 60 OR p_lease_seconds > 3600 THEN
+    RAISE EXCEPTION 'invalid verification document claim';
+  END IF;
+
+  -- Quarantine expired rows that violate the strict path contract without deleting objects.
+  UPDATE public.owner_verification_documents AS document
+  SET upload_state = 'quarantined',
+      uploaded_at = NULL
+  WHERE document.delete_after IS NOT NULL
+    AND document.delete_after < p_now
+    AND document.upload_state <> 'quarantined'
+    AND NOT public.is_valid_owner_verification_document_binding(
+      document.storage_bucket,
+      document.storage_path,
+      document.user_id,
+      document.application_id
+    );
+
+  RETURN QUERY
+  WITH candidates AS (
+    SELECT document.id
+    FROM public.owner_verification_documents AS document
+    WHERE document.delete_after IS NOT NULL
+      AND document.delete_after < p_now
+      AND document.upload_state <> 'quarantined'
+      AND public.is_valid_owner_verification_document_binding(
+        document.storage_bucket,
+        document.storage_path,
+        document.user_id,
+        document.application_id
+      )
+      AND (
+        document.upload_state IN ('confirmed', 'upload_failed')
+        OR (
+          document.upload_state = 'uploading'
+          AND COALESCE(document.upload_started_at, document.delete_after)
+            < p_now - INTERVAL '10 minutes'
+        )
+      )
+      AND (
+        document.deletion_started_at IS NULL OR
+        document.deletion_started_at <
+          p_now - pg_catalog.make_interval(secs => p_lease_seconds)
+      )
+    ORDER BY document.delete_after, document.id
+    FOR UPDATE SKIP LOCKED
+    LIMIT p_limit
+  )
+  UPDATE public.owner_verification_documents AS document
+  SET deletion_started_at = p_now,
+      deletion_claim_token = pg_catalog.gen_random_uuid()
+  FROM candidates
+  WHERE document.id = candidates.id
+  RETURNING document.id,
+            document.user_id,
+            document.application_id,
+            document.storage_bucket,
+            document.storage_path,
+            document.deletion_claim_token;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.claim_expired_verification_documents(TIMESTAMPTZ, INTEGER, INTEGER)
+  FROM PUBLIC, anon, authenticated, service_role;
+GRANT EXECUTE ON FUNCTION public.claim_expired_verification_documents(TIMESTAMPTZ, INTEGER, INTEGER)
   TO service_role;
 
 -- ============================================================================
@@ -708,6 +1008,10 @@ GRANT EXECUTE ON FUNCTION public.update_owner_listing_atomic(
 -- 4. Atomic map suggestion approval (ADD/EDIT FACILITY & ADD/EDIT ROOM)
 -- ============================================================================
 
+ALTER TABLE public.suggestions
+  ADD COLUMN IF NOT EXISTS reviewed_by UUID REFERENCES auth.users(id) ON DELETE SET NULL,
+  ADD COLUMN IF NOT EXISTS reviewed_at TIMESTAMPTZ;
+
 DROP FUNCTION IF EXISTS public.approve_map_suggestion_atomic(
   UUID, UUID, JSONB, JSONB, UUID
 );
@@ -741,6 +1045,8 @@ DECLARE
   v_created_room_id UUID := NULL;
   v_facility_id UUID;
   v_payload_facility_id UUID;
+  v_payload_room_id_text TEXT;
+  v_payload_room_id UUID;
   v_slug TEXT;
   v_audit_payload JSONB;
 BEGIN
@@ -943,7 +1249,9 @@ BEGIN
     );
 
   ELSIF v_suggestion.type = 'ADD_ROOM'::public.suggestion_type THEN
-    IF p_expected_parent_facility_id IS NULL THEN
+    IF p_expected_parent_facility_id IS NULL
+       OR p_expected_target_updated_at IS NULL
+    THEN
       RAISE EXCEPTION 'missing_review_binding' USING ERRCODE = '22023';
     END IF;
 
@@ -984,9 +1292,8 @@ BEGIN
       RAISE EXCEPTION 'target_facility_not_found' USING ERRCODE = 'P0002';
     END IF;
 
-    IF p_expected_target_updated_at IS NOT NULL
-       AND COALESCE(v_facility.updated_at, v_facility.created_at)
-           IS DISTINCT FROM p_expected_target_updated_at
+    IF COALESCE(v_facility.updated_at, v_facility.created_at)
+       IS DISTINCT FROM p_expected_target_updated_at
     THEN
       RAISE EXCEPTION 'target_modified_since_review' USING ERRCODE = '40001';
     END IF;
@@ -1044,11 +1351,28 @@ BEGIN
       RAISE EXCEPTION 'target_facility_mismatch' USING ERRCODE = '40001';
     END IF;
 
-    IF v_suggestion.target_id IS NOT NULL
-       AND v_suggestion.target_id <> v_room.id
-       AND v_suggestion.target_id <> v_room.facility_id
-    THEN
-      RAISE EXCEPTION 'target_binding_mismatch' USING ERRCODE = '40001';
+    -- Bind the stored room pointer under the SQL lock, including historical
+    -- rows where suggestions.target_id pointed to the parent facility_id and
+    -- suggestions.payload->>'roomId' identified the specific room.
+    v_payload_room_id_text := NULLIF(pg_catalog.btrim(v_suggestion.payload->>'roomId'), '');
+    IF v_payload_room_id_text IS NOT NULL THEN
+      IF v_payload_room_id_text !~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' THEN
+        RAISE EXCEPTION 'target_room_mismatch' USING ERRCODE = '40001';
+      END IF;
+      v_payload_room_id := v_payload_room_id_text::UUID;
+      IF v_payload_room_id <> v_room.id THEN
+        RAISE EXCEPTION 'target_room_mismatch' USING ERRCODE = '40001';
+      END IF;
+      IF v_suggestion.target_id IS NOT NULL
+         AND v_suggestion.target_id <> v_room.id
+         AND v_suggestion.target_id <> v_room.facility_id
+      THEN
+        RAISE EXCEPTION 'target_room_mismatch' USING ERRCODE = '40001';
+      END IF;
+    ELSE
+      IF v_suggestion.target_id IS DISTINCT FROM v_room.id THEN
+        RAISE EXCEPTION 'target_room_mismatch' USING ERRCODE = '40001';
+      END IF;
     END IF;
 
     IF p_room_payload ? 'facility_id'
@@ -1111,7 +1435,9 @@ BEGIN
   UPDATE public.suggestions
   SET status = 'APPROVED'::public.suggestion_status,
       target_id = v_target_id,
-      payload = v_audit_payload
+      payload = v_audit_payload,
+      reviewed_by = p_reviewer_id,
+      reviewed_at = pg_catalog.now()
   WHERE id = p_suggestion_id
     AND status = 'PENDING'::public.suggestion_status;
 

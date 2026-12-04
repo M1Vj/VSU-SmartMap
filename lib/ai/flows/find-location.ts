@@ -14,7 +14,13 @@ import { getAiKnowledgeForChatCached } from "@/lib/supabase/queries/ai-knowledge
 import { getBoardingHousesForChatCached } from "@/lib/supabase/queries/boarding-houses.server";
 import { getEventsCached } from "@/lib/actions/events";
 import type { Event } from "@/lib/types/events";
+import type { EventMatch } from "@/lib/types/chat";
 import type { AiKnowledgeChatContext } from "@/lib/types/ai-knowledge";
+import {
+  computeFacilityPromptFactHash,
+  createPromptFacilitySnapshot,
+  type PromptFacilitySnapshot,
+} from "../answer-cache";
 import {
   buildRetrievalQuery,
   compactFacilitiesForPrompt,
@@ -112,10 +118,19 @@ export function collectGroundingRecordIds(context: GroundingContext): string[] {
   ];
 }
 
+export type FindLocationPromptFacts = {
+  facilityFactHashes: Record<string, string>;
+  facilitySnapshots?: Record<string, PromptFacilitySnapshot>;
+  events: EventMatch[];
+  eventDescriptions?: Record<string, string | null>;
+  hasBoardingHouseContext: boolean;
+};
+
 type ChatPromptResult = {
   systemInstruction: string;
   prompt: string;
   groundingContext: GroundingContext;
+  promptFacts: FindLocationPromptFacts;
 };
 
 type RetrievalMode = "default" | "none";
@@ -143,6 +158,13 @@ async function buildChatPrompt(
         boardingHouses: [],
       }, requestTime),
       groundingContext,
+      promptFacts: {
+        facilityFactHashes: {},
+        facilitySnapshots: {},
+        events: [],
+        eventDescriptions: {},
+        hasBoardingHouseContext: false,
+      },
     };
   }
 
@@ -175,7 +197,8 @@ async function buildChatPrompt(
 
   const validContext = compactFacilitiesForPrompt(selectedFacilities, retrievalQuery);
 
-  const eventsContext = ((eventsData || []) as Event[]).map((event) => ({
+  const rawEvents = (eventsData || []) as Event[];
+  const eventsContext = rawEvents.map((event) => ({
     id: event.id,
     title: event.title,
     description: event.description ? event.description.slice(0, 180) : undefined,
@@ -209,6 +232,32 @@ async function buildChatPrompt(
     })),
   };
 
+  const facilityFactHashes: Record<string, string> = {};
+  const facilitySnapshots: Record<string, PromptFacilitySnapshot> = {};
+  for (const facility of selectedFacilities) {
+    facilityFactHashes[facility.id] = computeFacilityPromptFactHash(facility);
+    facilitySnapshots[facility.id] = createPromptFacilitySnapshot(facility);
+  }
+  const promptEvents: EventMatch[] = rawEvents.map((event) => ({
+    eventId: event.id,
+    title: event.title,
+    startTime: event.startTime,
+    endTime: event.endTime,
+    ...(event.locationId ? { locationId: event.locationId } : {}),
+    locationText: event.locationText ?? undefined,
+    category: event.category,
+  }));
+  const eventDescriptions: Record<string, string | null> = Object.fromEntries(
+    rawEvents.map((event) => [event.id, event.description ?? null]),
+  );
+  const promptFacts: FindLocationPromptFacts = {
+    facilityFactHashes,
+    facilitySnapshots,
+    events: promptEvents,
+    eventDescriptions,
+    hasBoardingHouseContext: includeBoardingHouses || boardingHousesContext.length > 0,
+  };
+
   return {
     systemInstruction: CAMPUS_ASSISTANT_PROMPT,
     prompt: renderGroundedUserPrompt({
@@ -221,6 +270,7 @@ async function buildChatPrompt(
       boardingHouses: boardingHousesContext,
     }, requestTime),
     groundingContext,
+    promptFacts,
   };
 }
 
@@ -228,6 +278,7 @@ export type FindLocationOperations = {
   generation?: GenerationRunMetadata;
   grounding: ReturnType<typeof sanitizeGeneratedLocationResponse>;
   retrievedRecordIds: string[];
+  promptFacts?: FindLocationPromptFacts;
 };
 
 export async function executeFindLocation(
@@ -245,7 +296,7 @@ export async function executeFindLocation(
   operations: FindLocationOperations;
 }> {
   options.abortSignal?.throwIfAborted();
-  const { systemInstruction, prompt, groundingContext } = await buildChatPrompt(
+  const { systemInstruction, prompt, groundingContext, promptFacts } = await buildChatPrompt(
     input,
     options.retrievalMode ?? "default",
     options.requestTime,
@@ -273,6 +324,7 @@ export async function executeFindLocation(
       generation,
       grounding,
       retrievedRecordIds: collectGroundingRecordIds(groundingContext),
+      promptFacts,
     },
   };
 }

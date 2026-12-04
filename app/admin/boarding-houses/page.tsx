@@ -12,6 +12,7 @@ import type {
 } from "@/components/admin/boarding-houses/types";
 import { requireAdminSession } from "@/lib/auth/server";
 import { signStoragePaths } from "@/lib/boarding-houses/photo-urls";
+import { signBoundVerificationDocuments } from "@/lib/storage/verification-documents";
 import type {
   BoardingHouseOccupancyPolicy,
   BoardingHouseOffering,
@@ -141,49 +142,13 @@ async function signListingPhotos(
   return result;
 }
 
-async function signVerificationDocuments(
-  rows: {
-    id: string;
-    application_id: string;
-    storage_bucket: string;
-    storage_path: string;
-    original_filename: string;
-    size_bytes: number;
-  }[],
-): Promise<Map<string, AdminVerificationDocument[]>> {
-  const byBucket = new Map<string, typeof rows>();
-  for (const row of rows) {
-    const list = byBucket.get(row.storage_bucket) ?? [];
-    list.push(row);
-    byBucket.set(row.storage_bucket, list);
-  }
-
-  const result = new Map<string, AdminVerificationDocument[]>();
-  for (const [bucket, bucketRows] of byBucket) {
-    const signed = await signStoragePaths(bucket, bucketRows.map((row) => row.storage_path));
-    signed.forEach((url, index) => {
-      const row = bucketRows[index];
-      const list = result.get(row.application_id) ?? [];
-      list.push({
-        id: row.id,
-        filename: row.original_filename,
-        sizeBytes: row.size_bytes,
-        url,
-      });
-      result.set(row.application_id, list);
-    });
-  }
-
-  return result;
-}
-
 export default async function AdminBoardingHousesPage() {
   const admin = await requireAdminSession();
 
   const [applicationsResult, listingsResult, reportsResult] = await Promise.all([
     admin.serviceClient
       .from("owner_applications")
-      .select("id, display_name, phone, email, authority_notes, status, created_at")
+      .select("id, user_id, display_name, phone, email, authority_notes, status, created_at")
       .eq("status", "pending")
       .order("created_at", { ascending: true }),
     admin.serviceClient
@@ -279,17 +244,26 @@ export default async function AdminBoardingHousesPage() {
   }));
 
   const applicationRows = applicationsResult.data ?? [];
+  const applicationUserById = new Map<string, string>(
+    applicationRows.map((row) => [row.id, row.user_id]),
+  );
   const documentsResult = applicationRows.length
     ? await admin.serviceClient
         .from("owner_verification_documents")
-        .select("id, application_id, storage_bucket, storage_path, original_filename, size_bytes")
+        .select("id, application_id, user_id, storage_bucket, storage_path, original_filename, size_bytes, upload_state")
         .in(
           "application_id",
           applicationRows.map((row) => row.id),
         )
     : { data: [], error: null };
   if (documentsResult.error) setupErrors.push(documentsResult.error);
-  const signedDocuments = await signVerificationDocuments(documentsResult.data ?? []);
+  const signedDocuments: Map<string, AdminVerificationDocument[]> =
+    await signBoundVerificationDocuments({
+      rows: documentsResult.data ?? [],
+      applicationUserById,
+      signPaths: signStoragePaths,
+      serviceClient: admin.serviceClient,
+    });
 
   const applications: AdminApplication[] = applicationRows.map((row) => ({
     id: row.id,

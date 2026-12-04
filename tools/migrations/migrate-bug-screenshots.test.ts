@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -12,9 +12,11 @@ import {
   parseCliArgs,
   parseLegacyBugScreenshotUrl,
   runBugScreenshotMigration,
+  runCli,
 } from "./migrate-bug-screenshots.mjs";
 
 const PROJECT_URL = "https://project.supabase.co";
+const OTHER_PROJECT_URL = "https://staging.supabase.co";
 const REPORT_ID = "11111111-1111-4111-8111-111111111111";
 const REPORT_ID_2 = "22222222-2222-4222-8222-222222222222";
 const REPORT_ID_3 = "33333333-3333-4333-8333-333333333333";
@@ -36,6 +38,18 @@ function sha256(bytes: Buffer) {
   return createHash("sha256").update(bytes).digest("hex");
 }
 
+async function withTempReceiptFile<T>(
+  fn: (receiptFile: string) => Promise<T>,
+): Promise<T> {
+  const tempDir = await mkdtemp(path.join(os.tmpdir(), "smartmap-receipt-test-"));
+  const receiptFile = path.join(tempDir, "receipts.jsonl");
+  try {
+    return await fn(receiptFile);
+  } finally {
+    await rm(tempDir, { recursive: true, force: true });
+  }
+}
+
 function createMockClient(
   initialRows: BugRow[],
   initialBuckets: Record<string, Map<string, Buffer>>,
@@ -47,8 +61,11 @@ function createMockClient(
   const events: string[] = [];
   let corruptPrivateDownload = false;
   let failRemove = false;
+  let silentNoopRemove = false;
   let failClearUrl = false;
   let failListBucket: string | null = null;
+  let onBeforeLiveRefCheck: (() => void) | null = null;
+  let selectCallCount = 0;
 
   const client = {
     storage: {
@@ -57,6 +74,7 @@ function createMockClient(
         buckets.set(bucket, store);
         return {
           async list(prefix = "", options: ListOptions = {}) {
+            events.push(`list:${bucket}/${prefix}`);
             if (failListBucket === bucket) {
               return { data: null, error: { message: "Storage list failed" } };
             }
@@ -125,8 +143,10 @@ function createMockClient(
             if (failRemove) {
               return { error: { status: 500, message: "Internal storage error" } };
             }
-            for (const p of paths) {
-              store.delete(p);
+            if (!silentNoopRemove) {
+              for (const p of paths) {
+                store.delete(p);
+              }
             }
             return { error: null };
           },
@@ -141,6 +161,13 @@ function createMockClient(
             order(_col: string, _opts: { ascending: boolean }) {
               return {
                 async range(from: number, to: number) {
+                  selectCallCount += 1;
+                  if (selectCallCount > 1 && onBeforeLiveRefCheck) {
+                    const hook = onBeforeLiveRefCheck;
+                    onBeforeLiveRefCheck = null;
+                    hook();
+                  }
+                  events.push(`select:${from}-${to}`);
                   return {
                     data: rows.slice(from, to + 1).map((row) => ({ ...row })),
                     error: null,
@@ -200,11 +227,17 @@ function createMockClient(
     setFailRemove(value: boolean) {
       failRemove = value;
     },
+    setSilentNoopRemove(value: boolean) {
+      silentNoopRemove = value;
+    },
     setFailClearUrl(value: boolean) {
       failClearUrl = value;
     },
     setFailListBucket(bucket: string | null) {
       failListBucket = bucket;
+    },
+    setOnBeforeLiveRefCheck(fn: (() => void) | null) {
+      onBeforeLiveRefCheck = fn;
     },
   };
 }
@@ -258,23 +291,18 @@ test("parseLegacyBugScreenshotUrl enforces exact report-folder ownership and rej
 
   // Cross-report, broad legacy hex folder, nested depth, unsafe filename, cross-origin, traversal, and non-webp URLs are rejected.
   for (const badUrl of [
-    // Cross-report ownership violation (UUID filename and non-UUID legacy filename)
     `${PROJECT_URL}/storage/v1/object/public/smartmap-bucket/bug-reports/${REPORT_ID_2}/${UPLOAD_ID}.webp`,
     `${PROJECT_URL}/storage/v1/object/public/smartmap-bucket/bug-reports/${REPORT_ID_2}/screenshot-1.webp`,
     `bug-reports/${REPORT_ID_2}/${UPLOAD_ID}.webp`,
     `bug-reports/${REPORT_ID_2}/screenshot-1.webp`,
-    // Broad hex folder that previously slipped past PREFIXED_LEGACY_WEBP
     `${PROJECT_URL}/storage/v1/object/public/smartmap-bucket/bug-reports/deadbeef/screenshot-1.webp`,
     `bug-reports/deadbeef/screenshot-1.webp`,
-    // Cross-report private bucket URL
     `${PROJECT_URL}/storage/v1/object/public/bug-report-screenshots/${REPORT_ID_2}/${UPLOAD_ID}.webp`,
-    // Wrong depth / prefix / filename
     `${PROJECT_URL}/storage/v1/object/public/smartmap-bucket/bug-reports/${REPORT_ID}/nested/${UPLOAD_ID}.webp`,
     `${PROJECT_URL}/storage/v1/object/public/smartmap-bucket/bug-reports/${REPORT_ID}.webp`,
     `${PROJECT_URL}/storage/v1/object/public/smartmap-bucket/bug-reports/${REPORT_ID}/.webp`,
     `${PROJECT_URL}/storage/v1/object/public/smartmap-bucket/bug-reports/${REPORT_ID}/bad name.webp`,
     `${PROJECT_URL}/storage/v1/object/public/smartmap-bucket/facilities/hero.webp`,
-    // Cross-origin, traversal, encoding, query, non-webp
     `https://evil.example/storage/v1/object/public/smartmap-bucket/bug-reports/${REPORT_ID}/${UPLOAD_ID}.webp`,
     `${PROJECT_URL}/storage/v1/object/public/smartmap-bucket/bug-reports/${REPORT_ID}/../hero.webp`,
     `${PROJECT_URL}/storage/v1/object/public/smartmap-bucket/bug-reports/${REPORT_ID}/%2e%2e/hero.webp`,
@@ -314,6 +342,134 @@ test("extractLegacySourceRef captures legacy bucket references even from quarant
   );
 });
 
+test("runBugScreenshotMigration and CLI refuse execute mode without a durable receipt store/file", async () => {
+  const mock = createMockClient([], {
+    "smartmap-bucket": new Map(),
+    "bug-report-screenshots": new Map(),
+  });
+
+  await assert.rejects(
+    () =>
+      runBugScreenshotMigration({
+        client: mock.client,
+        projectUrl: PROJECT_URL,
+        execute: true,
+        logger: silentLogger,
+      }),
+    /--execute requires a durable --receipt-file <path>\./,
+  );
+
+  await assert.rejects(
+    () =>
+      runBugScreenshotMigration({
+        client: mock.client,
+        projectUrl: PROJECT_URL,
+        execute: true,
+        logger: silentLogger,
+        receiptStore: createMemoryReceiptStore(),
+      }),
+    /--execute requires a durable --receipt-file <path>\./,
+  );
+
+  assert.equal(mock.events.length, 0);
+
+  // CLI refuses --execute without --receipt-file BEFORE touching env, DB, or Storage.
+  const errors: string[] = [];
+  let clientFactoryCalls = 0;
+  const cliResult = await runCli(
+    ["--execute"],
+    {},
+    {
+      info() {},
+      error(msg: string) {
+        errors.push(msg);
+      },
+    } as unknown as Console,
+    (() => {
+      clientFactoryCalls += 1;
+      return mock.client;
+    }) as never,
+  );
+  assert.equal(cliResult.exitCode, 1);
+  assert.equal(cliResult.result, null);
+  assert.equal(clientFactoryCalls, 0);
+  assert.match(errors[0] ?? "", /--execute requires a durable --receipt-file <path>\./);
+});
+
+test("runBugScreenshotMigration rejects receipts bound to a different projectOrigin", async () => {
+  const legacyPath = `bug-reports/${REPORT_ID}/${UPLOAD_ID}.webp`;
+  const legacyUrl = `${PROJECT_URL}/storage/v1/object/public/smartmap-bucket/${legacyPath}`;
+  const privatePath = `${REPORT_ID}/${UPLOAD_ID}.webp`;
+  const payload = Buffer.from("RIFFxxxxWEBPVP8 staging-bytes");
+
+  const stagingReceipt = {
+    projectOrigin: OTHER_PROJECT_URL,
+    reportId: REPORT_ID,
+    sourceBucket: "smartmap-bucket",
+    sourcePath: legacyPath,
+    destinationPath: privatePath,
+    sha256: sha256(payload),
+    byteLength: payload.length,
+    verifiedAt: "2026-12-04T08:00:00.000Z",
+  };
+
+  // Case 1: File receipt store containing a staging receipt fails closed before touching DB or Storage.
+  await withTempReceiptFile(async (receiptFile) => {
+    await writeFile(receiptFile, `${JSON.stringify(stagingReceipt)}\n`, "utf8");
+    const mock = createMockClient(
+      [{ id: REPORT_ID, screenshot_url: legacyUrl, screenshot_object_path: privatePath }],
+      {
+        "smartmap-bucket": new Map(),
+        "bug-report-screenshots": new Map([[privatePath, payload]]),
+      },
+    );
+
+    await assert.rejects(
+      () =>
+        runBugScreenshotMigration({
+          client: mock.client,
+          projectUrl: PROJECT_URL,
+          execute: true,
+          logger: silentLogger,
+          receiptStore: createFileReceiptStore(receiptFile),
+        }),
+      /different Supabase project origin/,
+    );
+    assert.equal(mock.events.length, 0);
+    assert.equal(mock.rows[0]?.screenshot_url, legacyUrl);
+  });
+
+  // Case 2: Defense-in-depth — even a custom durable store without assertProjectOrigin returning a foreign receipt is rejected.
+  const foreignStoreMock = {
+    durable: true,
+    async get() {
+      return { ...stagingReceipt };
+    },
+    async set() {},
+    async findBySource() {
+      return [{ ...stagingReceipt }];
+    },
+  };
+  const resumeMock = createMockClient(
+    [{ id: REPORT_ID, screenshot_url: legacyUrl, screenshot_object_path: privatePath }],
+    {
+      "smartmap-bucket": new Map(),
+      "bug-report-screenshots": new Map([[privatePath, payload]]),
+    },
+  );
+  const resumeResult = await runBugScreenshotMigration({
+    client: resumeMock.client,
+    projectUrl: PROJECT_URL,
+    execute: true,
+    logger: silentLogger,
+    receiptStore: foreignStoreMock,
+  });
+  assert.equal(resumeResult.complete, false);
+  assert.equal(resumeResult.migrated, 0);
+  assert.equal(resumeResult.unresolved.unverifiedResume, 1);
+  assert.equal(resumeMock.rows[0]?.screenshot_url, legacyUrl);
+});
+
 test("runBugScreenshotMigration defaults to dry-run, performs zero writes/deletes, and reports full inventory & unresolved counts", async () => {
   const legacyUrl = `${PROJECT_URL}/storage/v1/object/public/smartmap-bucket/bug-reports/${REPORT_ID}/${UPLOAD_ID}.webp`;
   const mock = createMockClient(
@@ -350,6 +506,7 @@ test("runBugScreenshotMigration defaults to dry-run, performs zero writes/delete
     quarantined: 1,
     ambiguousReferences: 0,
     unreconciledLegacyObjects: 1,
+    remainingLegacyObjects: 2,
     retry: 0,
     inventory: {
       totalRows: 3,
@@ -365,364 +522,180 @@ test("runBugScreenshotMigration defaults to dry-run, performs zero writes/delete
       total: 2,
     },
   });
-  assert.equal(mock.events.length, 0);
+  assert.equal(mock.events.some((e) => e.startsWith("upload:") || e.startsWith("remove:") || e.startsWith("update:")), false);
   assert.equal(mock.rows[0]?.screenshot_url, legacyUrl);
   assert.equal(mock.rows[0]?.screenshot_object_path, null);
   assert.equal(mock.buckets.get("smartmap-bucket")?.size, 2);
 });
 
-test("runBugScreenshotMigration --execute runs safe two-phase copy, verify, DB update, and Phase 2 retirement", async () => {
-  const legacyUrl1 = `${PROJECT_URL}/storage/v1/object/public/smartmap-bucket/bug-reports/${REPORT_ID}/${UPLOAD_ID}.webp`;
-  const legacyPath1 = `bug-reports/${REPORT_ID}/${UPLOAD_ID}.webp`;
-  const privatePath1 = `${REPORT_ID}/${UPLOAD_ID}.webp`;
-  const payload1 = Buffer.from("RIFFxxxxWEBPVP8 valid-webp-bytes-1");
+test("runBugScreenshotMigration --execute runs crash-safe order (copy, set path, live ref-check, remove public, clear URL, final re-list)", async () => {
+  await withTempReceiptFile(async (receiptFile) => {
+    const legacyUrl1 = `${PROJECT_URL}/storage/v1/object/public/smartmap-bucket/bug-reports/${REPORT_ID}/${UPLOAD_ID}.webp`;
+    const legacyPath1 = `bug-reports/${REPORT_ID}/${UPLOAD_ID}.webp`;
+    const privatePath1 = `${REPORT_ID}/${UPLOAD_ID}.webp`;
+    const payload1 = Buffer.from("RIFFxxxxWEBPVP8 valid-webp-bytes-1");
 
-  const legacyUrl2 = `${PROJECT_URL}/storage/v1/object/public/smartmap-bucket/bug-reports/${REPORT_ID_2}/shot-1.webp`;
-  const legacyPath2 = `bug-reports/${REPORT_ID_2}/shot-1.webp`;
-  const parsed2 = parseLegacyBugScreenshotUrl(legacyUrl2, PROJECT_URL, REPORT_ID_2);
-  assert.ok(parsed2);
-  const payload2 = Buffer.from("RIFFxxxxWEBPVP8 valid-webp-bytes-2");
+    const legacyUrl2 = `${PROJECT_URL}/storage/v1/object/public/smartmap-bucket/bug-reports/${REPORT_ID_2}/shot-1.webp`;
+    const legacyPath2 = `bug-reports/${REPORT_ID_2}/shot-1.webp`;
+    const parsed2 = parseLegacyBugScreenshotUrl(legacyUrl2, PROJECT_URL, REPORT_ID_2);
+    assert.ok(parsed2);
+    const payload2 = Buffer.from("RIFFxxxxWEBPVP8 valid-webp-bytes-2");
 
-  const mock = createMockClient(
-    [
-      { id: REPORT_ID, screenshot_url: legacyUrl1, screenshot_object_path: null },
-      { id: REPORT_ID_2, screenshot_url: legacyUrl2, screenshot_object_path: null },
-    ],
-    {
-      "smartmap-bucket": new Map([
-        [legacyPath1, payload1],
-        [legacyPath2, payload2],
-      ]),
-      "bug-report-screenshots": new Map(),
-    },
-  );
-  const receiptStore = createMemoryReceiptStore();
+    const mock = createMockClient(
+      [
+        { id: REPORT_ID, screenshot_url: legacyUrl1, screenshot_object_path: null },
+        { id: REPORT_ID_2, screenshot_url: legacyUrl2, screenshot_object_path: null },
+      ],
+      {
+        "smartmap-bucket": new Map([
+          [legacyPath1, payload1],
+          [legacyPath2, payload2],
+        ]),
+        "bug-report-screenshots": new Map(),
+      },
+    );
+    const receiptStore = createFileReceiptStore(receiptFile);
 
-  const result = await runBugScreenshotMigration({
-    client: mock.client,
-    projectUrl: PROJECT_URL,
-    execute: true,
-    logger: silentLogger,
-    receiptStore,
+    const result = await runBugScreenshotMigration({
+      client: mock.client,
+      projectUrl: PROJECT_URL,
+      execute: true,
+      logger: silentLogger,
+      receiptStore,
+    });
+
+    assert.equal(result.execute, true);
+    assert.equal(result.complete, true);
+    assert.equal(result.candidates, 2);
+    assert.equal(result.migrated, 2);
+    assert.equal(result.retiredSources, 2);
+    assert.equal(result.remainingLegacyObjects, 0);
+    assert.equal(result.unresolved.total, 0);
+
+    assert.equal(mock.rows[0]?.screenshot_object_path, privatePath1);
+    assert.equal(mock.rows[0]?.screenshot_url, null);
+    assert.equal(mock.rows[1]?.screenshot_object_path, parsed2.destinationPath);
+    assert.equal(mock.rows[1]?.screenshot_url, null);
+
+    assert.deepEqual(mock.buckets.get("bug-report-screenshots")?.get(privatePath1), payload1);
+    assert.deepEqual(
+      mock.buckets.get("bug-report-screenshots")?.get(parsed2.destinationPath),
+      payload2,
+    );
+    assert.equal(mock.buckets.get("smartmap-bucket")?.size, 0);
+
+    // Verify strict crash-safe ordering for report 1:
+    // upload -> verify readback -> set screenshot_object_path -> remove public -> clear screenshot_url -> final re-list
+    const upload1Idx = mock.events.indexOf(`upload:bug-report-screenshots/${privatePath1}`);
+    const setPath1Idx = mock.events.findIndex((e) => e.includes(`"screenshot_object_path":"${privatePath1}"`));
+    const remove1Idx = mock.events.indexOf(`remove:smartmap-bucket/${legacyPath1}`);
+    const firstClearUrlIdx = mock.events.findIndex((e) => e.includes('"screenshot_url":null'));
+    const finalRelistIdx = mock.events.lastIndexOf("list:smartmap-bucket/bug-reports");
+    assert.ok(upload1Idx >= 0);
+    assert.ok(setPath1Idx > upload1Idx);
+    assert.ok(remove1Idx > setPath1Idx);
+    assert.ok(firstClearUrlIdx > remove1Idx, "screenshot_url must NEVER be cleared before public delete");
+    assert.ok(finalRelistIdx > firstClearUrlIdx, "must re-list public source prefix after retirement");
+
+    // Durable project-bound receipt recorded on disk with projectOrigin, sha256, byteLength, verifiedAt, retiredAt.
+    const rawLines = (await readFile(receiptFile, "utf8")).trim().split("\n");
+    assert.ok(rawLines.length >= 4);
+    const receipt1 = await createFileReceiptStore(receiptFile).get({
+      projectOrigin: PROJECT_URL,
+      reportId: REPORT_ID,
+      sourceBucket: "smartmap-bucket",
+      sourcePath: legacyPath1,
+      destinationPath: privatePath1,
+    });
+    assert.ok(receipt1);
+    assert.equal(receipt1.projectOrigin, PROJECT_URL);
+    assert.equal(receipt1.sha256, sha256(payload1));
+    assert.equal(receipt1.byteLength, payload1.length);
+    assert.equal(typeof receipt1.retiredAt, "string");
   });
-
-  assert.equal(result.execute, true);
-  assert.equal(result.complete, true);
-  assert.equal(result.candidates, 2);
-  assert.equal(result.migrated, 2);
-  assert.equal(result.retiredSources, 2);
-  assert.equal(result.unresolved.total, 0);
-
-  assert.equal(mock.rows[0]?.screenshot_object_path, privatePath1);
-  assert.equal(mock.rows[0]?.screenshot_url, null);
-  assert.equal(mock.rows[1]?.screenshot_object_path, parsed2.destinationPath);
-  assert.equal(mock.rows[1]?.screenshot_url, null);
-
-  assert.deepEqual(mock.buckets.get("bug-report-screenshots")?.get(privatePath1), payload1);
-  assert.deepEqual(
-    mock.buckets.get("bug-report-screenshots")?.get(parsed2.destinationPath),
-    payload2,
-  );
-  assert.equal(mock.buckets.get("smartmap-bucket")?.size, 0);
-
-  // Verify strict two-phase ordering: ALL Phase 1 uploads, readbacks, path updates, and URL clears happen BEFORE Phase 2 source removals.
-  const upload1Idx = mock.events.indexOf(`upload:bug-report-screenshots/${privatePath1}`);
-  const verify1Idx = mock.events.indexOf(`download:bug-report-screenshots/${privatePath1}`);
-  const clearUrl2Idx = mock.events.findLastIndex((e) => e.includes('"screenshot_url":null'));
-  const firstRemoveIdx = mock.events.findIndex((e) => e.startsWith("remove:"));
-  assert.ok(upload1Idx >= 0 && verify1Idx > upload1Idx);
-  assert.ok(clearUrl2Idx > verify1Idx);
-  assert.ok(firstRemoveIdx > clearUrl2Idx);
-
-  // Durable receipts recorded with exact SHA-256 and byteLength.
-  const receipt1 = await receiptStore.get({
-    reportId: REPORT_ID,
-    sourceBucket: "smartmap-bucket",
-    sourcePath: legacyPath1,
-    destinationPath: privatePath1,
-  });
-  assert.ok(receipt1);
-  assert.equal(receipt1.sha256, sha256(payload1));
-  assert.equal(receipt1.byteLength, payload1.length);
 });
 
 test("runBugScreenshotMigration quarantines cross-report legacy URLs and never copies or deletes them", async () => {
-  const crossReportUrl = `${PROJECT_URL}/storage/v1/object/public/smartmap-bucket/bug-reports/${REPORT_ID_2}/${UPLOAD_ID}.webp`;
-  const legacyPath = `bug-reports/${REPORT_ID_2}/${UPLOAD_ID}.webp`;
-  const payload = Buffer.from("RIFFxxxxWEBPVP8 owned-by-report-2");
-  const mock = createMockClient(
-    [{ id: REPORT_ID, screenshot_url: crossReportUrl, screenshot_object_path: null }],
-    {
-      "smartmap-bucket": new Map([[legacyPath, payload]]),
-      "bug-report-screenshots": new Map(),
-    },
-  );
+  await withTempReceiptFile(async (receiptFile) => {
+    const crossReportUrl = `${PROJECT_URL}/storage/v1/object/public/smartmap-bucket/bug-reports/${REPORT_ID_2}/${UPLOAD_ID}.webp`;
+    const legacyPath = `bug-reports/${REPORT_ID_2}/${UPLOAD_ID}.webp`;
+    const payload = Buffer.from("RIFFxxxxWEBPVP8 owned-by-report-2");
+    const mock = createMockClient(
+      [{ id: REPORT_ID, screenshot_url: crossReportUrl, screenshot_object_path: null }],
+      {
+        "smartmap-bucket": new Map([[legacyPath, payload]]),
+        "bug-report-screenshots": new Map(),
+      },
+    );
 
-  const result = await runBugScreenshotMigration({
-    client: mock.client,
-    projectUrl: PROJECT_URL,
-    execute: true,
-    logger: silentLogger,
+    const result = await runBugScreenshotMigration({
+      client: mock.client,
+      projectUrl: PROJECT_URL,
+      execute: true,
+      logger: silentLogger,
+      receiptStore: createFileReceiptStore(receiptFile),
+    });
+
+    assert.equal(result.complete, false);
+    assert.equal(result.candidates, 0);
+    assert.equal(result.migrated, 0);
+    assert.equal(result.retiredSources, 0);
+    assert.equal(result.invalidScreenshotUrls, 1);
+    assert.equal(result.quarantined, 1);
+    assert.equal(result.remainingLegacyObjects, 1);
+    assert.equal(result.unresolved.quarantined, 1);
+    assert.equal(mock.rows[0]?.screenshot_url, crossReportUrl);
+    assert.equal(mock.rows[0]?.screenshot_object_path, null);
+    assert.equal(mock.buckets.get("smartmap-bucket")?.has(legacyPath), true);
+    assert.equal(mock.buckets.get("bug-report-screenshots")?.size, 0);
+    assert.equal(mock.events.some((e) => e.startsWith("upload:") || e.startsWith("remove:")), false);
   });
-
-  assert.equal(result.complete, false);
-  assert.equal(result.candidates, 0);
-  assert.equal(result.migrated, 0);
-  assert.equal(result.retiredSources, 0);
-  assert.equal(result.invalidScreenshotUrls, 1);
-  assert.equal(result.quarantined, 1);
-  assert.equal(result.unresolved.quarantined, 1);
-  assert.equal(mock.rows[0]?.screenshot_url, crossReportUrl);
-  assert.equal(mock.rows[0]?.screenshot_object_path, null);
-  assert.equal(mock.buckets.get("smartmap-bucket")?.has(legacyPath), true);
-  assert.equal(mock.buckets.get("bug-report-screenshots")?.size, 0);
-  assert.equal(mock.events.length, 0);
 });
 
 test("runBugScreenshotMigration refuses to retire a legacy source referenced by multiple rows (shared/ambiguous reference)", async () => {
-  const sharedPath = `bug-reports/${REPORT_ID}/${UPLOAD_ID}.webp`;
-  const ownerUrl = `${PROJECT_URL}/storage/v1/object/public/smartmap-bucket/${sharedPath}`;
-  const crossRowUrl = `${PROJECT_URL}/storage/v1/object/public/smartmap-bucket/${sharedPath}?shared=1`;
-  const payload = Buffer.from("RIFFxxxxWEBPVP8 shared-payload");
+  await withTempReceiptFile(async (receiptFile) => {
+    const sharedPath = `bug-reports/${REPORT_ID}/${UPLOAD_ID}.webp`;
+    const ownerUrl = `${PROJECT_URL}/storage/v1/object/public/smartmap-bucket/${sharedPath}`;
+    const crossRowUrl = `${PROJECT_URL}/storage/v1/object/public/smartmap-bucket/${sharedPath}?shared=1`;
+    const payload = Buffer.from("RIFFxxxxWEBPVP8 shared-payload");
 
-  const mock = createMockClient(
-    [
-      { id: REPORT_ID, screenshot_url: ownerUrl, screenshot_object_path: null },
-      { id: REPORT_ID_2, screenshot_url: crossRowUrl, screenshot_object_path: null },
-    ],
-    {
-      "smartmap-bucket": new Map([[sharedPath, payload]]),
-      "bug-report-screenshots": new Map(),
-    },
-  );
+    const mock = createMockClient(
+      [
+        { id: REPORT_ID, screenshot_url: ownerUrl, screenshot_object_path: null },
+        { id: REPORT_ID_2, screenshot_url: crossRowUrl, screenshot_object_path: null },
+      ],
+      {
+        "smartmap-bucket": new Map([[sharedPath, payload]]),
+        "bug-report-screenshots": new Map(),
+      },
+    );
 
-  const result = await runBugScreenshotMigration({
-    client: mock.client,
-    projectUrl: PROJECT_URL,
-    execute: true,
-    logger: silentLogger,
+    const result = await runBugScreenshotMigration({
+      client: mock.client,
+      projectUrl: PROJECT_URL,
+      execute: true,
+      logger: silentLogger,
+      receiptStore: createFileReceiptStore(receiptFile),
+    });
+
+    assert.equal(result.complete, false);
+    assert.equal(result.candidates, 0);
+    assert.equal(result.migrated, 0);
+    assert.equal(result.retiredSources, 0);
+    assert.equal(result.ambiguousReferences, 1);
+    assert.equal(result.quarantined, 1);
+    assert.equal(result.unresolved.ambiguousReferences, 1);
+    assert.equal(result.unresolved.quarantined, 1);
+    assert.equal(mock.buckets.get("smartmap-bucket")?.has(sharedPath), true);
+    assert.equal(mock.events.some((e) => e.startsWith("remove:")), false);
   });
-
-  assert.equal(result.complete, false);
-  assert.equal(result.candidates, 0);
-  assert.equal(result.migrated, 0);
-  assert.equal(result.retiredSources, 0);
-  assert.equal(result.ambiguousReferences, 1);
-  assert.equal(result.quarantined, 1);
-  assert.equal(result.unresolved.ambiguousReferences, 1);
-  assert.equal(result.unresolved.quarantined, 1);
-  assert.equal(mock.buckets.get("smartmap-bucket")?.has(sharedPath), true);
-  assert.equal(mock.events.some((e) => e.startsWith("remove:")), false);
 });
 
-test("runBugScreenshotMigration preserves legacy object if Phase 1 URL clear fails (remaining references > 0)", async () => {
-  const legacyPath = `bug-reports/${REPORT_ID}/${UPLOAD_ID}.webp`;
-  const legacyUrl = `${PROJECT_URL}/storage/v1/object/public/smartmap-bucket/${legacyPath}`;
-  const payload = Buffer.from("RIFFxxxxWEBPVP8 valid-webp-bytes");
-  const mock = createMockClient(
-    [{ id: REPORT_ID, screenshot_url: legacyUrl, screenshot_object_path: null }],
-    {
-      "smartmap-bucket": new Map([[legacyPath, payload]]),
-      "bug-report-screenshots": new Map(),
-    },
-  );
-  mock.setFailClearUrl(true);
-
-  const result = await runBugScreenshotMigration({
-    client: mock.client,
-    projectUrl: PROJECT_URL,
-    execute: true,
-    logger: silentLogger,
-  });
-
-  assert.equal(result.complete, false);
-  assert.equal(result.migrated, 0);
-  assert.equal(result.retiredSources, 0);
-  assert.equal(result.retry, 1);
-  assert.equal(mock.buckets.get("smartmap-bucket")?.has(legacyPath), true);
-  assert.equal(mock.events.some((e) => e.startsWith("remove:")), false);
-});
-
-test("runBugScreenshotMigration preserves legacy public object and DB row if private copy verification fails", async () => {
-  const legacyUrl = `${PROJECT_URL}/storage/v1/object/public/smartmap-bucket/bug-reports/${REPORT_ID}/${UPLOAD_ID}.webp`;
-  const legacyPath = `bug-reports/${REPORT_ID}/${UPLOAD_ID}.webp`;
-  const payload = Buffer.from("RIFFxxxxWEBPVP8 valid-webp-bytes");
-  const mock = createMockClient(
-    [{ id: REPORT_ID, screenshot_url: legacyUrl, screenshot_object_path: null }],
-    {
-      "smartmap-bucket": new Map([[legacyPath, payload]]),
-      "bug-report-screenshots": new Map(),
-    },
-  );
-  mock.setCorruptPrivateDownload(true);
-
-  const result = await runBugScreenshotMigration({
-    client: mock.client,
-    projectUrl: PROJECT_URL,
-    execute: true,
-    logger: silentLogger,
-  });
-
-  assert.equal(result.complete, false);
-  assert.equal(result.migrated, 0);
-  assert.equal(result.retiredSources, 0);
-  assert.equal(result.retry, 1);
-  assert.equal(mock.rows[0]?.screenshot_url, legacyUrl);
-  assert.equal(mock.rows[0]?.screenshot_object_path, null);
-  assert.equal(mock.buckets.get("smartmap-bucket")?.has(legacyPath), true);
-  assert.equal(mock.events.some((e) => e.startsWith("remove:")), false);
-});
-
-test("runBugScreenshotMigration on resume refuses source retirement when pre-existing destination bytes do not match source", async () => {
-  const legacyPath = `bug-reports/${REPORT_ID}/${UPLOAD_ID}.webp`;
-  const legacyUrl = `${PROJECT_URL}/storage/v1/object/public/smartmap-bucket/${legacyPath}`;
-  const privatePath = `${REPORT_ID}/${UPLOAD_ID}.webp`;
-
-  const mock = createMockClient(
-    [{ id: REPORT_ID, screenshot_url: legacyUrl, screenshot_object_path: privatePath }],
-    {
-      "smartmap-bucket": new Map([[legacyPath, Buffer.from("RIFFxxxxWEBPVP8 original-source")]]),
-      "bug-report-screenshots": new Map([[privatePath, Buffer.from("RIFFxxxxWEBPVP8 DIFFERENT-DEST")]]),
-    },
-  );
-
-  const result = await runBugScreenshotMigration({
-    client: mock.client,
-    projectUrl: PROJECT_URL,
-    execute: true,
-    logger: silentLogger,
-  });
-
-  assert.equal(result.complete, false);
-  assert.equal(result.migrated, 0);
-  assert.equal(result.retiredSources, 0);
-  assert.equal(result.unresolved.unverifiedResume, 1);
-  assert.equal(mock.rows[0]?.screenshot_url, legacyUrl);
-  assert.equal(mock.buckets.get("smartmap-bucket")?.has(legacyPath), true);
-  assert.equal(mock.events.some((e) => e.startsWith("remove:")), false);
-});
-
-test("runBugScreenshotMigration on resume refuses clearing screenshot_url when source is missing and no durable receipt exists", async () => {
-  const legacyPath = `bug-reports/${REPORT_ID}/${UPLOAD_ID}.webp`;
-  const legacyUrl = `${PROJECT_URL}/storage/v1/object/public/smartmap-bucket/${legacyPath}`;
-  const privatePath = `${REPORT_ID}/${UPLOAD_ID}.webp`;
-
-  const mock = createMockClient(
-    [{ id: REPORT_ID, screenshot_url: legacyUrl, screenshot_object_path: privatePath }],
-    {
-      "smartmap-bucket": new Map(),
-      "bug-report-screenshots": new Map([[privatePath, Buffer.from("RIFFxxxxWEBPVP8 unverified-dest")]]),
-    },
-  );
-
-  const result = await runBugScreenshotMigration({
-    client: mock.client,
-    projectUrl: PROJECT_URL,
-    execute: true,
-    logger: silentLogger,
-  });
-
-  assert.equal(result.complete, false);
-  assert.equal(result.migrated, 0);
-  assert.equal(result.unresolved.unverifiedResume, 1);
-  assert.equal(mock.rows[0]?.screenshot_url, legacyUrl);
-});
-
-test("runBugScreenshotMigration on resume with missing source succeeds ONLY when durable receipt matches live destination SHA-256", async () => {
-  const legacyPath = `bug-reports/${REPORT_ID}/${UPLOAD_ID}.webp`;
-  const legacyUrl = `${PROJECT_URL}/storage/v1/object/public/smartmap-bucket/${legacyPath}`;
-  const privatePath = `${REPORT_ID}/${UPLOAD_ID}.webp`;
-  const validPayload = Buffer.from("RIFFxxxxWEBPVP8 verified-resume-bytes");
-
-  const validReceipt = {
-    reportId: REPORT_ID,
-    sourceBucket: "smartmap-bucket",
-    sourcePath: legacyPath,
-    destinationPath: privatePath,
-    sha256: sha256(validPayload),
-    byteLength: validPayload.length,
-    verifiedAt: "2026-12-04T08:00:00.000Z",
-  };
-
-  // Case A: Destination bytes mismatch durable receipt -> fail closed.
-  const mismatchMock = createMockClient(
-    [{ id: REPORT_ID, screenshot_url: legacyUrl, screenshot_object_path: privatePath }],
-    {
-      "smartmap-bucket": new Map(),
-      "bug-report-screenshots": new Map([[privatePath, Buffer.from("RIFFxxxxWEBPVP8 tampered")]]),
-    },
-  );
-  const mismatchResult = await runBugScreenshotMigration({
-    client: mismatchMock.client,
-    projectUrl: PROJECT_URL,
-    execute: true,
-    logger: silentLogger,
-    receiptStore: createMemoryReceiptStore([validReceipt]),
-  });
-  assert.equal(mismatchResult.complete, false);
-  assert.equal(mismatchResult.migrated, 0);
-  assert.equal(mismatchResult.unresolved.unverifiedResume, 1);
-  assert.equal(mismatchMock.rows[0]?.screenshot_url, legacyUrl);
-
-  // Case B: Destination bytes match durable receipt -> completes safely.
-  const matchMock = createMockClient(
-    [{ id: REPORT_ID, screenshot_url: legacyUrl, screenshot_object_path: privatePath }],
-    {
-      "smartmap-bucket": new Map(),
-      "bug-report-screenshots": new Map([[privatePath, validPayload]]),
-    },
-  );
-  const matchResult = await runBugScreenshotMigration({
-    client: matchMock.client,
-    projectUrl: PROJECT_URL,
-    execute: true,
-    logger: silentLogger,
-    receiptStore: createMemoryReceiptStore([validReceipt]),
-  });
-  assert.equal(matchResult.complete, true);
-  assert.equal(matchResult.migrated, 1);
-  assert.equal(matchResult.unresolved.total, 0);
-  assert.equal(matchMock.rows[0]?.screenshot_url, null);
-  assert.equal(matchMock.rows[0]?.screenshot_object_path, privatePath);
-});
-
-test("runBugScreenshotMigration on resume with matching source and destination SHA-256 completes and retires legacy source", async () => {
-  const legacyPath = `bug-reports/${REPORT_ID}/${UPLOAD_ID}.webp`;
-  const legacyUrl = `${PROJECT_URL}/storage/v1/object/public/smartmap-bucket/${legacyPath}`;
-  const privatePath = `${REPORT_ID}/${UPLOAD_ID}.webp`;
-  const payload = Buffer.from("RIFFxxxxWEBPVP8 identical-bytes");
-
-  const mock = createMockClient(
-    [{ id: REPORT_ID, screenshot_url: legacyUrl, screenshot_object_path: privatePath }],
-    {
-      "smartmap-bucket": new Map([[legacyPath, payload]]),
-      "bug-report-screenshots": new Map([[privatePath, payload]]),
-    },
-  );
-
-  const result = await runBugScreenshotMigration({
-    client: mock.client,
-    projectUrl: PROJECT_URL,
-    execute: true,
-    logger: silentLogger,
-  });
-
-  assert.equal(result.complete, true);
-  assert.equal(result.migrated, 1);
-  assert.equal(result.retiredSources, 1);
-  assert.equal(mock.rows[0]?.screenshot_url, null);
-  assert.equal(mock.buckets.get("smartmap-bucket")?.has(legacyPath), false);
-});
-
-test("runBugScreenshotMigration persists durable file receipt and finishes leftover retirement on subsequent run", async () => {
-  const tempDir = await mkdtemp(path.join(os.tmpdir(), "smartmap-receipt-test-"));
-  const receiptFile = path.join(tempDir, "receipts.jsonl");
-
-  try {
+test("live DB reference re-check at retirement blocks deletion and preserves screenshot_url if another row references the source", async () => {
+  await withTempReceiptFile(async (receiptFile) => {
     const legacyPath = `bug-reports/${REPORT_ID}/${UPLOAD_ID}.webp`;
     const legacyUrl = `${PROJECT_URL}/storage/v1/object/public/smartmap-bucket/${legacyPath}`;
-    const privatePath = `${REPORT_ID}/${UPLOAD_ID}.webp`;
-    const payload = Buffer.from("RIFFxxxxWEBPVP8 durable-receipt-bytes");
+    const payload = Buffer.from("RIFFxxxxWEBPVP8 concurrent-ref-bytes");
 
     const mock = createMockClient(
       [{ id: REPORT_ID, screenshot_url: legacyUrl, screenshot_object_path: null }],
@@ -731,9 +704,52 @@ test("runBugScreenshotMigration persists durable file receipt and finishes lefto
         "bug-report-screenshots": new Map(),
       },
     );
+
+    // Simulate another row concurrently appearing with a reference to the same legacy URL right before retirement!
+    mock.setOnBeforeLiveRefCheck(() => {
+      mock.rows.push({
+        id: REPORT_ID_2,
+        screenshot_url: `${legacyUrl}?concurrent=1`,
+        screenshot_object_path: null,
+      });
+    });
+
+    const result = await runBugScreenshotMigration({
+      client: mock.client,
+      projectUrl: PROJECT_URL,
+      execute: true,
+      logger: silentLogger,
+      receiptStore: createFileReceiptStore(receiptFile),
+    });
+
+    assert.equal(result.complete, false);
+    assert.equal(result.migrated, 0);
+    assert.equal(result.retiredSources, 0);
+    assert.equal(result.ambiguousReferences, 1);
+    assert.equal(result.remainingLegacyObjects, 1);
+    assert.equal(mock.rows[0]?.screenshot_url, legacyUrl);
+    assert.equal(mock.buckets.get("smartmap-bucket")?.has(legacyPath), true);
+    assert.equal(mock.events.some((e) => e.startsWith("remove:")), false);
+  });
+});
+
+test("crash AFTER screenshot_object_path update and BEFORE public delete keeps screenshot_url intact and completes cleanly on resume", async () => {
+  await withTempReceiptFile(async (receiptFile) => {
+    const legacyPath = `bug-reports/${REPORT_ID}/${UPLOAD_ID}.webp`;
+    const legacyUrl = `${PROJECT_URL}/storage/v1/object/public/smartmap-bucket/${legacyPath}`;
+    const privatePath = `${REPORT_ID}/${UPLOAD_ID}.webp`;
+    const payload = Buffer.from("RIFFxxxxWEBPVP8 crash-before-delete-bytes");
+
+    const mock = createMockClient(
+      [{ id: REPORT_ID, screenshot_url: legacyUrl, screenshot_object_path: null }],
+      {
+        "smartmap-bucket": new Map([[legacyPath, payload]]),
+        "bug-report-screenshots": new Map(),
+      },
+    );
+    // Simulate public delete failure/crash after screenshot_object_path update.
     mock.setFailRemove(true);
 
-    // Run 1: Phase 1 succeeds and writes durable receipt to disk, Phase 2 remove fails -> incomplete.
     const run1 = await runBugScreenshotMigration({
       client: mock.client,
       projectUrl: PROJECT_URL,
@@ -741,15 +757,19 @@ test("runBugScreenshotMigration persists durable file receipt and finishes lefto
       logger: silentLogger,
       receiptStore: createFileReceiptStore(receiptFile),
     });
+
     assert.equal(run1.complete, false);
-    assert.equal(run1.migrated, 1);
+    assert.equal(run1.migrated, 0);
     assert.equal(run1.retiredSources, 0);
     assert.equal(run1.retry, 1);
-    assert.equal(mock.rows[0]?.screenshot_url, null);
+    assert.equal(run1.remainingLegacyObjects, 1);
+    // Recoverable row pointer MUST remain intact while public object still exists!
+    assert.equal(mock.rows[0]?.screenshot_url, legacyUrl);
     assert.equal(mock.rows[0]?.screenshot_object_path, privatePath);
     assert.equal(mock.buckets.get("smartmap-bucket")?.has(legacyPath), true);
+    assert.deepEqual(mock.buckets.get("bug-report-screenshots")?.get(privatePath), payload);
 
-    // Run 2: Reloads durable receipt from disk, verifies destination bytes, retires leftover legacy source -> complete.
+    // Resume after transient failure clears.
     mock.setFailRemove(false);
     const run2 = await runBugScreenshotMigration({
       client: mock.client,
@@ -758,68 +778,405 @@ test("runBugScreenshotMigration persists durable file receipt and finishes lefto
       logger: silentLogger,
       receiptStore: createFileReceiptStore(receiptFile),
     });
+
     assert.equal(run2.complete, true);
-    assert.equal(run2.candidates, 0);
-    assert.equal(run2.alreadyPrivate, 1);
+    assert.equal(run2.candidates, 1);
+    assert.equal(run2.migrated, 1);
     assert.equal(run2.retiredSources, 1);
-    assert.equal(run2.unreconciledLegacyObjects, 0);
+    assert.equal(run2.remainingLegacyObjects, 0);
     assert.equal(run2.unresolved.total, 0);
+    assert.equal(mock.rows[0]?.screenshot_url, null);
+    assert.equal(mock.rows[0]?.screenshot_object_path, privatePath);
     assert.equal(mock.buckets.get("smartmap-bucket")?.has(legacyPath), false);
-  } finally {
-    await rm(tempDir, { recursive: true, force: true });
-  }
+  });
+});
+
+test("crash AFTER public delete and BEFORE screenshot_url = null completes safely on resume using project-bound receipt + live SHA-256", async () => {
+  await withTempReceiptFile(async (receiptFile) => {
+    const legacyPath = `bug-reports/${REPORT_ID}/${UPLOAD_ID}.webp`;
+    const legacyUrl = `${PROJECT_URL}/storage/v1/object/public/smartmap-bucket/${legacyPath}`;
+    const privatePath = `${REPORT_ID}/${UPLOAD_ID}.webp`;
+    const payload = Buffer.from("RIFFxxxxWEBPVP8 crash-after-delete-bytes");
+
+    const mock = createMockClient(
+      [{ id: REPORT_ID, screenshot_url: legacyUrl, screenshot_object_path: null }],
+      {
+        "smartmap-bucket": new Map([[legacyPath, payload]]),
+        "bug-report-screenshots": new Map(),
+      },
+    );
+    // Simulate DB failure when clearing screenshot_url AFTER public object was deleted.
+    mock.setFailClearUrl(true);
+
+    const run1 = await runBugScreenshotMigration({
+      client: mock.client,
+      projectUrl: PROJECT_URL,
+      execute: true,
+      logger: silentLogger,
+      receiptStore: createFileReceiptStore(receiptFile),
+    });
+
+    assert.equal(run1.complete, false);
+    assert.equal(run1.migrated, 0);
+    assert.equal(run1.retiredSources, 1);
+    assert.equal(run1.retry, 1);
+    assert.equal(run1.remainingLegacyObjects, 0);
+    assert.equal(mock.rows[0]?.screenshot_url, legacyUrl);
+    assert.equal(mock.rows[0]?.screenshot_object_path, privatePath);
+    assert.equal(mock.buckets.get("smartmap-bucket")?.has(legacyPath), false);
+
+    // Resumed run sees 404 on legacy source, verifies durable project-bound receipt + live destination SHA-256, clears screenshot_url.
+    mock.setFailClearUrl(false);
+    const run2 = await runBugScreenshotMigration({
+      client: mock.client,
+      projectUrl: PROJECT_URL,
+      execute: true,
+      logger: silentLogger,
+      receiptStore: createFileReceiptStore(receiptFile),
+    });
+
+    assert.equal(run2.complete, true);
+    assert.equal(run2.candidates, 1);
+    assert.equal(run2.migrated, 1);
+    assert.equal(run2.retiredSources, 0);
+    assert.equal(run2.remainingLegacyObjects, 0);
+    assert.equal(run2.unresolved.total, 0);
+    assert.equal(mock.rows[0]?.screenshot_url, null);
+    assert.equal(mock.rows[0]?.screenshot_object_path, privatePath);
+
+    const persistedReceipt = await createFileReceiptStore(receiptFile).get({
+      projectOrigin: PROJECT_URL,
+      reportId: REPORT_ID,
+      sourceBucket: "smartmap-bucket",
+      sourcePath: legacyPath,
+      destinationPath: privatePath,
+    });
+    assert.ok(persistedReceipt?.retiredAt);
+  });
+});
+
+test("live final re-list finding a leftover public object marks complete: false even if all DB rows migrated", async () => {
+  await withTempReceiptFile(async (receiptFile) => {
+    const legacyPath = `bug-reports/${REPORT_ID}/${UPLOAD_ID}.webp`;
+    const legacyUrl = `${PROJECT_URL}/storage/v1/object/public/smartmap-bucket/${legacyPath}`;
+    const payload = Buffer.from("RIFFxxxxWEBPVP8 silent-noop-remove");
+
+    const mock = createMockClient(
+      [{ id: REPORT_ID, screenshot_url: legacyUrl, screenshot_object_path: null }],
+      {
+        "smartmap-bucket": new Map([[legacyPath, payload]]),
+        "bug-report-screenshots": new Map(),
+      },
+    );
+    // Simulate a broken/silent storage remove where remove() returns error: null but object remains in bucket.
+    mock.setSilentNoopRemove(true);
+
+    const result = await runBugScreenshotMigration({
+      client: mock.client,
+      projectUrl: PROJECT_URL,
+      execute: true,
+      logger: silentLogger,
+      receiptStore: createFileReceiptStore(receiptFile),
+    });
+
+    assert.equal(result.migrated, 1);
+    assert.equal(result.remainingLegacyObjects, 1);
+    assert.equal(result.unreconciledLegacyObjects, 1);
+    assert.equal(result.complete, false);
+  });
+});
+
+test("runBugScreenshotMigration preserves legacy public object and DB row if private copy verification fails", async () => {
+  await withTempReceiptFile(async (receiptFile) => {
+    const legacyUrl = `${PROJECT_URL}/storage/v1/object/public/smartmap-bucket/bug-reports/${REPORT_ID}/${UPLOAD_ID}.webp`;
+    const legacyPath = `bug-reports/${REPORT_ID}/${UPLOAD_ID}.webp`;
+    const payload = Buffer.from("RIFFxxxxWEBPVP8 valid-webp-bytes");
+    const mock = createMockClient(
+      [{ id: REPORT_ID, screenshot_url: legacyUrl, screenshot_object_path: null }],
+      {
+        "smartmap-bucket": new Map([[legacyPath, payload]]),
+        "bug-report-screenshots": new Map(),
+      },
+    );
+    mock.setCorruptPrivateDownload(true);
+
+    const result = await runBugScreenshotMigration({
+      client: mock.client,
+      projectUrl: PROJECT_URL,
+      execute: true,
+      logger: silentLogger,
+      receiptStore: createFileReceiptStore(receiptFile),
+    });
+
+    assert.equal(result.complete, false);
+    assert.equal(result.migrated, 0);
+    assert.equal(result.retiredSources, 0);
+    assert.equal(result.retry, 1);
+    assert.equal(mock.rows[0]?.screenshot_url, legacyUrl);
+    assert.equal(mock.rows[0]?.screenshot_object_path, null);
+    assert.equal(mock.buckets.get("smartmap-bucket")?.has(legacyPath), true);
+    assert.equal(mock.events.some((e) => e.startsWith("remove:")), false);
+  });
+});
+
+test("runBugScreenshotMigration on resume refuses source retirement when pre-existing destination bytes do not match source", async () => {
+  await withTempReceiptFile(async (receiptFile) => {
+    const legacyPath = `bug-reports/${REPORT_ID}/${UPLOAD_ID}.webp`;
+    const legacyUrl = `${PROJECT_URL}/storage/v1/object/public/smartmap-bucket/${legacyPath}`;
+    const privatePath = `${REPORT_ID}/${UPLOAD_ID}.webp`;
+
+    const mock = createMockClient(
+      [{ id: REPORT_ID, screenshot_url: legacyUrl, screenshot_object_path: privatePath }],
+      {
+        "smartmap-bucket": new Map([[legacyPath, Buffer.from("RIFFxxxxWEBPVP8 original-source")]]),
+        "bug-report-screenshots": new Map([[privatePath, Buffer.from("RIFFxxxxWEBPVP8 DIFFERENT-DEST")]]),
+      },
+    );
+
+    const result = await runBugScreenshotMigration({
+      client: mock.client,
+      projectUrl: PROJECT_URL,
+      execute: true,
+      logger: silentLogger,
+      receiptStore: createFileReceiptStore(receiptFile),
+    });
+
+    assert.equal(result.complete, false);
+    assert.equal(result.migrated, 0);
+    assert.equal(result.retiredSources, 0);
+    assert.equal(result.unresolved.unverifiedResume, 1);
+    assert.equal(mock.rows[0]?.screenshot_url, legacyUrl);
+    assert.equal(mock.buckets.get("smartmap-bucket")?.has(legacyPath), true);
+    assert.equal(mock.events.some((e) => e.startsWith("remove:")), false);
+  });
+});
+
+test("runBugScreenshotMigration on resume refuses clearing screenshot_url when source is missing and no durable receipt exists", async () => {
+  await withTempReceiptFile(async (receiptFile) => {
+    const legacyPath = `bug-reports/${REPORT_ID}/${UPLOAD_ID}.webp`;
+    const legacyUrl = `${PROJECT_URL}/storage/v1/object/public/smartmap-bucket/${legacyPath}`;
+    const privatePath = `${REPORT_ID}/${UPLOAD_ID}.webp`;
+
+    const mock = createMockClient(
+      [{ id: REPORT_ID, screenshot_url: legacyUrl, screenshot_object_path: privatePath }],
+      {
+        "smartmap-bucket": new Map(),
+        "bug-report-screenshots": new Map([[privatePath, Buffer.from("RIFFxxxxWEBPVP8 unverified-dest")]]),
+      },
+    );
+
+    const result = await runBugScreenshotMigration({
+      client: mock.client,
+      projectUrl: PROJECT_URL,
+      execute: true,
+      logger: silentLogger,
+      receiptStore: createFileReceiptStore(receiptFile),
+    });
+
+    assert.equal(result.complete, false);
+    assert.equal(result.migrated, 0);
+    assert.equal(result.unresolved.unverifiedResume, 1);
+    assert.equal(mock.rows[0]?.screenshot_url, legacyUrl);
+  });
+});
+
+test("runBugScreenshotMigration on resume with missing source succeeds ONLY when durable project-bound receipt matches live destination SHA-256", async () => {
+  await withTempReceiptFile(async (receiptFile) => {
+    const legacyPath = `bug-reports/${REPORT_ID}/${UPLOAD_ID}.webp`;
+    const legacyUrl = `${PROJECT_URL}/storage/v1/object/public/smartmap-bucket/${legacyPath}`;
+    const privatePath = `${REPORT_ID}/${UPLOAD_ID}.webp`;
+    const validPayload = Buffer.from("RIFFxxxxWEBPVP8 verified-resume-bytes");
+
+    const validReceipt = {
+      projectOrigin: PROJECT_URL,
+      reportId: REPORT_ID,
+      sourceBucket: "smartmap-bucket",
+      sourcePath: legacyPath,
+      destinationPath: privatePath,
+      sha256: sha256(validPayload),
+      byteLength: validPayload.length,
+      verifiedAt: "2026-12-04T08:00:00.000Z",
+    };
+    await writeFile(receiptFile, `${JSON.stringify(validReceipt)}\n`, "utf8");
+
+    // Case A: Destination bytes mismatch durable receipt -> fail closed.
+    const mismatchMock = createMockClient(
+      [{ id: REPORT_ID, screenshot_url: legacyUrl, screenshot_object_path: privatePath }],
+      {
+        "smartmap-bucket": new Map(),
+        "bug-report-screenshots": new Map([[privatePath, Buffer.from("RIFFxxxxWEBPVP8 tampered")]]),
+      },
+    );
+    const mismatchResult = await runBugScreenshotMigration({
+      client: mismatchMock.client,
+      projectUrl: PROJECT_URL,
+      execute: true,
+      logger: silentLogger,
+      receiptStore: createFileReceiptStore(receiptFile),
+    });
+    assert.equal(mismatchResult.complete, false);
+    assert.equal(mismatchResult.migrated, 0);
+    assert.equal(mismatchResult.unresolved.unverifiedResume, 1);
+    assert.equal(mismatchMock.rows[0]?.screenshot_url, legacyUrl);
+
+    // Case B: Destination bytes match durable receipt -> completes safely.
+    const matchMock = createMockClient(
+      [{ id: REPORT_ID, screenshot_url: legacyUrl, screenshot_object_path: privatePath }],
+      {
+        "smartmap-bucket": new Map(),
+        "bug-report-screenshots": new Map([[privatePath, validPayload]]),
+      },
+    );
+    const matchResult = await runBugScreenshotMigration({
+      client: matchMock.client,
+      projectUrl: PROJECT_URL,
+      execute: true,
+      logger: silentLogger,
+      receiptStore: createFileReceiptStore(receiptFile),
+    });
+    assert.equal(matchResult.complete, true);
+    assert.equal(matchResult.migrated, 1);
+    assert.equal(matchResult.remainingLegacyObjects, 0);
+    assert.equal(matchResult.unresolved.total, 0);
+    assert.equal(matchMock.rows[0]?.screenshot_url, null);
+    assert.equal(matchMock.rows[0]?.screenshot_object_path, privatePath);
+  });
+});
+
+test("runBugScreenshotMigration on resume with matching source and destination SHA-256 completes and retires legacy source", async () => {
+  await withTempReceiptFile(async (receiptFile) => {
+    const legacyPath = `bug-reports/${REPORT_ID}/${UPLOAD_ID}.webp`;
+    const legacyUrl = `${PROJECT_URL}/storage/v1/object/public/smartmap-bucket/${legacyPath}`;
+    const privatePath = `${REPORT_ID}/${UPLOAD_ID}.webp`;
+    const payload = Buffer.from("RIFFxxxxWEBPVP8 identical-bytes");
+
+    const mock = createMockClient(
+      [{ id: REPORT_ID, screenshot_url: legacyUrl, screenshot_object_path: privatePath }],
+      {
+        "smartmap-bucket": new Map([[legacyPath, payload]]),
+        "bug-report-screenshots": new Map([[privatePath, payload]]),
+      },
+    );
+
+    const result = await runBugScreenshotMigration({
+      client: mock.client,
+      projectUrl: PROJECT_URL,
+      execute: true,
+      logger: silentLogger,
+      receiptStore: createFileReceiptStore(receiptFile),
+    });
+
+    assert.equal(result.complete, true);
+    assert.equal(result.migrated, 1);
+    assert.equal(result.retiredSources, 1);
+    assert.equal(result.remainingLegacyObjects, 0);
+    assert.equal(mock.rows[0]?.screenshot_url, null);
+    assert.equal(mock.buckets.get("smartmap-bucket")?.has(legacyPath), false);
+  });
+});
+
+test("runBugScreenshotMigration retires leftover legacy object when DB row already cleared and durable project-bound receipt verifies", async () => {
+  await withTempReceiptFile(async (receiptFile) => {
+    const legacyPath = `bug-reports/${REPORT_ID}/${UPLOAD_ID}.webp`;
+    const privatePath = `${REPORT_ID}/${UPLOAD_ID}.webp`;
+    const payload = Buffer.from("RIFFxxxxWEBPVP8 leftover-receipt-bytes");
+
+    const receipt = {
+      projectOrigin: PROJECT_URL,
+      reportId: REPORT_ID,
+      sourceBucket: "smartmap-bucket",
+      sourcePath: legacyPath,
+      destinationPath: privatePath,
+      sha256: sha256(payload),
+      byteLength: payload.length,
+      verifiedAt: "2026-12-04T08:00:00.000Z",
+    };
+    await writeFile(receiptFile, `${JSON.stringify(receipt)}\n`, "utf8");
+
+    const mock = createMockClient(
+      [{ id: REPORT_ID, screenshot_url: null, screenshot_object_path: privatePath }],
+      {
+        "smartmap-bucket": new Map([[legacyPath, payload]]),
+        "bug-report-screenshots": new Map([[privatePath, payload]]),
+      },
+    );
+
+    const result = await runBugScreenshotMigration({
+      client: mock.client,
+      projectUrl: PROJECT_URL,
+      execute: true,
+      logger: silentLogger,
+      receiptStore: createFileReceiptStore(receiptFile),
+    });
+
+    assert.equal(result.complete, true);
+    assert.equal(result.candidates, 0);
+    assert.equal(result.alreadyPrivate, 1);
+    assert.equal(result.retiredSources, 1);
+    assert.equal(result.remainingLegacyObjects, 0);
+    assert.equal(result.unreconciledLegacyObjects, 0);
+    assert.equal(result.unresolved.total, 0);
+    assert.equal(mock.buckets.get("smartmap-bucket")?.has(legacyPath), false);
+  });
 });
 
 test("runBugScreenshotMigration detects unreconciled legacy storage objects and marks run incomplete", async () => {
-  const orphanPath = `bug-reports/${REPORT_ID_3}/${UPLOAD_ID_2}.webp`;
-  const mock = createMockClient(
-    [{ id: REPORT_ID_2, screenshot_url: null, screenshot_object_path: `${REPORT_ID_2}/${UPLOAD_ID}.webp` }],
-    {
-      "smartmap-bucket": new Map([[orphanPath, Buffer.from("RIFFxxxxWEBPVP8 orphan-bytes")]]),
-      "bug-report-screenshots": new Map([
-        [`${REPORT_ID_2}/${UPLOAD_ID}.webp`, Buffer.from("RIFFxxxxWEBPVP8 private-bytes")],
-      ]),
-    },
-  );
+  await withTempReceiptFile(async (receiptFile) => {
+    const orphanPath = `bug-reports/${REPORT_ID_3}/${UPLOAD_ID_2}.webp`;
+    const mock = createMockClient(
+      [{ id: REPORT_ID_2, screenshot_url: null, screenshot_object_path: `${REPORT_ID_2}/${UPLOAD_ID}.webp` }],
+      {
+        "smartmap-bucket": new Map([[orphanPath, Buffer.from("RIFFxxxxWEBPVP8 orphan-bytes")]]),
+        "bug-report-screenshots": new Map([
+          [`${REPORT_ID_2}/${UPLOAD_ID}.webp`, Buffer.from("RIFFxxxxWEBPVP8 private-bytes")],
+        ]),
+      },
+    );
 
-  const result = await runBugScreenshotMigration({
-    client: mock.client,
-    projectUrl: PROJECT_URL,
-    execute: true,
-    logger: silentLogger,
+    const result = await runBugScreenshotMigration({
+      client: mock.client,
+      projectUrl: PROJECT_URL,
+      execute: true,
+      logger: silentLogger,
+      receiptStore: createFileReceiptStore(receiptFile),
+    });
+
+    assert.equal(result.complete, false);
+    assert.equal(result.unreconciledLegacyObjects, 1);
+    assert.equal(result.remainingLegacyObjects, 1);
+    assert.equal(result.unresolved.unreconciledLegacyObjects, 1);
+    assert.equal(result.unresolved.total, 1);
+    assert.equal(mock.buckets.get("smartmap-bucket")?.has(orphanPath), true);
+    assert.equal(mock.events.some((e) => e.startsWith("remove:")), false);
   });
-
-  assert.equal(result.complete, false);
-  assert.equal(result.unreconciledLegacyObjects, 1);
-  assert.equal(result.unresolved.unreconciledLegacyObjects, 1);
-  assert.equal(result.unresolved.total, 1);
-  assert.equal(mock.buckets.get("smartmap-bucket")?.has(orphanPath), true);
-  assert.equal(mock.events.some((e) => e.startsWith("remove:")), false);
 });
 
 test("runBugScreenshotMigration fails closed if storage inventory listing fails", async () => {
-  const legacyPath = `bug-reports/${REPORT_ID}/${UPLOAD_ID}.webp`;
-  const legacyUrl = `${PROJECT_URL}/storage/v1/object/public/smartmap-bucket/${legacyPath}`;
-  const mock = createMockClient(
-    [{ id: REPORT_ID, screenshot_url: legacyUrl, screenshot_object_path: null }],
-    {
-      "smartmap-bucket": new Map([[legacyPath, Buffer.from("RIFFxxxxWEBPVP8 valid")]]),
-      "bug-report-screenshots": new Map(),
-    },
-  );
-  mock.setFailListBucket("smartmap-bucket");
+  await withTempReceiptFile(async (receiptFile) => {
+    const legacyPath = `bug-reports/${REPORT_ID}/${UPLOAD_ID}.webp`;
+    const legacyUrl = `${PROJECT_URL}/storage/v1/object/public/smartmap-bucket/${legacyPath}`;
+    const mock = createMockClient(
+      [{ id: REPORT_ID, screenshot_url: legacyUrl, screenshot_object_path: null }],
+      {
+        "smartmap-bucket": new Map([[legacyPath, Buffer.from("RIFFxxxxWEBPVP8 valid")]]),
+        "bug-report-screenshots": new Map(),
+      },
+    );
+    mock.setFailListBucket("smartmap-bucket");
 
-  await assert.rejects(
-    () =>
-      runBugScreenshotMigration({
-        client: mock.client,
-        projectUrl: PROJECT_URL,
-        execute: true,
-        logger: silentLogger,
-      }),
-    /Unable to inventory storage objects/,
-  );
-  assert.equal(mock.events.length, 0);
+    await assert.rejects(
+      () =>
+        runBugScreenshotMigration({
+          client: mock.client,
+          projectUrl: PROJECT_URL,
+          execute: true,
+          logger: silentLogger,
+          receiptStore: createFileReceiptStore(receiptFile),
+        }),
+      /Unable to inventory storage objects/,
+    );
+    assert.equal(mock.events.some((e) => e.startsWith("upload:") || e.startsWith("remove:")), false);
+  });
 });
 
 test("parseCliArgs defaults to dry-run and parses optional --execute and --receipt-file flags", () => {
@@ -840,45 +1197,48 @@ test("parseCliArgs defaults to dry-run and parses optional --execute and --recei
 });
 
 test("runBugScreenshotMigration quarantines rows with conflicting screenshot_object_path and fails closed on corrupt receipt files", async () => {
-  const legacyPath = `bug-reports/${REPORT_ID}/${UPLOAD_ID}.webp`;
-  const legacyUrl = `${PROJECT_URL}/storage/v1/object/public/smartmap-bucket/${legacyPath}`;
-  const mock = createMockClient(
-    [
+  await withTempReceiptFile(async (receiptFile) => {
+    const legacyPath = `bug-reports/${REPORT_ID}/${UPLOAD_ID}.webp`;
+    const legacyUrl = `${PROJECT_URL}/storage/v1/object/public/smartmap-bucket/${legacyPath}`;
+    const mock = createMockClient(
+      [
+        {
+          id: REPORT_ID,
+          screenshot_url: legacyUrl,
+          screenshot_object_path: `${REPORT_ID}/${UPLOAD_ID_2}.webp`,
+        },
+      ],
       {
-        id: REPORT_ID,
-        screenshot_url: legacyUrl,
-        screenshot_object_path: `${REPORT_ID}/${UPLOAD_ID_2}.webp`,
+        "smartmap-bucket": new Map([[legacyPath, Buffer.from("RIFFxxxxWEBPVP8 valid")]]),
+        "bug-report-screenshots": new Map([
+          [`${REPORT_ID}/${UPLOAD_ID_2}.webp`, Buffer.from("RIFFxxxxWEBPVP8 other")],
+        ]),
       },
-    ],
-    {
-      "smartmap-bucket": new Map([[legacyPath, Buffer.from("RIFFxxxxWEBPVP8 valid")]]),
-      "bug-report-screenshots": new Map([
-        [`${REPORT_ID}/${UPLOAD_ID_2}.webp`, Buffer.from("RIFFxxxxWEBPVP8 other")],
-      ]),
-    },
-  );
+    );
 
-  const result = await runBugScreenshotMigration({
-    client: mock.client,
-    projectUrl: PROJECT_URL,
-    execute: true,
-    logger: silentLogger,
+    const result = await runBugScreenshotMigration({
+      client: mock.client,
+      projectUrl: PROJECT_URL,
+      execute: true,
+      logger: silentLogger,
+      receiptStore: createFileReceiptStore(receiptFile),
+    });
+    assert.equal(result.complete, false);
+    assert.equal(result.candidates, 0);
+    assert.equal(result.quarantined, 1);
+    assert.equal(result.unresolved.quarantined, 1);
+    assert.equal(mock.buckets.get("smartmap-bucket")?.has(legacyPath), true);
+    assert.equal(mock.events.some((e) => e.startsWith("upload:") || e.startsWith("remove:")), false);
   });
-  assert.equal(result.complete, false);
-  assert.equal(result.candidates, 0);
-  assert.equal(result.quarantined, 1);
-  assert.equal(result.unresolved.quarantined, 1);
-  assert.equal(mock.buckets.get("smartmap-bucket")?.has(legacyPath), true);
-  assert.equal(mock.events.length, 0);
 
-  const tempDir = await mkdtemp(path.join(os.tmpdir(), "smartmap-corrupt-receipt-"));
-  const corruptFile = path.join(tempDir, "receipts.jsonl");
-  try {
+  await withTempReceiptFile(async (corruptFile) => {
+    const legacyPath = `bug-reports/${REPORT_ID}/${UPLOAD_ID}.webp`;
     await writeFile(corruptFile, "{not-valid-json\n", "utf8");
     const store = createFileReceiptStore(corruptFile);
     await assert.rejects(
       () =>
         store.get({
+          projectOrigin: PROJECT_URL,
           reportId: REPORT_ID,
           sourceBucket: "smartmap-bucket",
           sourcePath: legacyPath,
@@ -886,12 +1246,10 @@ test("runBugScreenshotMigration quarantines rows with conflicting screenshot_obj
         }),
       /Corrupt receipt entry/,
     );
-  } finally {
-    await rm(tempDir, { recursive: true, force: true });
-  }
+  });
 });
 
-test("runBugScreenshotMigration dry-run reports complete: true only when zero candidates and zero unresolved items remain", async () => {
+test("runBugScreenshotMigration dry-run reports complete: true only when zero candidates, zero unresolved items, and zero legacy objects remain", async () => {
   const mock = createMockClient(
     [{ id: REPORT_ID, screenshot_url: null, screenshot_object_path: `${REPORT_ID}/${UPLOAD_ID}.webp` }],
     {
@@ -910,5 +1268,6 @@ test("runBugScreenshotMigration dry-run reports complete: true only when zero ca
   assert.equal(result.execute, false);
   assert.equal(result.complete, true);
   assert.equal(result.alreadyPrivate, 1);
+  assert.equal(result.remainingLegacyObjects, 0);
   assert.equal(result.unresolved.total, 0);
 });

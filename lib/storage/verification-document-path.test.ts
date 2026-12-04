@@ -6,11 +6,14 @@ import {
   MAX_VERIFICATION_DOCUMENT_FILENAME_LENGTH,
   VERIFICATION_DOCUMENT_BUCKET,
   buildVerificationDocumentPath,
+  isValidOwnerVerificationDocumentBinding,
   isValidVerificationDocumentLocation,
 } from "./verification-document-path.ts";
 
 const USER_ID = "11111111-1111-4111-8111-111111111111";
+const OTHER_USER_ID = "99999999-9999-4999-8999-999999999999";
 const APPLICATION_ID = "22222222-2222-4222-8222-222222222222";
+const OTHER_APPLICATION_ID = "88888888-8888-4888-8888-888888888888";
 
 test("maximum upload filename is capped, round-trips, and preserves the canonical structure", () => {
   const path = buildVerificationDocumentPath({
@@ -44,55 +47,53 @@ test("validator accepts historical uploader paths with a 217-character final seg
   );
 });
 
-test("validator accepts dotted filename shapes produced by the former sanitizer", () => {
-  for (const filename of [
-    ".passport.pdf",
-    "pass..port.pdf",
-    "passport.",
-    "...",
-  ]) {
-    const path = `${USER_ID}/${APPLICATION_ID}/identity-1720000000000-${filename}`;
-    assert.equal(
-      isValidVerificationDocumentLocation(VERIFICATION_DOCUMENT_BUCKET, path),
-      true,
-      filename,
-    );
-  }
+test("generator collapses double dots so built paths satisfy the strict binding contract", () => {
+  const path = buildVerificationDocumentPath({
+    userId: USER_ID,
+    applicationId: APPLICATION_ID,
+    label: "identity",
+    timestamp: 1_720_000_000_000,
+    filename: "pass..port...pdf",
+  });
+  assert.equal(path.includes(".."), false);
+  assert.equal(
+    isValidOwnerVerificationDocumentBinding({
+      storageBucket: VERIFICATION_DOCUMENT_BUCKET,
+      storagePath: path,
+      userId: USER_ID,
+      applicationId: APPLICATION_ID,
+    }),
+    true,
+  );
 });
 
-test("validator accepts an empty suffix produced by former hyphen-only or spaces-only filenames", () => {
-  const formerSafeFilename = (value: string) =>
-    value.toLowerCase().replace(/[^a-z0-9.-]+/g, "-").replace(/^-+|-+$/g, "");
-  for (const original of ["---", "   "]) {
-    const formerOutput = formerSafeFilename(original);
-    assert.equal(formerOutput, "");
-    assert.equal(
-      isValidVerificationDocumentLocation(
-        VERIFICATION_DOCUMENT_BUCKET,
-        `${USER_ID}/${APPLICATION_ID}/identity-1720000000000-${formerOutput}`,
-      ),
-      true,
-      original,
-    );
-  }
-});
+test("strict binding contract rejects double dots, backslashes, empty suffixes, and cross-user/cross-application paths", () => {
+  const valid = `${USER_ID}/${APPLICATION_ID}/identity-1720000000000-card.pdf`;
+  assert.equal(
+    isValidOwnerVerificationDocumentBinding({
+      storageBucket: VERIFICATION_DOCUMENT_BUCKET,
+      storagePath: valid,
+      userId: USER_ID,
+      applicationId: APPLICATION_ID,
+    }),
+    true,
+  );
 
-test("validator accepts representative outputs from the former sanitizer", () => {
-  const formerSafeFilename = (value: string) =>
-    value.toLowerCase().replace(/[^a-z0-9.-]+/g, "-").replace(/^-+|-+$/g, "");
-  for (const original of [
-    ".Passport.PDF",
-    "pass..port.pdf",
-    "passport...",
-    "...",
-    "front + back.JPG",
+  for (const invalidCase of [
+    { storageBucket: "smartmap-bucket", storagePath: valid, userId: USER_ID, applicationId: APPLICATION_ID },
+    { storageBucket: VERIFICATION_DOCUMENT_BUCKET, storagePath: valid, userId: OTHER_USER_ID, applicationId: APPLICATION_ID },
+    { storageBucket: VERIFICATION_DOCUMENT_BUCKET, storagePath: valid, userId: USER_ID, applicationId: OTHER_APPLICATION_ID },
+    { storageBucket: VERIFICATION_DOCUMENT_BUCKET, storagePath: `${USER_ID}/${APPLICATION_ID}/identity-1720000000000-`, userId: USER_ID, applicationId: APPLICATION_ID },
+    { storageBucket: VERIFICATION_DOCUMENT_BUCKET, storagePath: `${USER_ID}/${APPLICATION_ID}/identity-1720000000000-pass..port.pdf`, userId: USER_ID, applicationId: APPLICATION_ID },
+    { storageBucket: VERIFICATION_DOCUMENT_BUCKET, storagePath: `${USER_ID}/${APPLICATION_ID}/identity-1720000000000-a\\b.pdf`, userId: USER_ID, applicationId: APPLICATION_ID },
+    { storageBucket: VERIFICATION_DOCUMENT_BUCKET, storagePath: "legacy/unscoped.pdf", userId: USER_ID, applicationId: APPLICATION_ID },
+    { storageBucket: VERIFICATION_DOCUMENT_BUCKET, storagePath: "", userId: USER_ID, applicationId: APPLICATION_ID },
+    { storageBucket: VERIFICATION_DOCUMENT_BUCKET, storagePath: valid, userId: "not-a-uuid", applicationId: APPLICATION_ID },
   ]) {
-    const formerOutput = formerSafeFilename(original);
-    const path = `${USER_ID}/${APPLICATION_ID}/authority-1720000000000-${formerOutput}`;
     assert.equal(
-      isValidVerificationDocumentLocation(VERIFICATION_DOCUMENT_BUCKET, path),
-      true,
-      `${original} -> ${formerOutput}`,
+      isValidOwnerVerificationDocumentBinding(invalidCase),
+      false,
+      JSON.stringify(invalidCase),
     );
   }
 });
@@ -131,7 +132,7 @@ test("validator rejects bucket drift, traversal, encoding, malformed structure, 
   }
 });
 
-test("owner upload retains its durable row and expedites exact-id retention on upload failure", async () => {
+test("owner upload registers durable upload fence before storage upload and retains metadata on failure", async () => {
   const source = await readFile(
     new URL("../../app/owner/actions.ts", import.meta.url),
     "utf8",
@@ -144,15 +145,15 @@ test("owner upload retains its durable row and expedites exact-id retention on u
   assert.doesNotMatch(source, /function safeFilename\(/);
   assert.match(
     functionSource,
-    /const documentId = randomUUID\(\)[\s\S]*\.from\("owner_verification_documents"\)[\s\S]*\.insert\(\{[\s\S]*id: documentId[\s\S]*\.upload\(storagePath, (?:file|document\.bytes)/,
+    /const documentId = randomUUID\(\)[\s\S]*begin_owner_verification_document_upload_atomic[\s\S]*p_document_id: documentId[\s\S]*\.upload\(storagePath, (?:file|document\.bytes)/,
   );
   assert.match(
     functionSource,
-    /const now = Date\.now\(\)[\s\S]*timestamp: now[\s\S]*delete_after: new Date\(now \+ 90 \* 24 \* 60 \* 60 \* 1000\)\.toISOString\(\)/,
+    /const now = Date\.now\(\)[\s\S]*90 \* 24 \* 60 \* 60 \* 1000[\s\S]*timestamp: now/,
   );
   assert.match(
     functionSource,
-    /if \(uploadError\)[\s\S]*\.from\("owner_verification_documents"\)[\s\S]*\.update\(\{ delete_after: new Date\(now\)\.toISOString\(\) \}\)[\s\S]*\.eq\("id", documentId\)/,
+    /if \(uploadError\)[\s\S]*uploadUncertain[\s\S]*upload_state: "upload_failed"[\s\S]*\.from\("owner_verification_documents"\)[\s\S]*\.update\(updatePatch\)[\s\S]*\.eq\("id", documentId\)/,
   );
   assert.doesNotMatch(functionSource, /console\.error\([^)]*,\s*\w+Error\)/);
   assert.doesNotMatch(functionSource, /\.delete\(\)/);

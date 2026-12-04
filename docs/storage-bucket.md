@@ -24,14 +24,21 @@ Dashboard policies that bypass the restrictions below.
   admin authorization, validates the UUID, and redirects to a 60-second signed
   URL with `cache-control: private, no-store`. Legacy `smartmap-bucket`
   `screenshot_url` rows remain dual-read in the admin table and are cleaned up
-  on report deletion. To migrate legacy `smartmap-bucket/bug-reports/*` objects
-  into private `bug-report-screenshots`, run the dry-run inventory first
-  (`node tools/migrations/migrate-bug-screenshots.mjs`) and then execute with
-  `--execute` (`node tools/migrations/migrate-bug-screenshots.mjs --execute`),
-  which verifies the SHA-256 copy in `bug-report-screenshots`, persists
-  `screenshot_object_path`, removes the legacy public object, and clears
-  `screenshot_url`. If the `bug_reports` database insert fails, the uploaded
-  object is deleted immediately.
+  on report deletion with strict report-folder ownership binding, legacy
+  reference checks, and storage-before-row deletion so object-removal failures
+  preserve the row for retry. To migrate legacy `smartmap-bucket/bug-reports/*`
+  objects into private `bug-report-screenshots`, run the default dry-run
+  inventory first (`node tools/migrations/migrate-bug-screenshots.mjs`) and
+  rehearse an interrupted-and-resumed migration on disposable/staging data
+  before running against production. Execution strictly requires both
+  `--execute` and a durable `--receipt-file <path>`
+  (`node tools/migrations/migrate-bug-screenshots.mjs --execute --receipt-file <durable-path>`),
+  which writes fsynced, project-origin-bound SHA-256 receipts, persists
+  `screenshot_object_path` while preserving `screenshot_url`, re-verifies live
+  database references and destination bytes, removes the legacy public object
+  before clearing `screenshot_url`, and re-lists `smartmap-bucket/bug-reports`
+  before reporting completion. If the `bug_reports` database insert fails, the
+  uploaded object is deleted immediately.
 - **Boarding-house room photos (`boarding-house-photos`)**: New room-offering
   photos are decoded and re-encoded to WebP via `sharp` and written to
   `<listingId>/rooms/<uuid>.webp` (`app/owner/actions.ts`). On listing updates,

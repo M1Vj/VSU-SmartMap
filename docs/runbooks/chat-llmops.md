@@ -43,7 +43,7 @@ Review negative feedback daily and filter first by release and reason (`incorrec
 
 ## Kill switch and rollback
 
-Set the server-side deployment variable `CHAT_LLM_ENABLED=false` and redeploy the affected environment to bypass providers. Verify a new turn has outcome `disabled_fallback`, uses the deterministic static facility-aware fallback, and still writes a sanitized trace. Do not expose the variable through `NEXT_PUBLIC_*`.
+Set the server-side deployment variable `CHAT_LLM_ENABLED=false` and redeploy the affected environment to bypass providers for public student chat (`/api/chat`). Verify a new turn has outcome `disabled_fallback`, uses the deterministic static facility-aware fallback, and still writes a sanitized trace. Do not expose the variable through `NEXT_PUBLIC_*`. Disabling public chat with `CHAT_LLM_ENABLED=false` does **not** stop the scheduled provider health probe (`/api/health/chat`, invoked by the `Chat synthetic health` cron workflow), which continues running bounded live provider checks so operators can verify provider recovery before re-enabling public chat.
 
 For a code rollback, redeploy the last known-good production deployment whose release ID and deterministic eval report passed. Keep the kill switch off only after the synthetic probe succeeds and Chat Ops shows valid live outcomes. Database rollback is separate: do not drop LLMOps tables or disable RLS during an application rollback. Prefer a forward migration if schema repair is required.
 
@@ -56,7 +56,7 @@ Sanitized chat turns and feedback are retained for 90 days; alert claims are ret
 Run the 2-stage offline gate without provider keys or network access:
 
 ```bash
-npm run eval:chat > chat-eval-report.json
+npm run --silent eval:chat > chat-eval-report.json
 # equivalent to: node tools/evals/run-chat-evals.mjs > chat-eval-report.json
 ```
 

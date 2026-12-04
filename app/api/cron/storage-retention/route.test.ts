@@ -10,7 +10,16 @@ let proofCleanupError: Error | null = null;
 let proofCleanupResult = { scanned: 4, reclaimed: 3, retry: 1 };
 let verificationCleanupCalls = 0;
 let verificationCleanupError: Error | null = null;
-let verificationCleanupResult = { scanned: 2, reclaimed: 1, retry: 1 };
+let verificationCleanupResult = { scanned: 2, reclaimed: 1, retry: 1, quarantined: 0 };
+let listingRecoveryCalls = 0;
+let listingRecoveryError: Error | null = null;
+let listingRecoveryResult = {
+  scanned: 1,
+  reclaimed: 1,
+  reconciled: 1,
+  retry: 0,
+  quarantinedPaths: 0,
+};
 let chatOpsCalls = 0;
 let chatOpsError: Error | null = null;
 let chatOpsDeleted = {
@@ -48,6 +57,16 @@ mock.module("@/lib/storage/verification-documents", {
       verificationCleanupCalls += 1;
       if (verificationCleanupError) throw verificationCleanupError;
       return verificationCleanupResult;
+    },
+  },
+});
+
+mock.module("@/lib/boarding-houses/listing-write-recovery", {
+  namedExports: {
+    async reconcilePendingOwnerListingWriteOperations() {
+      listingRecoveryCalls += 1;
+      if (listingRecoveryError) throw listingRecoveryError;
+      return listingRecoveryResult;
     },
   },
 });
@@ -96,7 +115,16 @@ function reset() {
   proofCleanupResult = { scanned: 4, reclaimed: 3, retry: 1 };
   verificationCleanupCalls = 0;
   verificationCleanupError = null;
-  verificationCleanupResult = { scanned: 2, reclaimed: 1, retry: 1 };
+  verificationCleanupResult = { scanned: 2, reclaimed: 1, retry: 1, quarantined: 0 };
+  listingRecoveryCalls = 0;
+  listingRecoveryError = null;
+  listingRecoveryResult = {
+    scanned: 1,
+    reclaimed: 1,
+    reconciled: 1,
+    retry: 0,
+    quarantinedPaths: 0,
+  };
   chatOpsCalls = 0;
   chatOpsError = null;
   chatOpsDeleted = {
@@ -120,6 +148,7 @@ test("fails closed without CRON_SECRET", async () => {
   assert.equal(cleanupCalls, 0);
   assert.equal(proofCleanupCalls, 0);
   assert.equal(verificationCleanupCalls, 0);
+  assert.equal(listingRecoveryCalls, 0);
   assert.equal(chatOpsCalls, 0);
   assert.equal(rateLimitCleanupCalls, 0);
 });
@@ -133,6 +162,7 @@ test("requires the exact bearer authorization value", async () => {
   assert.equal(cleanupCalls, 0);
   assert.equal(proofCleanupCalls, 0);
   assert.equal(verificationCleanupCalls, 0);
+  assert.equal(listingRecoveryCalls, 0);
   assert.equal(chatOpsCalls, 0);
   assert.equal(rateLimitCleanupCalls, 0);
 });
@@ -146,6 +176,7 @@ test("runs bounded reclamation for an authorized cron request without caching", 
     pendingUploads: cleanupResult,
     eventProofs: proofCleanupResult,
     verificationDocuments: verificationCleanupResult,
+    listingWriteOperations: listingRecoveryResult,
     chatOps: {
       feedbackDeleted: 2,
       turnsDeleted: 3,
@@ -158,6 +189,7 @@ test("runs bounded reclamation for an authorized cron request without caching", 
   assert.equal(cleanupCalls, 1);
   assert.equal(proofCleanupCalls, 1);
   assert.equal(verificationCleanupCalls, 1);
+  assert.equal(listingRecoveryCalls, 1);
   assert.equal(chatOpsCalls, 1);
   assert.equal(rateLimitCleanupCalls, 1);
 });
@@ -237,6 +269,18 @@ test("returns an observable generic failure when verification-document retention
   assert.equal(cleanupCalls, 1);
   assert.equal(proofCleanupCalls, 1);
   assert.equal(verificationCleanupCalls, 1);
+});
+
+test("keeps listing write operation recovery failures generic", async () => {
+  listingRecoveryError = new Error("private listing write op detail");
+  const { GET } = await routeModule;
+  const response = await GET(request("Bearer test-cron-secret"));
+  assert.equal(response.status, 500);
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  const body = await response.json();
+  assert.deepEqual(body, { error: "Unable to reclaim storage." });
+  assert.equal(JSON.stringify(body).includes("listing write op"), false);
+  assert.equal(listingRecoveryCalls, 1);
 });
 
 test("documents the secret and schedules one daily Vercel cleanup", async () => {

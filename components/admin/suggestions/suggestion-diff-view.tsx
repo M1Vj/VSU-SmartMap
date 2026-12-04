@@ -2,7 +2,7 @@
 
 import Image from "next/image";
 import { useRouter } from "next/navigation";
-import { useState, useTransition } from "react";
+import { useEffect, useRef, useState, useTransition } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import type { Facility } from "@/lib/types/facility";
@@ -135,6 +135,7 @@ export function SuggestionDiffView({
   const [pending, startTransition] = useTransition();
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [revisionResetNotice, setRevisionResetNotice] = useState<string | null>(null);
 
   const [showApproveDialog, setShowApproveDialog] = useState(false);
   const [showRejectDialog, setShowRejectDialog] = useState(false);
@@ -143,7 +144,39 @@ export function SuggestionDiffView({
   const [previewLocation, setPreviewLocation] = useState<{ coords: LatLng; title: string } | null>(null);
 
   const router = useRouter();
+  const reviewRevisionKey = [
+    suggestion.id,
+    suggestion.status,
+    reviewBinding.expectedSuggestionType,
+    reviewBinding.expectedSuggestionRevision,
+    reviewBinding.expectedParentFacilityId ?? "",
+    reviewBinding.expectedTargetUpdatedAt ?? "",
+  ].join(":");
+  const lastRevisionKeyRef = useRef(reviewRevisionKey);
+  const hasLocalEditsRef = useRef(false);
+
+  useEffect(() => {
+    if (lastRevisionKeyRef.current === reviewRevisionKey) return;
+    lastRevisionKeyRef.current = reviewRevisionKey;
+    setEditedPayload(payload);
+    setIsEditing(false);
+    setShowApproveDialog(false);
+    setError(null);
+    if (hasLocalEditsRef.current) {
+      setRevisionResetNotice(
+        "A newer review revision was loaded. Your unsaved draft edits were reset to match the latest data.",
+      );
+      hasLocalEditsRef.current = false;
+    } else {
+      setRevisionResetNotice(null);
+    }
+  }, [reviewRevisionKey, payload]);
+
+  const missingRequiredTarget =
+    suggestion.type === "EDIT_FACILITY"
+    && (!currentFacility || !reviewBinding.expectedTargetUpdatedAt);
   const disabled = pending || suggestion.status !== "PENDING";
+  const approveDisabled = disabled || missingRequiredTarget;
 
   const handleApproveClick = () => {
     setError(null);
@@ -206,6 +239,8 @@ export function SuggestionDiffView({
       imageUrl = null;
     }
 
+    hasLocalEditsRef.current = true;
+    setRevisionResetNotice(null);
     setEditedPayload({ ...values, imageUrl });
     setIsEditing(false);
   };
@@ -241,6 +276,22 @@ export function SuggestionDiffView({
         </span>
       </div>
 
+      {revisionResetNotice && (
+        <div
+          role="status"
+          className="rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200"
+        >
+          {revisionResetNotice}
+        </div>
+      )}
+      {missingRequiredTarget && (
+        <div
+          role="alert"
+          className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive"
+        >
+          The target facility could not be loaded or is missing a revision token. Reload the page before approving this suggestion.
+        </div>
+      )}
       {message && (
         <div className="rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm text-emerald-800">
           {message}
@@ -387,7 +438,7 @@ export function SuggestionDiffView({
       </div>
 
       <div className="flex flex-wrap gap-3">
-        <Button onClick={handleApproveClick} disabled={disabled}>
+        <Button onClick={handleApproveClick} disabled={approveDisabled}>
           {pending ? "Working..." : "Approve"}
         </Button>
         <Button onClick={handleRejectClick} disabled={disabled} variant="outline">

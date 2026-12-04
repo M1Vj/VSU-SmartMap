@@ -81,16 +81,151 @@ export function normalizeChatQuestion(question: string): string {
 
 // Bump when prompt/behavior changes make previously cached answers wrong;
 // old rows simply stop matching and expire on their own TTL.
-export const CHAT_ANSWER_CACHE_BEHAVIOR_VERSION = "v4";
+export const CHAT_ANSWER_CACHE_BEHAVIOR_VERSION = "v5";
 
 function compareStrings(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
+function normalizeFacilityCode(code?: string | null): string | null {
+  const trimmed = code?.trim();
+  return trimmed ? trimmed : null;
+}
+
+function canonicalizeFacilityRooms(
+  rooms: readonly FacilityFactRoomInput[] | null | undefined,
+) {
+  if (!Array.isArray(rooms)) return [];
+  return rooms
+    .map((room) => ({
+      roomCode: room.roomCode ?? null,
+      name: room.name ?? null,
+      floor: room.floor ?? null,
+    }))
+    .sort(
+      (a, b) =>
+        compareStrings(a.roomCode ?? "", b.roomCode ?? "") ||
+        compareStrings(a.name ?? "", b.name ?? "") ||
+        (a.floor ?? Number.NEGATIVE_INFINITY) -
+          (b.floor ?? Number.NEGATIVE_INFINITY),
+    );
+}
+
+function computeFacilityRoomsHash(
+  rooms: readonly FacilityFactRoomInput[],
+): string {
+  return createHash("sha256")
+    .update(JSON.stringify(canonicalizeFacilityRooms(rooms)))
+    .digest("hex");
+}
+
+export type PromptFacilitySnapshot = {
+  factHash: string;
+  slug?: string | null;
+  latitude?: number | null;
+  longitude?: number | null;
+  phone?: string | null;
+  website?: string | null;
+  facebook?: string | null;
+  updatedAt?: string | null;
+  roomsHash?: string;
+};
+
+export function computeFacilityPromptFactHash(
+  facility: FacilityFactHashInput,
+): string {
+  const canonical = {
+    id: facility.id,
+    code: normalizeFacilityCode(facility.code),
+    name: facility.name,
+    category: facility.category ?? null,
+    description: facility.description ?? null,
+  };
+
+  return createHash("sha256").update(JSON.stringify(canonical)).digest("hex");
+}
+
+export function createPromptFacilitySnapshot(
+  facility: FacilityFactHashInput,
+): PromptFacilitySnapshot {
+  const snapshot: PromptFacilitySnapshot = {
+    factHash: computeFacilityPromptFactHash(facility),
+  };
+
+  if (facility.slug !== undefined) {
+    snapshot.slug = facility.slug ?? null;
+  }
+  const latitude = facility.coordinates?.lat ?? facility.latitude;
+  const longitude = facility.coordinates?.lng ?? facility.longitude;
+  if (latitude !== undefined) {
+    snapshot.latitude = latitude ?? null;
+  }
+  if (longitude !== undefined) {
+    snapshot.longitude = longitude ?? null;
+  }
+  if (facility.phone !== undefined) {
+    snapshot.phone = facility.phone ?? null;
+  }
+  if (facility.website !== undefined) {
+    snapshot.website = facility.website ?? null;
+  }
+  if (facility.facebook !== undefined) {
+    snapshot.facebook = facility.facebook ?? null;
+  }
+  if (facility.updatedAt !== undefined) {
+    snapshot.updatedAt = facility.updatedAt ?? null;
+  }
+  if (Array.isArray(facility.rooms)) {
+    snapshot.roomsHash = computeFacilityRoomsHash(facility.rooms);
+  }
+
+  return snapshot;
+}
+
+export function hasFacilityPromptDrift(
+  snapshot: PromptFacilitySnapshot,
+  hydrated: FacilityFactHashInput,
+): boolean {
+  if (snapshot.factHash !== computeFacilityPromptFactHash(hydrated)) {
+    return true;
+  }
+  if (snapshot.slug !== undefined && snapshot.slug !== (hydrated.slug ?? null)) {
+    return true;
+  }
+  if (snapshot.latitude !== undefined) {
+    const hydratedLat = hydrated.coordinates?.lat ?? hydrated.latitude ?? null;
+    if (snapshot.latitude !== hydratedLat) return true;
+  }
+  if (snapshot.longitude !== undefined) {
+    const hydratedLng = hydrated.coordinates?.lng ?? hydrated.longitude ?? null;
+    if (snapshot.longitude !== hydratedLng) return true;
+  }
+  if (snapshot.phone !== undefined && snapshot.phone !== (hydrated.phone ?? null)) {
+    return true;
+  }
+  if (snapshot.website !== undefined && snapshot.website !== (hydrated.website ?? null)) {
+    return true;
+  }
+  if (snapshot.facebook !== undefined && snapshot.facebook !== (hydrated.facebook ?? null)) {
+    return true;
+  }
+  if (snapshot.updatedAt !== undefined && snapshot.updatedAt !== (hydrated.updatedAt ?? null)) {
+    return true;
+  }
+  if (
+    snapshot.roomsHash !== undefined &&
+    Array.isArray(hydrated.rooms) &&
+    snapshot.roomsHash !== computeFacilityRoomsHash(hydrated.rooms)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export function computeFacilityFactHash(facility: FacilityFactHashInput): string {
   const canonical = {
     id: facility.id,
-    code: facility.code ?? null,
+    code: normalizeFacilityCode(facility.code),
     name: facility.name,
     slug: facility.slug ?? null,
     category: facility.category ?? null,
@@ -101,21 +236,7 @@ export function computeFacilityFactHash(facility: FacilityFactHashInput): string
     website: facility.website ?? null,
     facebook: facility.facebook ?? null,
     updatedAt: facility.updatedAt ?? null,
-    rooms: Array.isArray(facility.rooms)
-      ? facility.rooms
-          .map((room) => ({
-            roomCode: room.roomCode ?? null,
-            name: room.name ?? null,
-            floor: room.floor ?? null,
-          }))
-          .sort(
-            (a, b) =>
-              compareStrings(a.roomCode ?? "", b.roomCode ?? "") ||
-              compareStrings(a.name ?? "", b.name ?? "") ||
-              (a.floor ?? Number.NEGATIVE_INFINITY) -
-                (b.floor ?? Number.NEGATIVE_INFINITY),
-          )
-      : [],
+    rooms: canonicalizeFacilityRooms(facility.rooms),
   };
 
   return createHash("sha256").update(JSON.stringify(canonical)).digest("hex");
@@ -123,8 +244,15 @@ export function computeFacilityFactHash(facility: FacilityFactHashInput): string
 
 export function shouldBypassAnswerCacheForPayload(payload: {
   boardingHouses?: readonly unknown[] | null;
+  retrievedRecordIds?: readonly string[] | null;
+  hasBoardingHouseContext?: boolean;
 }): boolean {
-  return (payload.boardingHouses?.length ?? 0) > 0;
+  if ((payload.boardingHouses?.length ?? 0) > 0) return true;
+  if (payload.hasBoardingHouseContext === true) return true;
+  if (payload.retrievedRecordIds?.some((id) => id.startsWith("boarding:"))) {
+    return true;
+  }
+  return false;
 }
 
 const SENSITIVE_CACHE_PATTERNS = [

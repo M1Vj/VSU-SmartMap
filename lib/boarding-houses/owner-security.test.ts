@@ -9,6 +9,7 @@ import {
   hasPdfMagicBytes,
   haveOfferingsSubstantivelyChanged,
   isValidKeptOfferingImagePath,
+  isValidListingPhotoNamespacePath,
   normalizeVerificationDocumentFilename,
   resolveListingAmenityFlags,
 } from "./owner-security.ts";
@@ -65,6 +66,30 @@ test("isValidKeptOfferingImagePath requires both DB ownership Set AND strict roo
     ),
     false,
   );
+});
+
+test("isValidListingPhotoNamespacePath enforces strict listing UUID namespace and rejects traversal/cross-listing paths", () => {
+  assert.equal(isValidListingPhotoNamespacePath(`${LISTING_UUID}/photo-1.webp`, LISTING_UUID), true);
+  assert.equal(isValidListingPhotoNamespacePath(VALID_ROOM_PATH, LISTING_UUID), true);
+  assert.equal(isValidListingPhotoNamespacePath(`${LISTING_UUID}/legacy_1.jpeg`, LISTING_UUID), true);
+
+  for (const invalid of [
+    `${OTHER_UUID}/photo-1.webp`,
+    `${LISTING_UUID}/../${OTHER_UUID}/photo-1.webp`,
+    `${LISTING_UUID}/rooms/nested/photo.webp`,
+    `${LISTING_UUID}/photo%2f1.webp`,
+    `${LISTING_UUID}/photo\\1.webp`,
+    `${LISTING_UUID}/photo-1.svg`,
+    "",
+    null,
+  ]) {
+    assert.equal(
+      isValidListingPhotoNamespacePath(invalid, LISTING_UUID),
+      false,
+      String(invalid),
+    );
+  }
+  assert.equal(isValidListingPhotoNamespacePath(`${LISTING_UUID}/photo-1.webp`, "not-a-uuid"), false);
 });
 
 test("hasPdfMagicBytes verifies %PDF- header bytes rather than trusting MIME type", () => {
@@ -454,16 +479,36 @@ function createMockServiceClient() {
     async rpc(name: string, args: Record<string, unknown>) {
       actionState.events.push(`rpc:${name}`);
       actionState.rpcCalls.push({ name, args });
+      if (name === "begin_owner_verification_document_upload_atomic") {
+        actionState.verificationDocInserts.push({
+          id: args.p_document_id,
+          application_id: args.p_application_id,
+          user_id: args.p_user_id,
+          storage_bucket: "boarding-house-verification",
+          storage_path: args.p_storage_path,
+          uploaded_at: null,
+          upload_state: "uploading",
+        });
+        return { data: null, error: null };
+      }
       if (name === "cancel_pending_owner_application_atomic") {
         return {
           data: actionState.verificationDocInserts.map((doc) => ({
             id: doc.id,
+            storage_bucket: doc.storage_bucket ?? "boarding-house-verification",
             storage_path: doc.storage_path,
+            upload_state: doc.upload_state ?? "confirmed",
+            can_delete_immediately:
+              doc.upload_state === "confirmed" || doc.upload_state === "upload_failed",
           })),
           error: null,
         };
       }
       if (name === "confirm_owner_verification_document_atomic") {
+        const doc = actionState.verificationDocInserts.find(
+          (row) => row.id === args.p_document_id,
+        );
+        if (doc) doc.upload_state = "confirmed";
         return { data: null, error: null };
       }
       if (actionState.onRpcCall) {
@@ -474,6 +519,31 @@ function createMockServiceClient() {
       }
       if (actionState.rpcError) {
         return { data: null, error: actionState.rpcError };
+      }
+      if (name === "update_owner_listing_atomic") {
+        const photos = args.p_photos as
+          | { delete_ids?: string[]; inserts?: Array<{ storage_path: string }> }
+          | undefined;
+        const deleteIds = new Set(photos?.delete_ids ?? []);
+        actionState.existingPhotos = actionState.existingPhotos.filter(
+          (p) => !deleteIds.has(p.id),
+        );
+        for (const ins of photos?.inserts ?? []) {
+          actionState.existingPhotos.push({
+            id: `inserted-${ins.storage_path}`,
+            storage_bucket: "boarding-house-photos",
+            storage_path: ins.storage_path,
+          });
+        }
+        const offerings =
+          (args.p_offerings as Array<{ label: string; image_path?: string | null }>) ?? [];
+        actionState.existingOfferings = offerings.map((o, idx) => ({
+          id: `offering-next-${idx}`,
+          label: o.label,
+          image_path: o.image_path ?? null,
+          has_aircon: false,
+          private_bathroom: false,
+        }));
       }
       return {
         data: [
@@ -546,8 +616,15 @@ function createMockServiceClient() {
           if (op === "insert") {
             actionState.verificationDocInserts.push(payload as Record<string, unknown>);
           } else if (op === "update") {
+            const patch = payload as Record<string, unknown>;
+            const target = actionState.verificationDocInserts.find(
+              (row) => row.id === eqFilters.id,
+            );
+            if (target && "upload_state" in patch) {
+              target.upload_state = patch.upload_state;
+            }
             actionState.verificationDocUpdates.push({
-              payload: payload as Record<string, unknown>,
+              payload: patch,
               eq: { ...eqFilters },
             });
           }
@@ -555,6 +632,17 @@ function createMockServiceClient() {
         }
         if (table === "boarding_house_listings") {
           if (op === "select") {
+            if (inFilters.thumbnail_url) {
+              const candidates = inFilters.thumbnail_url as string[];
+              return {
+                data:
+                  actionState.listingThumbnailUrl
+                  && candidates.includes(actionState.listingThumbnailUrl)
+                    ? [{ thumbnail_url: actionState.listingThumbnailUrl }]
+                    : [],
+                error: null,
+              };
+            }
             if (selectedCols === "thumbnail_url") {
               if (actionState.readbackError) {
                 return { data: null, error: actionState.readbackError };
@@ -619,6 +707,15 @@ function createMockServiceClient() {
         }
         if (table === "boarding_house_offerings") {
           if (op === "select") {
+            if (inFilters.image_path) {
+              const candidates = inFilters.image_path as string[];
+              return {
+                data: actionState.existingOfferings
+                  .filter((o) => o.image_path && candidates.includes(o.image_path))
+                  .map((o) => ({ image_path: o.image_path })),
+                error: null,
+              };
+            }
             if (selectedCols === "image_path" && actionState.readbackError) {
               return { data: null, error: actionState.readbackError };
             }
@@ -634,6 +731,15 @@ function createMockServiceClient() {
         }
         if (table === "boarding_house_photos") {
           if (op === "select") {
+            if (inFilters.storage_path) {
+              const candidates = inFilters.storage_path as string[];
+              return {
+                data: actionState.existingPhotos
+                  .filter((p) => candidates.includes(p.storage_path))
+                  .map((p) => ({ storage_path: p.storage_path })),
+                error: null,
+              };
+            }
             if (selectedCols === "storage_path" && actionState.readbackError) {
               return { data: null, error: actionState.readbackError };
             }
@@ -672,6 +778,9 @@ function createMockServiceClient() {
         },
         in(column: string, values: unknown[]) {
           inFilters[column] = values;
+          return builder;
+        },
+        is() {
           return builder;
         },
         order() {
