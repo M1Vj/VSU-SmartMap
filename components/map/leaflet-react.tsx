@@ -220,7 +220,9 @@ export const Polyline = forwardRef<L.Polyline, PolylineProps>(function Polyline(
   const initialOptions = useRef({ ...options, ...pathOptions });
   const [layer, setLayer] = useState<L.Polyline | null>(null);
   const onReadyRef = useRef(onReady);
-  onReadyRef.current = onReady;
+  useLayoutEffect(() => {
+    onReadyRef.current = onReady;
+  }, [onReady]);
 
   useEffect(() => {
     const instance = L.polyline(initialPositions.current, initialOptions.current).addTo(map);
@@ -266,7 +268,9 @@ export const Marker = forwardRef<L.Marker, MarkerProps>(function Marker(
   });
   const [marker, setMarker] = useState<L.Marker | null>(null);
   const onReadyRef = useRef(onReady);
-  onReadyRef.current = onReady;
+  useLayoutEffect(() => {
+    onReadyRef.current = onReady;
+  }, [onReady]);
 
   useLayoutEffect(() => {
     const instance = L.marker(initialPosition.current, initialOptions.current).addTo(map);
