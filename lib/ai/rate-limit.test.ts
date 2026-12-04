@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 
 import {
   ChatRateLimiter,
+  RateLimitedTurnAuditGate,
   consumeDurableChatFeedbackRateLimit,
   consumeDurableChatRateLimit,
 } from "./rate-limit.ts";
@@ -162,4 +163,22 @@ test("consumeDurableChatFeedbackRateLimit uses one fixed bounded scope", async (
     windowSeconds: 15 * 60,
     costBytes: 512,
   }]);
+});
+
+test("RateLimitedTurnAuditGate throttles repeated 429 audit writes and stays bounded", () => {
+  let now = 1_000_000;
+  const gate = new RateLimitedTurnAuditGate({ now: () => now, maxEntries: 2 });
+
+  assert.equal(gate.shouldRecord("203.0.113.10", 30), true);
+  assert.equal(gate.shouldRecord("203.0.113.10", 30), false);
+
+  now += 59_999;
+  assert.equal(gate.shouldRecord("203.0.113.10", 30), false);
+
+  now += 1;
+  assert.equal(gate.shouldRecord("203.0.113.10", 30), true);
+
+  assert.equal(gate.shouldRecord("203.0.113.11", 120), true);
+  assert.equal(gate.shouldRecord("203.0.113.12", 120), true);
+  assert.equal(gate.shouldRecord("203.0.113.10", 120), true);
 });

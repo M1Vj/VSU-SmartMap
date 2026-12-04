@@ -74,7 +74,7 @@ test("a Turnstile network error remains a verification failure", async () => {
   });
 });
 
-test("development verification uses Cloudflare's official test secret", async () => {
+test("development verification uses Cloudflare's official test secret without idempotency_key", async () => {
   mutableEnvironment.NODE_ENV = "development";
   delete process.env.TURNSTILE_SECRET_KEY;
   let submittedBody = "";
@@ -88,14 +88,14 @@ test("development verification uses Cloudflare's official test secret", async ()
     });
   };
 
-  const result = await verifyTurnstileToken("development-token", "request-id");
+  const result = await verifyTurnstileToken("development-token");
 
   assert.deepEqual(result, { success: true });
   assert.ok(submittedSignal instanceof AbortSignal);
   const params = new URLSearchParams(submittedBody);
   assert.equal(params.get("secret"), "1x0000000000000000000000000000000AA");
   assert.equal(params.get("response"), "development-token");
-  assert.equal(params.get("idempotency_key"), "request-id");
+  assert.equal(params.has("idempotency_key"), false);
 });
 
 test("turnstile helper is a plain server utility without a use server directive", async () => {

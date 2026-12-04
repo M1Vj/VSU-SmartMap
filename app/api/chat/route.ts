@@ -20,7 +20,10 @@ import {
   type CachedPromptFacilityDep,
   type ChatAnswerCacheHit,
 } from "@/lib/ai/answer-cache";
-import { consumeDurableChatRateLimit } from "@/lib/ai/rate-limit";
+import {
+  consumeDurableChatRateLimit,
+  rateLimitedTurnAuditGate,
+} from "@/lib/ai/rate-limit";
 import {
   ChatRequestError,
   getTrustedClientIp,
@@ -1054,15 +1057,18 @@ export async function POST(request: Request) {
       injectionSignals,
     });
     turnSession = session;
+    const clientIp = getTrustedClientIp(request.headers);
     const rateLimit = await consumeDurableChatRateLimit({
-      subject: getTrustedClientIp(request.headers),
+      subject: clientIp,
       costBytes: parsed.byteLength,
     });
     if (!rateLimit.allowed) {
-      await finalizeTurn(session, undefined, "rate_limited", {
-        validationStatus: "pass",
-        cacheState: "skipped",
-      });
+      if (rateLimitedTurnAuditGate.shouldRecord(clientIp, rateLimit.retryAfterSeconds)) {
+        await finalizeTurn(session, undefined, "rate_limited", {
+          validationStatus: "pass",
+          cacheState: "skipped",
+        });
+      }
       return NextResponse.json(
         { error: rateLimit.message },
         {

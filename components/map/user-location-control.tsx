@@ -10,6 +10,10 @@ import { ConfirmDialog } from "@/components/admin/confirm-dialog";
 import { LocationHelpDialog, type LocationHelpReason } from "./location-help-dialog";
 import { useApp } from "@/lib/context/app-context";
 import { isPointInsideVsuCampus } from "@/lib/map/vsu-campus-boundary";
+import {
+  readLocalStorage,
+  writeLocalStorage,
+} from "@/lib/storage/safe-local-storage";
 
 import L from "leaflet";
 
@@ -45,8 +49,7 @@ export function UserLocationControl({ className, destination, selectedFacility, 
   } = geo;
 
   const hasConsented = useCallback(() => {
-    if (typeof window === "undefined") return false;
-    return localStorage.getItem(LOCATION_PERMISSION_KEY) === "true";
+    return readLocalStorage(LOCATION_PERMISSION_KEY) === "true";
   }, []);
 
   const hasStartedRef = useRef(false);
@@ -138,7 +141,7 @@ export function UserLocationControl({ className, destination, selectedFacility, 
       return;
     }
 
-    localStorage.setItem(LOCATION_PERMISSION_KEY, "true");
+    writeLocalStorage(LOCATION_PERMISSION_KEY, "true");
     setLocationPromptOpen(false);
     beginRequestedLocate();
   }, [beginRequestedLocate, setLocationPromptOpen]);

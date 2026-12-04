@@ -41,15 +41,19 @@ export function createScheduleSyncRuntimeController(options: RuntimeOptions) {
     if (!active || disposed) return false;
     try {
       const sync = gateway().sync(options.scope);
-      activeRuns.add(sync);
+      const tracked = sync.finally(() => {
+        activeRuns.delete(tracked);
+      });
+      // Prevent unhandled rejection noise when stopAndDrain is never called;
+      // tracked itself still rejects for Promise.all([...activeRuns]).
+      void tracked.catch(() => {});
+      activeRuns.add(tracked);
       void sync.then((result) => {
         if (disposed) return;
         if (result.kind === "offline") options.onOnlineChanged?.(false);
         options.onResult?.(result);
       }).catch(() => {
         if (!disposed) options.onSynchronousError?.();
-      }).finally(() => {
-        activeRuns.delete(sync);
       });
       return true;
     } catch {
@@ -101,6 +105,12 @@ export function createScheduleSyncRuntimeController(options: RuntimeOptions) {
     },
     dispose() {
       dispose();
+    },
+    hasActiveRuns() {
+      return activeRuns.size > 0;
+    },
+    isDisposed() {
+      return disposed;
     },
     async stopAndDrain() {
       quiesce();

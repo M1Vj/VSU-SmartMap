@@ -182,3 +182,49 @@ export async function consumeDurableChatFeedbackRateLimit({
     costBytes,
   });
 }
+
+const RATE_LIMITED_AUDIT_MAX_ENTRIES = 512;
+const RATE_LIMITED_AUDIT_MIN_COOLDOWN_MS = 60 * 1000;
+
+export class RateLimitedTurnAuditGate {
+  private readonly now: () => number;
+  private readonly maxEntries: number;
+  private readonly nextAllowedAt = new Map<string, number>();
+
+  constructor(options?: { now?: () => number; maxEntries?: number }) {
+    this.now = options?.now ?? Date.now;
+    this.maxEntries = options?.maxEntries ?? RATE_LIMITED_AUDIT_MAX_ENTRIES;
+  }
+
+  shouldRecord(subject: string, retryAfterSeconds: number): boolean {
+    const key = subject.trim() || "unknown";
+    const now = this.now();
+    const allowedAt = this.nextAllowedAt.get(key);
+    if (allowedAt !== undefined && now < allowedAt) {
+      return false;
+    }
+
+    if (this.nextAllowedAt.size >= this.maxEntries) {
+      for (const [entryKey, expiresAt] of this.nextAllowedAt) {
+        if (expiresAt <= now) {
+          this.nextAllowedAt.delete(entryKey);
+        }
+      }
+      if (this.nextAllowedAt.size >= this.maxEntries) {
+        const oldestKey = this.nextAllowedAt.keys().next().value;
+        if (oldestKey !== undefined) {
+          this.nextAllowedAt.delete(oldestKey);
+        }
+      }
+    }
+
+    const cooldownMs = Math.max(
+      RATE_LIMITED_AUDIT_MIN_COOLDOWN_MS,
+      Math.max(0, Math.floor(retryAfterSeconds)) * 1000,
+    );
+    this.nextAllowedAt.set(key, now + cooldownMs);
+    return true;
+  }
+}
+
+export const rateLimitedTurnAuditGate = new RateLimitedTurnAuditGate();

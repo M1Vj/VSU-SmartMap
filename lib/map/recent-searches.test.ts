@@ -63,3 +63,22 @@ test("clearRecentSearches removes stored search history", () => {
   clearRecentSearches(storage);
   assert.deepEqual(readRecentSearches(storage), []);
 });
+
+test("recent-searches swallows SecurityError and QuotaExceededError from blocked storage", () => {
+  const throwingStorage = {
+    getItem() {
+      throw new DOMException("Blocked", "SecurityError");
+    },
+    setItem() {
+      throw new DOMException("Full", "QuotaExceededError");
+    },
+    removeItem() {
+      throw new DOMException("Blocked", "SecurityError");
+    },
+  };
+
+  assert.deepEqual(readRecentSearches(throwingStorage), []);
+  const next = pushRecentSearch(throwingStorage, { id: "library", name: "University Library" }, []);
+  assert.deepEqual(next, [{ id: "library", name: "University Library" }]);
+  assert.doesNotThrow(() => clearRecentSearches(throwingStorage));
+});

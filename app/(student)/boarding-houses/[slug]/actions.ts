@@ -6,7 +6,7 @@ import { z } from "zod";
 
 import { getAuthorizedSession } from "@/lib/auth/server";
 import { notifyAdmins } from "@/lib/notifications/service";
-import { consumeRateLimit } from "@/lib/security/rate-limit";
+import { consumeRateLimit, getTrustedClientIp } from "@/lib/security/rate-limit";
 import { getSupabaseServiceRoleClient } from "@/lib/supabase/server-client";
 import { verifyTurnstileToken } from "@/lib/turnstile";
 
@@ -36,23 +36,14 @@ const reviewSchema = z.object({
 const GENERIC_REPORT_ERROR = "Unable to submit report. Please try again.";
 const GENERIC_REVIEW_ERROR = "Unable to submit review. Please try again.";
 
-function getClientIp(requestHeaders: Headers) {
-  return (
-    requestHeaders.get("x-forwarded-for")?.split(",", 1)[0]?.trim() ||
-    requestHeaders.get("x-real-ip")?.trim() ||
-    "127.0.0.1"
-  );
-}
-
 async function ensureTurnstile(
   token: string | undefined,
-  idempotencyKey: string | undefined,
 ): Promise<ActionResult | null> {
   if (!token) {
     return { error: "Captcha verification required. Please complete the captcha." };
   }
 
-  const result = await verifyTurnstileToken(token, idempotencyKey);
+  const result = await verifyTurnstileToken(token);
   if (!result.success) {
     return { error: result.error ?? "Captcha verification failed." };
   }
@@ -76,17 +67,17 @@ export async function submitBoardingHouseReport(
     return { error: "Please complete the form with a clear reason and details." };
   }
 
-  const turnstileError = await ensureTurnstile(
-    parsed.data.turnstileToken,
-    parsed.data.turnstileIdempotencyKey,
-  );
+  const turnstileError = await ensureTurnstile(parsed.data.turnstileToken);
   if (turnstileError) {
     return turnstileError;
   }
 
+  const ip = getTrustedClientIp(await headers());
+  if (!ip) return { error: GENERIC_REPORT_ERROR };
+
   const quota = await consumeRateLimit({
     scope: "public:boarding-house-report",
-    subject: getClientIp(await headers()),
+    subject: ip,
     requestLimit: 6,
     windowSeconds: 60 * 60,
   });
@@ -160,17 +151,17 @@ export async function submitReviewAction(
     return { error: "Please sign in with Google to write a review." };
   }
 
-  const turnstileError = await ensureTurnstile(
-    parsed.data.turnstileToken,
-    parsed.data.turnstileIdempotencyKey,
-  );
+  const turnstileError = await ensureTurnstile(parsed.data.turnstileToken);
   if (turnstileError) {
     return turnstileError;
   }
 
+  const ip = getTrustedClientIp(await headers());
+  if (!ip) return { error: GENERIC_REVIEW_ERROR };
+
   const quota = await consumeRateLimit({
     scope: "public:boarding-house-review",
-    subject: getClientIp(await headers()),
+    subject: ip,
     requestLimit: 10,
     windowSeconds: 60 * 60,
   });

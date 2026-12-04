@@ -146,7 +146,7 @@ test("text-only map suggestion verifies CAPTCHA, applies quota, and calls only t
   }));
 
   assert.equal(result.error, undefined);
-  assert.deepEqual(verifyCalls, [["captcha-token", "captcha-idempotency"]]);
+  assert.deepEqual(verifyCalls, [["captcha-token", undefined]]);
   assert.equal(quotaCalls.length, 1);
   assert.equal(rpcCalls[0]?.name, "submit_map_suggestion");
   assert.equal(rpcCalls[0]?.params.p_upload_id, null);

@@ -290,7 +290,13 @@ export function useScheduleSync(input: {
         .catch(() => {
           // Keep the last visible pending count when local outbox read fails.
         });
-      runtime.current?.requestSync();
+      const current = runtime.current;
+      if (current?.isDisposed() && !current.hasActiveRuns()) {
+        runtime.current = undefined;
+        setInitializationRetry((value) => value + 1);
+      } else {
+        current?.requestSync();
+      }
     }
   }, [input.scope]);
   const stopAndDrain = useCallback(async (scope: ScheduleScope) => {
@@ -299,13 +305,28 @@ export function useScheduleSync(input: {
     }
     const active = runtime.current;
     if (active) {
-      await active.stopAndDrain();
-      if (runtime.current === active) runtime.current = undefined;
+      try {
+        await active.stopAndDrain();
+        if (runtime.current === active) runtime.current = undefined;
+      } catch (error) {
+        if (runtime.current === active && !active.hasActiveRuns()) {
+          runtime.current = undefined;
+          setInitializationRetry((value) => value + 1);
+        }
+        throw error;
+      }
     }
   }, [input.scope]);
   const syncNow = useCallback(() => {
-    if (runtime.current) runtime.current.syncNow();
-    else setInitializationRetry((value) => value + 1);
+    const current = runtime.current;
+    if (current && !(current.isDisposed() && !current.hasActiveRuns())) {
+      current.syncNow();
+    } else {
+      if (current && !current.hasActiveRuns()) {
+        runtime.current = undefined;
+      }
+      setInitializationRetry((value) => value + 1);
+    }
   }, []);
   const openReview = useCallback(() => {
     const generation = generationRef.current;

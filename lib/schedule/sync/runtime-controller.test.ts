@@ -205,7 +205,27 @@ test("stopAndDrain retry accepts the original safe late completion after timeout
   });
   runtime.start();
   await assert.rejects(runtime.stopAndDrain(), /timed out/i);
+  assert.equal(runtime.isDisposed(), true);
+  assert.equal(runtime.hasActiveRuns(), true);
   release();
   await new Promise((resolve) => setImmediate(resolve));
   await runtime.stopAndDrain();
+  assert.equal(runtime.hasActiveRuns(), false);
+});
+
+test("hasActiveRuns is false as soon as stopAndDrain rejects on an unsafe completion", async () => {
+  const scope = "user:33333333-3333-4333-8333-333333333333" as const;
+  const runtime = createScheduleSyncRuntimeController({
+    scope,
+    enabled: true, authenticated: true, offlineVerified: true, consent: true, reconciled: true,
+    createCoordinator: () => ({
+      async sync() {
+        return { kind: "offline" as const, scope };
+      },
+    }),
+  });
+  runtime.start();
+  await assert.rejects(runtime.stopAndDrain(), /could not finish/i);
+  assert.equal(runtime.isDisposed(), true);
+  assert.equal(runtime.hasActiveRuns(), false);
 });
