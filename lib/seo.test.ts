@@ -214,3 +214,13 @@ test("SITE_URL, sitemap entries, and robots sitemap share a valid non-retired ht
 
   assert.equal(robots().sitemap, `${SITE_URL}/sitemap.xml`);
 });
+
+test("sitemap preserves the seven public URLs without generated modification dates", () => {
+  const expectedPaths = ["", "/schedule", "/boarding-houses", "/directory", "/events", "/chat", "/info"];
+  const entries = sitemap();
+
+  assert.deepEqual(entries.map(({ url }) => url), expectedPaths.map((path) => `${SITE_URL}${path}`));
+  for (const entry of entries) {
+    assert.equal(entry.lastModified, undefined, `unexpected lastmod for ${entry.url}`);
+  }
+});
