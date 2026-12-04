@@ -2,25 +2,28 @@ import "leaflet/dist/leaflet.css";
 import "maplibre-gl/dist/maplibre-gl.css";
 import { maplibreGL } from "@maplibre/maplibre-gl-leaflet";
 
-import L from "leaflet";
 import {
   MapContainer,
   TileLayer,
   useMap,
 } from "@/components/map/leaflet-react";
+import { ContinuousZoomControl } from "@/components/map/continuous-zoom-control";
 import { useTheme } from "next-themes";
 import { useCallback, useEffect, useRef, useState, type MutableRefObject } from "react";
 import { MAP_DEFAULT_CENTER, MAP_DEFAULT_ZOOM, MAP_MIN_ZOOM, MAP_MAX_ZOOM, MAP_TILES } from "@/lib/constants/map";
 import { useApp } from "@/lib/context/app-context";
 import {
-  handleZoomControlKey,
   MAP_LEAFLET_ZOOM_OPTIONS,
   MAP_ZOOM_ANIMATION_OPTIONS,
-  nextZoomTarget,
 } from "@/lib/map/wheel-zoom";
 import {
-  createLeafletContinuousZoom,
-} from "@/lib/map/leaflet-continuous-zoom";
+  applyDarkBasemapEnhancements,
+  DARK_3D_BUILDING_COLOR,
+  DARK_3D_BUILDING_OPACITY,
+  DARK_RASTER_TILE_CLASS,
+  LIGHT_3D_BUILDING_COLOR,
+  LIGHT_3D_BUILDING_OPACITY,
+} from "@/lib/map/dark-style";
 import { createMapViewportSyncScheduler } from "@/lib/map/map-viewport-sync";
 import { VSU_CAMPUS_LEAFLET_BOUNDS } from "@/lib/map/vsu-campus-boundary";
 import {
@@ -32,128 +35,11 @@ import { GPUInitializationError, setWorkerUrl, type Map as MapLibreMap } from "m
 
 const DEVELOPER_ATTRIBUTION =
   '<a href="https://github.com/M1Vj" target="_blank" rel="noopener noreferrer">Developed by Vj F Mabansag</a>';
-const MAP_ZOOM_STEP = MAP_LEAFLET_ZOOM_OPTIONS.zoomDelta;
 
 type MapWrapperProps = {
   children?: React.ReactNode;
   className?: string;
 };
-
-function ContinuousZoomControl() {
-  const map = useMap();
-
-  useEffect(() => {
-    const engine = createLeafletContinuousZoom(map, {
-      wheelDelta: L.DomEvent.getWheelDelta,
-    });
-    const control = new L.Control({ position: "bottomleft" });
-    let zoomIn: HTMLAnchorElement | undefined;
-    let zoomOut: HTMLAnchorElement | undefined;
-
-    const updateDisabledState = () => {
-      const targetZoom = engine.getTargetZoom();
-      const atMin = targetZoom <= MAP_MIN_ZOOM;
-      const atMax = targetZoom >= MAP_MAX_ZOOM;
-      zoomIn?.classList.toggle("leaflet-disabled", atMax);
-      zoomOut?.classList.toggle("leaflet-disabled", atMin);
-      zoomIn?.setAttribute("aria-disabled", String(atMax));
-      zoomOut?.setAttribute("aria-disabled", String(atMin));
-    };
-
-    const zoomBy = (delta: number) => {
-      const targetZoom = engine.getTargetZoom();
-      const nextZoom = nextZoomTarget(targetZoom, delta, MAP_MIN_ZOOM, MAP_MAX_ZOOM);
-      if (nextZoom === targetZoom) {
-        updateDisabledState();
-        return;
-      }
-      engine.zoomBy(nextZoom - targetZoom);
-      updateDisabledState();
-    };
-    const handleZoomIn = (event: Event) => {
-      L.DomEvent.stop(event);
-      zoomBy(MAP_ZOOM_STEP);
-    };
-    const handleZoomOut = (event: Event) => {
-      L.DomEvent.stop(event);
-      zoomBy(-MAP_ZOOM_STEP);
-    };
-    const handleZoomInKeyDown = (event: Event) => {
-      handleZoomControlKey(
-        event as KeyboardEvent,
-        engine.getTargetZoom() >= MAP_MAX_ZOOM,
-        () => zoomBy(MAP_ZOOM_STEP),
-      );
-    };
-    const handleZoomOutKeyDown = (event: Event) => {
-      handleZoomControlKey(
-        event as KeyboardEvent,
-        engine.getTargetZoom() <= MAP_MIN_ZOOM,
-        () => zoomBy(-MAP_ZOOM_STEP),
-      );
-    };
-    const syncTargetZoom = () => {
-      engine.syncToMap();
-      updateDisabledState();
-    };
-    const handleZoomEnd = syncTargetZoom;
-    const handleDragStart = syncTargetZoom;
-
-    control.onAdd = () => {
-      const container = L.DomUtil.create("div", "leaflet-control-zoom leaflet-bar");
-      zoomIn = L.DomUtil.create("a", "leaflet-control-zoom-in", container);
-      zoomOut = L.DomUtil.create("a", "leaflet-control-zoom-out", container);
-      zoomIn.href = "#";
-      zoomOut.href = "#";
-      zoomIn.innerHTML = '<span aria-hidden="true">+</span>';
-      zoomOut.innerHTML = '<span aria-hidden="true">&#x2212;</span>';
-      zoomIn.title = "Zoom in";
-      zoomOut.title = "Zoom out";
-      for (const [element, label] of [
-        [zoomIn, "Zoom in"],
-        [zoomOut, "Zoom out"],
-      ] as const) {
-        element.setAttribute("role", "button");
-        element.setAttribute("aria-label", label);
-      }
-      L.DomEvent.disableClickPropagation(container);
-      L.DomEvent.disableScrollPropagation(container);
-      L.DomEvent.on(container, "keydown", L.DomEvent.stopPropagation);
-      L.DomEvent.on(zoomIn, "click", handleZoomIn);
-      L.DomEvent.on(zoomOut, "click", handleZoomOut);
-      L.DomEvent.on(zoomIn, "keydown", handleZoomInKeyDown);
-      L.DomEvent.on(zoomOut, "keydown", handleZoomOutKeyDown);
-      updateDisabledState();
-      return container;
-    };
-
-    map.on("zoomend", handleZoomEnd);
-    map.on("dragstart", handleDragStart);
-    control.addTo(map);
-
-    return () => {
-      map.off("zoomend", handleZoomEnd);
-      map.off("dragstart", handleDragStart);
-      engine.dispose();
-      if (zoomIn) {
-        L.DomEvent.off(zoomIn, "click", handleZoomIn);
-        L.DomEvent.off(zoomIn, "keydown", handleZoomInKeyDown);
-      }
-      if (zoomOut) {
-        L.DomEvent.off(zoomOut, "click", handleZoomOut);
-        L.DomEvent.off(zoomOut, "keydown", handleZoomOutKeyDown);
-      }
-      const container = control.getContainer();
-      if (container) {
-        L.DomEvent.off(container, "keydown", L.DomEvent.stopPropagation);
-        L.DomEvent.off(container, "mousedown touchstart dblclick contextmenu", L.DomEvent.stopPropagation);
-      }
-      control.remove();
-    };
-  }, [map]);
-
-  return null;
-}
 
 function DeveloperAttribution() {
   const map = useMap();
@@ -173,10 +59,12 @@ type VectorBasemapFailure = "gpu" | "style";
 
 function OpenFreeMapVectorLayer({
   styleUrl,
+  isDarkStyle,
   mapLibreMapRef,
   onUnavailable,
 }: {
   styleUrl: string;
+  isDarkStyle: boolean;
   mapLibreMapRef: MutableRefObject<MapLibreMap | null>;
   onUnavailable: (failure: VectorBasemapFailure) => void;
 }) {
@@ -222,11 +110,8 @@ function OpenFreeMapVectorLayer({
     // the initial style load and hand the map back to the raster fallback;
     // tile/source errors that arrive later are normal and stay on vector.
     let disposed = false;
+    let customized = false;
     let initialStyleLoaded = Boolean(mapLibreMap.isStyleLoaded());
-    const handleStyleLoad = () => {
-      initialStyleLoaded = true;
-      mapLibreMap.off("error", handleMapError);
-    };
     const handleMapError = (event: {
       error?: { url?: unknown; message?: unknown };
       sourceId?: string;
@@ -238,33 +123,39 @@ function OpenFreeMapVectorLayer({
 
       disposed = true;
       mapLibreMap.off("error", handleMapError);
-      mapLibreMap.off("style.load", handleStyleLoad);
+      mapLibreMap.off("style.load", customizeVectorLayer);
+      mapLibreMap.off("load", customizeVectorLayer);
       onUnavailable("style");
     };
     const customizeVectorLayer = () => {
+      if (disposed || customized) return;
+      customized = true;
       initialStyleLoaded = true;
       mapLibreMap.off("error", handleMapError);
       hideNonPlaceTextLabels(mapLibreMap);
-      add3dBuildingsLayer(mapLibreMap);
+      if (isDarkStyle) {
+        applyDarkBasemapEnhancements(mapLibreMap);
+      }
+      add3dBuildingsLayer(mapLibreMap, isDarkStyle);
     };
 
     if (initialStyleLoaded) {
       customizeVectorLayer();
     } else {
-      mapLibreMap.once("style.load", handleStyleLoad);
+      mapLibreMap.once("style.load", customizeVectorLayer);
       mapLibreMap.on("error", handleMapError);
       mapLibreMap.once("load", customizeVectorLayer);
     }
 
     return () => {
       disposed = true;
-      mapLibreMap.off("style.load", handleStyleLoad);
+      mapLibreMap.off("style.load", customizeVectorLayer);
       mapLibreMap.off("error", handleMapError);
       mapLibreMap.off("load", customizeVectorLayer);
       if (mapLibreMapRef.current === mapLibreMap) mapLibreMapRef.current = null;
       layer.remove();
     };
-  }, [map, mapLibreMapRef, onUnavailable, styleUrl]);
+  }, [isDarkStyle, map, mapLibreMapRef, onUnavailable, styleUrl]);
 
   return null;
 }
@@ -341,7 +232,7 @@ function hideNonPlaceTextLabels(mapLibreMap: MapLibreMap) {
   });
 }
 
-function add3dBuildingsLayer(mapLibreMap: MapLibreMap) {
+function add3dBuildingsLayer(mapLibreMap: MapLibreMap, isDarkStyle: boolean) {
   if (!mapLibreMap.getSource("openmaptiles")) return;
   if (mapLibreMap.getLayer("building-3d") || mapLibreMap.getLayer("vsu-3d-buildings")) return;
 
@@ -358,9 +249,9 @@ function add3dBuildingsLayer(mapLibreMap: MapLibreMap) {
       minzoom: 15,
       paint: {
         "fill-extrusion-base": ["coalesce", ["get", "render_min_height"], 0],
-        "fill-extrusion-color": "hsl(35, 8%, 82%)",
+        "fill-extrusion-color": isDarkStyle ? DARK_3D_BUILDING_COLOR : LIGHT_3D_BUILDING_COLOR,
         "fill-extrusion-height": ["coalesce", ["get", "render_height"], 8],
-        "fill-extrusion-opacity": 0.72,
+        "fill-extrusion-opacity": isDarkStyle ? DARK_3D_BUILDING_OPACITY : LIGHT_3D_BUILDING_OPACITY,
       },
     },
     beforeId
@@ -549,11 +440,13 @@ export function MapWrapper({ children, className }: MapWrapperProps) {
             maxZoom={MAP_MAX_ZOOM}
             maxNativeZoom={useDarkRaster ? 20 : 19}
             updateWhenIdle={false}
+            className={useDarkRaster ? DARK_RASTER_TILE_CLASS : undefined}
           />
         ) : (
           <OpenFreeMapVectorLayer
             key={mapStyleUrl}
             styleUrl={mapStyleUrl}
+            isDarkStyle={mapStyleUrl === MAP_TILES.darkUrl}
             mapLibreMapRef={mapLibreMapRef}
             onUnavailable={setVectorFailure}
           />

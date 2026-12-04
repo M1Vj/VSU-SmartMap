@@ -1451,7 +1451,7 @@ function MapView({
                 <Button
                   variant="outline"
                   size="sm"
-                  className="h-11 min-w-11 rounded-full bg-background/95 px-4 text-xs font-semibold shadow-lg ring-1 ring-black/5 backdrop-blur hover:bg-background"
+                  className="h-11 min-w-11 rounded-full bg-background/95 px-4 text-xs font-semibold text-foreground shadow-lg ring-1 ring-black/5 backdrop-blur hover:bg-background hover:text-foreground"
                   onClick={handleUseMyLocationStart}
                   aria-label="Use my location as route start"
                 >
@@ -1460,7 +1460,7 @@ function MapView({
                 <Button
                   variant="outline"
                   size="sm"
-                  className="h-11 min-w-11 rounded-full bg-background/95 px-4 text-xs font-semibold shadow-lg ring-1 ring-black/5 backdrop-blur hover:bg-background"
+                  className="h-11 min-w-11 rounded-full bg-background/95 px-4 text-xs font-semibold text-foreground shadow-lg ring-1 ring-black/5 backdrop-blur hover:bg-background hover:text-foreground"
                   onClick={handleUseMainGateStart}
                   aria-label="Start route from main gate"
                 >
@@ -1608,7 +1608,12 @@ function MapView({
               <Button
                 variant={hasCommittedOverlay ? "destructive" : "outline"}
                 size="sm"
-                className="pointer-events-auto h-11 min-w-11 rounded-full bg-background/95 px-4 text-xs font-semibold uppercase tracking-wider shadow-lg ring-1 ring-black/5 backdrop-blur hover:bg-background"
+                className={cn(
+                  "pointer-events-auto h-11 min-w-11 rounded-full px-4 text-xs font-semibold uppercase tracking-wider shadow-lg ring-1 ring-black/5 backdrop-blur",
+                  hasCommittedOverlay
+                    ? "bg-destructive/95 text-destructive-foreground hover:bg-destructive hover:text-destructive-foreground"
+                    : "bg-background/95 text-foreground hover:bg-background hover:text-foreground",
+                )}
                 onClick={clearRouteState}
                 aria-label={`${navigationControls.primaryActionLabel} navigation`}
               >
@@ -1619,7 +1624,7 @@ function MapView({
               <Button
                 variant="outline"
                 size="sm"
-                className="pointer-events-auto h-11 min-w-11 rounded-full bg-background/95 px-4 text-xs font-semibold uppercase tracking-wider shadow-lg ring-1 ring-black/5 backdrop-blur hover:bg-background"
+                className="pointer-events-auto h-11 min-w-11 rounded-full bg-background/95 px-4 text-xs font-semibold uppercase tracking-wider text-foreground shadow-lg ring-1 ring-black/5 backdrop-blur hover:bg-background hover:text-foreground"
                 onClick={() => setRouteReportOpen(true)}
                 aria-label="Report route"
               >

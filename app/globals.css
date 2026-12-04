@@ -30,6 +30,12 @@
   /* Hide default close button if we want to rely on map click or clean UI */
 }
 
+/* Lift pitch-black CartoDB dark_all raster tiles on secondary maps and fallbacks
+   so roads and buildings stay legible without tinting markers or overlays. */
+.vsu-dark-raster-tiles {
+  filter: brightness(1.55) contrast(1.06);
+}
+
 @layer base {
   :root {
     /* VSU Light Theme - Converted from hex codes in tailwind.config.ts */

@@ -57,3 +57,37 @@ test("student map gates live GPS reroutes, protects boarding-house loading/stora
   assert.match(source, /Detour around closed path/);
   assert.match(source, /You have arrived at your destination!/);
 });
+
+test("floating route action buttons keep WCAG-safe foreground/background pairs across light and dark themes", async () => {
+  const source = await readFile(new URL("./page.tsx", import.meta.url), "utf8");
+
+  const dockStart = source.indexOf("data-map-action-dock");
+  assert.ok(dockStart >= 0);
+  const dockSnippet = source.slice(dockStart, dockStart + 1400);
+
+  // Destructive Clear Route pill must keep destructive background + destructive-foreground text
+  // (never overridden by bg-background/95, which leaves white text on an off-white pill).
+  assert.match(dockSnippet, /variant=\{hasCommittedOverlay \? "destructive" : "outline"\}/);
+  assert.match(
+    dockSnippet,
+    /hasCommittedOverlay\s*\?\s*"bg-destructive\/95 text-destructive-foreground hover:bg-destructive hover:text-destructive-foreground"\s*:\s*"bg-background\/95 text-foreground hover:bg-background hover:text-foreground"/,
+  );
+  assert.doesNotMatch(
+    dockSnippet,
+    /variant=\{hasCommittedOverlay \? "destructive" : "outline"\}[\s\S]{0,200}className="[^"]*bg-background/,
+  );
+
+  // Floating outline map pills using bg-background/95 must keep explicit text-foreground + hover:text-foreground.
+  for (const label of [
+    'aria-label="Use my location as route start"',
+    'aria-label="Start route from main gate"',
+    'aria-label="Report route"',
+  ]) {
+    const idx = source.indexOf(label);
+    assert.ok(idx >= 0, `expected floating button with ${label}`);
+    const buttonBlock = source.slice(Math.max(0, idx - 320), idx + label.length);
+    assert.match(buttonBlock, /bg-background\/95/);
+    assert.match(buttonBlock, /\btext-foreground\b/);
+    assert.match(buttonBlock, /\bhover:text-foreground\b/);
+  }
+});

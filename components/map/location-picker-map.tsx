@@ -8,10 +8,10 @@ import {
   CircleMarker,
   MapContainer,
   TileLayer,
-  ZoomControl,
   useMap,
   useMapEvents,
 } from "@/components/map/leaflet-react";
+import { ContinuousZoomControl } from "@/components/map/continuous-zoom-control";
 import { toast } from "sonner";
 
 import type { LatLng } from "@/lib/types/common";
@@ -21,6 +21,7 @@ import {
   VSU_CAMPUS_LEAFLET_BOUNDS,
   isPointInsideVsuCampus,
 } from "@/lib/map/vsu-campus-boundary";
+import { DARK_RASTER_TILE_CLASS } from "@/lib/map/dark-style";
 import { MAP_LEAFLET_ZOOM_OPTIONS, MAP_ZOOM_ANIMATION_OPTIONS } from "@/lib/map/wheel-zoom";
 import { cn } from "@/lib/utils";
 
@@ -98,10 +99,11 @@ export function LocationPickerMap({
   const { mapStyle } = useMapStyle();
 
   // Leaflet needs raster XYZ tiles; the vector style URLs render blank here.
+  const isDarkRaster = mapStyle !== "satellite" && resolvedTheme === "dark";
   const tiles =
     mapStyle === "satellite"
       ? { url: MAP_TILES.satelliteUrl, attribution: MAP_TILES.satelliteAttribution, maxNativeZoom: MAP_TILES.maxNativeZoom ?? MAP_MAX_ZOOM }
-      : resolvedTheme === "dark"
+      : isDarkRaster
         ? { url: MAP_TILES.rasterDarkUrl, attribution: MAP_TILES.rasterDarkAttribution, maxNativeZoom: 20 }
         : { url: MAP_TILES.rasterStreetUrl, attribution: MAP_TILES.rasterStreetAttribution, maxNativeZoom: 19 };
 
@@ -129,6 +131,8 @@ export function LocationPickerMap({
           crossOrigin="anonymous"
           maxZoom={MAP_MAX_ZOOM}
           maxNativeZoom={tiles.maxNativeZoom}
+          updateWhenIdle={false}
+          className={isDarkRaster ? DARK_RASTER_TILE_CLASS : undefined}
         />
         {mapStyle === "satellite" && (
           <>
@@ -137,16 +141,18 @@ export function LocationPickerMap({
               crossOrigin="anonymous"
               maxZoom={MAP_MAX_ZOOM}
               maxNativeZoom={tiles.maxNativeZoom}
+              updateWhenIdle={false}
             />
             <TileLayer
               url={MAP_TILES.satelliteLabelsUrl}
               crossOrigin="anonymous"
               maxZoom={MAP_MAX_ZOOM}
               maxNativeZoom={tiles.maxNativeZoom}
+              updateWhenIdle={false}
             />
           </>
         )}
-        <ZoomControl position="bottomleft" />
+        <ContinuousZoomControl />
         <InvalidateOnReady />
         <MapCenterUpdater value={value} />
         <ClickCapture onChange={onChange} restrictToCampus={restrictToCampus} />

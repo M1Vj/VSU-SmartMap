@@ -4,13 +4,15 @@ import "leaflet/dist/leaflet.css";
 
 import { Fragment, useEffect, useMemo, useRef } from "react";
 import { useTheme } from "next-themes";
-import { MapContainer, TileLayer, Polyline, ZoomControl, useMap, useMapEvents, Marker } from "@/components/map/leaflet-react";
+import { MapContainer, TileLayer, Polyline, useMap, useMapEvents, Marker } from "@/components/map/leaflet-react";
+import { ContinuousZoomControl } from "@/components/map/continuous-zoom-control";
 import { toast } from "sonner";
 import L from "leaflet";
 import { MAP_MAX_ZOOM, MAP_MIN_ZOOM, MAP_TILES, MAP_DEFAULT_CENTER } from "@/lib/constants/map";
 import { useMapStyle } from "@/lib/context/map-style-context";
 import { isEdgeClosed, isNodeClosed } from "@/lib/pathfinding/astar";
 import { VSU_CAMPUS_LEAFLET_BOUNDS } from "@/lib/map/vsu-campus-boundary";
+import { DARK_RASTER_TILE_CLASS } from "@/lib/map/dark-style";
 import { MAP_LEAFLET_ZOOM_OPTIONS, MAP_ZOOM_ANIMATION_OPTIONS } from "@/lib/map/wheel-zoom";
 import { isPointInsideRoutingBoundary } from "@/lib/pathfinding/transition-gates";
 import type { MapNode, MapEdge } from "@/lib/types/graph";
@@ -222,6 +224,7 @@ export default function EditorMapContent({
 
   // Leaflet needs raster XYZ tiles; MAP_TILES.url/darkUrl are MapLibre vector
   // style docs that render blank here, so use the raster fallbacks.
+  const isDarkRaster = mapStyle !== "satellite" && resolvedTheme === "dark";
   const tiles =
     mapStyle === "satellite"
       ? {
@@ -229,7 +232,7 @@ export default function EditorMapContent({
           attribution: MAP_TILES.satelliteAttribution,
           maxNativeZoom: MAP_TILES.maxNativeZoom ?? MAP_MAX_ZOOM,
         }
-      : resolvedTheme === "dark"
+      : isDarkRaster
         ? { url: MAP_TILES.rasterDarkUrl, attribution: MAP_TILES.rasterDarkAttribution, maxNativeZoom: 20 }
         : { url: MAP_TILES.rasterStreetUrl, attribution: MAP_TILES.rasterStreetAttribution, maxNativeZoom: 19 };
 
@@ -305,8 +308,10 @@ export default function EditorMapContent({
         crossOrigin="anonymous"
         maxZoom={MAP_MAX_ZOOM}
         maxNativeZoom={tiles.maxNativeZoom}
+        updateWhenIdle={false}
+        className={isDarkRaster ? DARK_RASTER_TILE_CLASS : undefined}
       />
-      <ZoomControl position="bottomleft" />
+      <ContinuousZoomControl />
 
       <MapEvents mode={mode} onNodeAdd={onNodeAdd} />
       <SelectionInteractions
