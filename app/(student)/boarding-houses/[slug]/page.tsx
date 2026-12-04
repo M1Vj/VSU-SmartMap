@@ -97,6 +97,7 @@ export async function generateMetadata({
   const description = `${listing.addressLine}. ${blurb}`;
   const canonicalUrl = `${SITE_URL}/boarding-houses/${encodeURIComponent(listing.slug)}`;
 
+  const fallbackImageUrl = `${SITE_URL}/og-image.png`;
   let imageUrl: string | undefined;
   if (listing.thumbnailUrl && /^https:\/\//i.test(listing.thumbnailUrl)) {
     try {
@@ -109,6 +110,16 @@ export async function generateMetadata({
     }
   }
 
+  const socialImageUrl = imageUrl ?? fallbackImageUrl;
+  const openGraphImage = imageUrl
+    ? { url: imageUrl, alt: listing.name }
+    : {
+        url: fallbackImageUrl,
+        width: 1200,
+        height: 630,
+        alt: `${listing.name} — ${SITE_TITLE}`,
+      };
+
   return {
     title: listing.name,
     description,
@@ -118,15 +129,13 @@ export async function generateMetadata({
       title: listing.name,
       description,
       url: canonicalUrl,
-      ...(imageUrl
-        ? { images: [{ url: imageUrl, alt: listing.name }] }
-        : {}),
+      images: [openGraphImage],
     },
     twitter: {
       card: "summary_large_image",
       title: listing.name,
       description,
-      ...(imageUrl ? { images: [imageUrl] } : {}),
+      images: [socialImageUrl],
     },
   };
 }

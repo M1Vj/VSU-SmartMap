@@ -14,19 +14,30 @@ let failedConflictReads = 0;
 let dynamicPendingCount: number | null = null;
 const fixture: StoredScheduleConflict = {key:"fixture", scope:A, courseId:"c", serverRevision:1};
 let liveConflicts: StoredScheduleConflict[] | null = null;
+const mockLocalFingerprint = (
+  review: Pick<StoredScheduleConflict, "local" | "localDeleted">,
+) => JSON.stringify({ localDeleted: Boolean(review.localDeleted), local: review.local ?? null });
+
 mock.module("@/lib/schedule/sync/dexie-sync-store", {
   namedExports: {
     createDexieScheduleSyncLocalStore: () => { throw new Error("Not used"); },
+    getLocalConflictFingerprint: mockLocalFingerprint,
     resolveDexieScheduleReview: async (
       _db: unknown,
       _scope: unknown,
       key: string,
       _choice: string,
       expectedServerRevision: number,
+      expectedLocalFingerprint?: string,
     ) => {
       if (liveConflicts) {
         const current = liveConflicts.find((row) => row.key === key);
-        if (!current || current.serverRevision !== expectedServerRevision) {
+        if (
+          !current ||
+          current.serverRevision !== expectedServerRevision ||
+          (expectedLocalFingerprint !== undefined &&
+            mockLocalFingerprint(current) !== expectedLocalFingerprint)
+        ) {
           return { resolved: false as const, reason: "stale-review" as const };
         }
         liveConflicts = liveConflicts.filter((row) => row.key !== key);
@@ -280,6 +291,101 @@ test("review feedback stays with the committed schedule view", async(t)=>{
       // Confirming the refreshed revision 2 now succeeds and clears the conflict
       await act(async () => clickButton("Resolve"));
       assert.equal(document.querySelector("output")?.textContent, "none@0|");
+    } finally {
+      liveConflicts = null;
+      await act(async () => root.unmount());
+    }
+  });
+
+  await t.test("resolveReview rejects stale local fingerprint when another tab edits the course underneath", async () => {
+    const baseCourse = {
+      id: "11111111-1111-4111-8111-111111111111",
+      code: "CS1",
+      title: "Original local",
+      color: "blue" as const,
+      meetings: [{ id: "22222222-2222-4222-8222-222222222222", days: [1 as const], startMinute: 480, endMinute: 540 }],
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    };
+    liveConflicts = [
+      {
+        key: "conflict-local",
+        scope: A,
+        courseId: baseCourse.id,
+        local: baseCourse,
+        serverRevision: 2,
+        reviewKind: "conflict",
+      },
+    ];
+    const root = createRoot(document.getElementById("app")!);
+    function Panel() {
+      const result = useScheduleSync({
+        enabled: false,
+        scope: A,
+        authenticated: true,
+        offlineVerified: false,
+        consentEnabled: false,
+        reconciliationVersion: 0,
+      });
+      return createElement(
+        "div",
+        null,
+        createElement(
+          "output",
+          null,
+          `${result.review?.local?.title ?? "none"}|${result.error}`,
+        ),
+        createElement("button", { type: "button", onClick: result.openReview }, "Open"),
+        createElement(
+          "button",
+          {
+            type: "button",
+            onClick: () => {
+              if (result.review) {
+                void result.resolveReview(
+                  "remote",
+                  result.review.serverRevision,
+                  mockLocalFingerprint(result.review),
+                );
+              }
+            },
+          },
+          "Resolve",
+        ),
+      );
+    }
+    const clickButton = (label: string) => {
+      const button = [...document.querySelectorAll("button")].find(
+        (entry) => entry.textContent === label,
+      );
+      assert(button);
+      button.click();
+    };
+    try {
+      await act(async () => root.render(createElement(Panel)));
+      await act(async () => clickButton("Open"));
+      assert.equal(document.querySelector("output")?.textContent, "Original local|");
+
+      // Another tab updates the local course while keeping serverRevision === 2
+      liveConflicts = [
+        {
+          key: "conflict-local",
+          scope: A,
+          courseId: baseCourse.id,
+          local: { ...baseCourse, title: "Edited in tab 2" },
+          serverRevision: 2,
+          reviewKind: "conflict",
+        },
+      ];
+
+      await act(async () => clickButton("Resolve"));
+      const afterStale = document.querySelector("output")?.textContent ?? "";
+      assert.match(afterStale, /^Edited in tab 2\|/);
+      assert.match(afterStale, /updated by a newer cloud sync or local edit/i);
+
+      // Re-confirming against the refreshed local version succeeds
+      await act(async () => clickButton("Resolve"));
+      assert.equal(document.querySelector("output")?.textContent, "none|");
     } finally {
       liveConflicts = null;
       await act(async () => root.unmount());

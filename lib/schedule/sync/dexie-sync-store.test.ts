@@ -7,7 +7,11 @@ import { scopedCourseKey } from "../local-types";
 import { createDexieScopedScheduleStore, ScheduleRepository } from "../repository";
 import { accountScheduleScope } from "../scope";
 import type { ScheduleCourse } from "../types";
-import { createDexieScheduleSyncLocalStore, resolveDexieScheduleReview } from "./dexie-sync-store";
+import {
+  createDexieScheduleSyncLocalStore,
+  getLocalConflictFingerprint,
+  resolveDexieScheduleReview,
+} from "./dexie-sync-store";
 import { resolvePulledRow } from "./reconcile";
 
 Dexie.dependencies.indexedDB = indexedDB;
@@ -106,6 +110,7 @@ test("ongoing local conflict resolution clears review and queues one rebased ups
     scopedCourseKey(scope, id),
     "local",
     8,
+    undefined,
     {
       mutationId: () => "55555555-5555-4555-8555-555555555555",
       now: () => new Date("2026-02-01T00:00:00.000Z"),
@@ -223,6 +228,7 @@ test("choosing local after a repository edit keeps the newer canonical edit", as
     scopedCourseKey(scope, id),
     "local",
     2,
+    undefined,
     {
       mutationId: () => "88888888-8888-4888-8888-888888888888",
       now: () => new Date("2026-02-02T00:00:00.000Z"),
@@ -535,6 +541,7 @@ test("local deletion vs remote edit records localDeleted, preserves it across pu
     scopedCourseKey(scope, id),
     "local",
     6,
+    undefined,
     {
       mutationId: () => "66666666-6666-4666-8666-666666666666",
       now: () => new Date("2026-02-05T00:00:00.000Z"),
@@ -549,5 +556,183 @@ test("local deletion vs remote edit records localDeleted, preserves it across pu
   assert.equal(queued?.courseId, id);
   assert.equal(queued?.expectedRevision, 6);
   assert.equal(queued?.course, undefined);
+  await database.delete();
+});
+
+test("getLocalConflictFingerprint is deterministic across key insertion order", () => {
+  const first = course("Same");
+  const reordered: ScheduleCourse = {
+    updatedAt: first.updatedAt,
+    createdAt: first.createdAt,
+    meetings: first.meetings,
+    color: first.color,
+    title: first.title,
+    code: first.code,
+    id: first.id,
+  };
+  assert.equal(
+    getLocalConflictFingerprint({ local: first, localDeleted: false }),
+    getLocalConflictFingerprint({ local: reordered }),
+  );
+  assert.notEqual(
+    getLocalConflictFingerprint({ local: first }),
+    getLocalConflictFingerprint({ localDeleted: true }),
+  );
+});
+
+test("concurrent local edit from another tab is never silently discarded when resolving conflict", async () => {
+  const database = new VSUDatabase();
+  const key = scopedCourseKey(scope, id);
+  const originalLocal = course("Original local");
+  const remoteCourse = course("Remote V2");
+
+  await database.schedule_scoped_courses.put({
+    key,
+    scope,
+    id,
+    course: originalLocal,
+    serverRevision: 1,
+  });
+  await database.schedule_conflicts.put({
+    key,
+    scope,
+    courseId: id,
+    local: originalLocal,
+    remote: remoteCourse,
+    serverRevision: 2,
+    reviewKind: "conflict",
+  });
+
+  // Tab 1 opens the conflict dialog and captures the fingerprint of the displayed local state.
+  const openedReview = await database.schedule_conflicts.get(key);
+  assert(openedReview);
+  const staleFingerprint = getLocalConflictFingerprint(openedReview);
+
+  // Tab 2 edits the same course in IndexedDB before Tab 1 confirms "Keep cloud version".
+  const tab2Repository = new ScheduleRepository(
+    scope,
+    () => createDexieScopedScheduleStore(database),
+    {
+      mutationId: () => "77777777-7777-4777-8777-777777777777",
+      now: () => new Date("2026-02-03T00:00:00.000Z"),
+    },
+  );
+  await tab2Repository.put(course("Tab 2 newer edit"));
+
+  // Tab 1 attempts to choose "remote" using its stale dialog fingerprint -> must reject!
+  const staleRemoteOutcome = await resolveDexieScheduleReview(
+    database,
+    scope,
+    key,
+    "remote",
+    2,
+    staleFingerprint,
+  );
+  assert.deepEqual(staleRemoteOutcome, { resolved: false, reason: "stale-review" });
+
+  // Tab 2's newer local edit and outbox mutation MUST remain completely intact.
+  const survivingRow = await database.schedule_scoped_courses.get(key);
+  const survivingOutbox = await database.schedule_outbox
+    .where("[scope+courseId]")
+    .equals([scope, id])
+    .first();
+  assert.equal(survivingRow?.course.title, "Tab 2 newer edit");
+  assert.equal(survivingOutbox?.operation, "upsert");
+  assert.equal(survivingOutbox?.course?.title, "Tab 2 newer edit");
+
+  // Stored conflict snapshot is refreshed with Tab 2's edit so the user can review and decide again.
+  const refreshedReview = await database.schedule_conflicts.get(key);
+  assert.equal(refreshedReview?.local?.title, "Tab 2 newer edit");
+  assert.equal(refreshedReview?.localDeleted, undefined);
+
+  // Re-confirming "remote" against the refreshed fingerprint now resolves cleanly.
+  assert(refreshedReview);
+  const freshOutcome = await resolveDexieScheduleReview(
+    database,
+    scope,
+    key,
+    "remote",
+    2,
+    getLocalConflictFingerprint(refreshedReview),
+  );
+  assert.deepEqual(freshOutcome, { resolved: true });
+  assert.equal((await database.schedule_scoped_courses.get(key))?.course.title, "Remote V2");
+  assert.equal(await database.schedule_conflicts.count(), 0);
+  await database.delete();
+});
+
+test("concurrent local deletion from another tab triggers stale-review and refreshes conflict to localDeleted", async () => {
+  const database = new VSUDatabase();
+  const key = scopedCourseKey(scope, id);
+  const originalLocal = course("Original local");
+  const remoteCourse = course("Remote V2");
+
+  await database.schedule_scoped_courses.put({
+    key,
+    scope,
+    id,
+    course: originalLocal,
+    serverRevision: 1,
+  });
+  await database.schedule_conflicts.put({
+    key,
+    scope,
+    courseId: id,
+    local: originalLocal,
+    remote: remoteCourse,
+    serverRevision: 2,
+    reviewKind: "conflict",
+  });
+
+  const openedReview = await database.schedule_conflicts.get(key);
+  assert(openedReview);
+  const staleFingerprint = getLocalConflictFingerprint(openedReview);
+
+  // Tab 2 deletes the course after Tab 1 opened the dialog.
+  const tab2Repository = new ScheduleRepository(
+    scope,
+    () => createDexieScopedScheduleStore(database),
+    {
+      mutationId: () => "88888888-8888-4888-8888-888888888888",
+      now: () => new Date("2026-02-04T00:00:00.000Z"),
+    },
+  );
+  await tab2Repository.remove(id);
+
+  // Tab 1 attempts to resolve using stale fingerprint -> must reject without resurrecting.
+  const staleOutcome = await resolveDexieScheduleReview(
+    database,
+    scope,
+    key,
+    "local",
+    2,
+    staleFingerprint,
+  );
+  assert.deepEqual(staleOutcome, { resolved: false, reason: "stale-review" });
+  assert.equal(await database.schedule_scoped_courses.get(key), undefined);
+
+  const refreshedReview = await database.schedule_conflicts.get(key);
+  assert.equal(refreshedReview?.local, undefined);
+  assert.equal(refreshedReview?.localDeleted, true);
+
+  // Re-confirming "local" against refreshed deletion fingerprint queues a rebased delete.
+  assert(refreshedReview);
+  const freshOutcome = await resolveDexieScheduleReview(
+    database,
+    scope,
+    key,
+    "local",
+    2,
+    getLocalConflictFingerprint(refreshedReview),
+    {
+      mutationId: () => "99999999-9999-4999-8999-999999999999",
+      now: () => new Date("2026-02-05T00:00:00.000Z"),
+    },
+  );
+  assert.deepEqual(freshOutcome, { resolved: true });
+  assert.equal(await database.schedule_scoped_courses.get(key), undefined);
+  const queued = await database.schedule_outbox.where("scope").equals(scope).first();
+  assert.equal(queued?.operation, "delete");
+  assert.equal(queued?.expectedRevision, 2);
   await database.delete();
 });

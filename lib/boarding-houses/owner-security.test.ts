@@ -349,7 +349,12 @@ const OWNER_USER_ID = "888e4567-e89b-12d3-a456-426614174888";
 type MockActionState = {
   listingStatus: string;
   verificationStatus: string;
+  listingThumbnailUrl: string | null;
+  listingUpdatedAt: string;
   rpcError: { message: string } | null;
+  rpcThrows: Error | null;
+  onRpcCall: ((args: Record<string, unknown>) => void) | null;
+  readbackError: { message: string } | null;
   failStorageUploadOnIndex: number | null;
   storageUploadAttempts: number;
   existingPhotos: Array<{ id: string; storage_bucket: string; storage_path: string }>;
@@ -359,10 +364,14 @@ type MockActionState = {
     image_path: string | null;
     has_aircon: boolean;
     private_bathroom: boolean;
+    available_slots?: number;
   }>;
   events: string[];
   rpcCalls: Array<{ name: string; args: Record<string, unknown> }>;
-  listingUpdates: Array<Record<string, unknown>>;
+  listingUpdates: Array<{ payload: Record<string, unknown>; eq: Record<string, unknown>; neq: Record<string, unknown> }>;
+  offeringUpdates: Array<{ payload: Record<string, unknown>; eq: Record<string, unknown> }>;
+  verificationDocInserts: Array<Record<string, unknown>>;
+  verificationDocUpdates: Array<{ payload: Record<string, unknown>; eq: Record<string, unknown> }>;
   applicationDeleteFilters: Array<Record<string, unknown>>;
   uploadedPaths: string[];
   removedPaths: string[];
@@ -372,7 +381,12 @@ type MockActionState = {
 const actionState: MockActionState = {
   listingStatus: "published",
   verificationStatus: "verified",
+  listingThumbnailUrl: null,
+  listingUpdatedAt: LISTING_UPDATED_AT,
   rpcError: null,
+  rpcThrows: null,
+  onRpcCall: null,
+  readbackError: null,
   failStorageUploadOnIndex: null,
   storageUploadAttempts: 0,
   existingPhotos: [],
@@ -380,6 +394,9 @@ const actionState: MockActionState = {
   events: [],
   rpcCalls: [],
   listingUpdates: [],
+  offeringUpdates: [],
+  verificationDocInserts: [],
+  verificationDocUpdates: [],
   applicationDeleteFilters: [],
   uploadedPaths: [],
   removedPaths: [],
@@ -389,7 +406,12 @@ const actionState: MockActionState = {
 function resetActionState(overrides?: Partial<MockActionState>) {
   actionState.listingStatus = "published";
   actionState.verificationStatus = "verified";
+  actionState.listingThumbnailUrl = null;
+  actionState.listingUpdatedAt = LISTING_UPDATED_AT;
   actionState.rpcError = null;
+  actionState.rpcThrows = null;
+  actionState.onRpcCall = null;
+  actionState.readbackError = null;
   actionState.failStorageUploadOnIndex = null;
   actionState.storageUploadAttempts = 0;
   actionState.existingPhotos = [
@@ -411,11 +433,15 @@ function resetActionState(overrides?: Partial<MockActionState>) {
       image_path: VALID_ROOM_PATH,
       has_aircon: false,
       private_bathroom: false,
+      available_slots: 4,
     },
   ];
   actionState.events = [];
   actionState.rpcCalls = [];
   actionState.listingUpdates = [];
+  actionState.offeringUpdates = [];
+  actionState.verificationDocInserts = [];
+  actionState.verificationDocUpdates = [];
   actionState.applicationDeleteFilters = [];
   actionState.uploadedPaths = [];
   actionState.removedPaths = [];
@@ -428,6 +454,12 @@ function createMockServiceClient() {
     async rpc(name: string, args: Record<string, unknown>) {
       actionState.events.push(`rpc:${name}`);
       actionState.rpcCalls.push({ name, args });
+      if (actionState.onRpcCall) {
+        actionState.onRpcCall(args);
+      }
+      if (actionState.rpcThrows) {
+        throw actionState.rpcThrows;
+      }
       if (actionState.rpcError) {
         return { data: null, error: actionState.rpcError };
       }
@@ -466,8 +498,10 @@ function createMockServiceClient() {
     },
     from(table: string) {
       let op: "select" | "update" | "insert" | "delete" = "select";
+      let selectedCols = "";
       let payload: unknown = null;
       let eqFilters: Record<string, unknown> = {};
+      let neqFilters: Record<string, unknown> = {};
       let inFilters: Record<string, unknown[]> = {};
 
       const execute = () => {
@@ -488,10 +522,24 @@ function createMockServiceClient() {
           }
         }
         if (table === "owner_verification_documents") {
+          if (op === "insert") {
+            actionState.verificationDocInserts.push(payload as Record<string, unknown>);
+          } else if (op === "update") {
+            actionState.verificationDocUpdates.push({
+              payload: payload as Record<string, unknown>,
+              eq: { ...eqFilters },
+            });
+          }
           return { data: null, error: null };
         }
         if (table === "boarding_house_listings") {
           if (op === "select") {
+            if (selectedCols === "thumbnail_url") {
+              if (actionState.readbackError) {
+                return { data: null, error: actionState.readbackError };
+              }
+              return { data: { thumbnail_url: actionState.listingThumbnailUrl }, error: null };
+            }
             return {
               data: {
                 id: LISTING_UUID,
@@ -509,17 +557,39 @@ function createMockServiceClient() {
                 air_conditioning: false,
                 private_bathroom: false,
                 owner_id: "owner-profile-1",
-                updated_at: LISTING_UPDATED_AT,
+                updated_at: actionState.listingUpdatedAt,
               },
               error: null,
             };
           }
           if (op === "update") {
             actionState.events.push("db:listings:update");
-            actionState.listingUpdates.push(payload as Record<string, unknown>);
+            actionState.listingUpdates.push({
+              payload: payload as Record<string, unknown>,
+              eq: { ...eqFilters },
+              neq: { ...neqFilters },
+            });
             if (
               inFilters.status &&
               !inFilters.status.includes(actionState.listingStatus)
+            ) {
+              return { data: null, error: null };
+            }
+            if (
+              neqFilters.status !== undefined &&
+              actionState.listingStatus === neqFilters.status
+            ) {
+              return { data: null, error: null };
+            }
+            if (
+              eqFilters.updated_at !== undefined &&
+              actionState.listingUpdatedAt !== eqFilters.updated_at
+            ) {
+              return { data: null, error: null };
+            }
+            if (
+              eqFilters.owner_id !== undefined &&
+              eqFilters.owner_id !== "owner-profile-1"
             ) {
               return { data: null, error: null };
             }
@@ -528,11 +598,24 @@ function createMockServiceClient() {
         }
         if (table === "boarding_house_offerings") {
           if (op === "select") {
+            if (selectedCols === "image_path" && actionState.readbackError) {
+              return { data: null, error: actionState.readbackError };
+            }
             return { data: actionState.existingOfferings, error: null };
+          }
+          if (op === "update") {
+            actionState.offeringUpdates.push({
+              payload: payload as Record<string, unknown>,
+              eq: { ...eqFilters },
+            });
+            return { data: { id: eqFilters.id }, error: null };
           }
         }
         if (table === "boarding_house_photos") {
           if (op === "select") {
+            if (selectedCols === "storage_path" && actionState.readbackError) {
+              return { data: null, error: actionState.readbackError };
+            }
             return { data: actionState.existingPhotos, error: null };
           }
         }
@@ -540,7 +623,8 @@ function createMockServiceClient() {
       };
 
       const builder = {
-        select() {
+        select(cols = "") {
+          if (op === "select") selectedCols = cols;
           return builder;
         },
         update(value: Record<string, unknown>) {
@@ -559,6 +643,10 @@ function createMockServiceClient() {
         },
         eq(column: string, value: unknown) {
           eqFilters[column] = value;
+          return builder;
+        },
+        neq(column: string, value: unknown) {
+          neqFilters[column] = value;
           return builder;
         },
         in(column: string, values: unknown[]) {
@@ -781,7 +869,122 @@ test("submitListingForReview only allows draft, rejected, and unpublished source
     const result = await submitListingForReview(LISTING_UUID);
     assert.equal(result.error, undefined, `Expected ${allowedStatus} to be accepted`);
     assert.equal(actionState.listingUpdates.length, 1);
-    assert.equal(actionState.listingUpdates[0]?.status, "pending_review");
+    assert.equal(actionState.listingUpdates[0]?.payload.status, "pending_review");
     assert.equal(actionState.notifications, 1);
   }
+});
+
+test("updateOwnerListing preserves committed uploaded objects when RPC response is lost after commit", async () => {
+  resetActionState({
+    rpcThrows: new Error("ECONNRESET after commit"),
+    onRpcCall: () => {
+      // Simulate that Postgres actually committed the new offering + gallery paths
+      // before the network connection dropped.
+      const [uploadedOfferingPath, uploadedGalleryPath] = actionState.uploadedPaths;
+      assert.ok(uploadedOfferingPath && uploadedGalleryPath);
+      actionState.existingOfferings = [
+        {
+          id: "offering-committed",
+          label: "Standard Bedspace",
+          image_path: uploadedOfferingPath,
+          has_aircon: false,
+          private_bathroom: false,
+        },
+      ];
+      actionState.existingPhotos = [
+        {
+          id: "photo-committed",
+          storage_bucket: "boarding-house-photos",
+          storage_path: uploadedGalleryPath,
+        },
+      ];
+    },
+  });
+  const { updateOwnerListing } = await ownerActionsModule;
+
+  const result = await updateOwnerListing(LISTING_UUID, createListingUpdateFormData());
+  assert.ok(result.error);
+  assert.equal(actionState.uploadedPaths.length, 2);
+  // Both uploaded objects are referenced in DB readback -> neither may be deleted!
+  assert.deepEqual(actionState.removedPaths, []);
+});
+
+test("updateOwnerListing skips rollback deletion when DB readback fails after uncertain RPC failure", async () => {
+  resetActionState({
+    rpcError: { message: "gateway timeout" },
+    readbackError: { message: "db temporarily unreachable" },
+  });
+  const { updateOwnerListing } = await ownerActionsModule;
+
+  const result = await updateOwnerListing(LISTING_UUID, createListingUpdateFormData());
+  assert.ok(result.error);
+  assert.equal(actionState.uploadedPaths.length, 2);
+  // Readback failed -> fail safe, delete ZERO uploaded objects.
+  assert.deepEqual(actionState.removedPaths, []);
+});
+
+test("submitOwnerApplication inserts verification docs with uploaded_at: null and confirms uploaded_at strictly after Storage upload", async () => {
+  resetActionState();
+  const { submitOwnerApplication } = await ownerActionsModule;
+
+  const pdfBytes = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x34]);
+  const formData = new FormData();
+  formData.set("displayName", "Green Gate Owner");
+  formData.set("phone", "09171234567");
+  formData.set("email", "owner@example.com");
+  formData.set("authorityNotes", "Property owner with city business permit.");
+  formData.set("identityDocument", new File([pdfBytes], "id.pdf", { type: "application/pdf" }));
+  formData.set("authorityDocument", new File([pdfBytes], "permit.pdf", { type: "application/pdf" }));
+
+  const result = await submitOwnerApplication(formData);
+  assert.equal(result.error, undefined);
+  assert.equal(actionState.verificationDocInserts.length, 2);
+  for (const row of actionState.verificationDocInserts) {
+    assert.equal(row.uploaded_at, null);
+  }
+  assert.equal(actionState.verificationDocUpdates.length, 2);
+  for (let i = 0; i < 2; i += 1) {
+    assert.equal(
+      actionState.verificationDocUpdates[i]?.eq.id,
+      actionState.verificationDocInserts[i]?.id,
+    );
+    assert.equal(
+      typeof actionState.verificationDocUpdates[i]?.payload.uploaded_at,
+      "string",
+    );
+  }
+});
+
+test("updateOfferingSlots enforces parent listing ownership, non-suspended status, and updated_at concurrency", async () => {
+  const { updateOfferingSlots } = await ownerActionsModule;
+
+  // Happy path: parent listing CAS update includes owner_id, status != suspended, updated_at.
+  resetActionState({ listingStatus: "published" });
+  const ok = await updateOfferingSlots(LISTING_UUID, "offering-old-1", 6);
+  assert.equal(ok.error, undefined);
+  assert.equal(actionState.listingUpdates.length, 1);
+  assert.equal(actionState.listingUpdates[0]?.eq.owner_id, "owner-profile-1");
+  assert.equal(actionState.listingUpdates[0]?.neq.status, "suspended");
+  assert.equal(actionState.listingUpdates[0]?.eq.updated_at, LISTING_UPDATED_AT);
+  assert.equal(actionState.offeringUpdates.length, 1);
+  assert.equal(actionState.offeringUpdates[0]?.eq.listing_id, LISTING_UUID);
+
+  // Stale expectedUpdatedAt rejects before touching DB.
+  resetActionState({ listingStatus: "published" });
+  const stale = await updateOfferingSlots(
+    LISTING_UUID,
+    "offering-old-1",
+    2,
+    "2026-01-01T00:00:00.000Z",
+  );
+  assert.match(stale.error ?? "", /updated elsewhere/i);
+  assert.equal(actionState.listingUpdates.length, 0);
+  assert.equal(actionState.offeringUpdates.length, 0);
+
+  // Suspended listing rejects without mutating offerings.
+  resetActionState({ listingStatus: "suspended" });
+  const suspended = await updateOfferingSlots(LISTING_UUID, "offering-old-1", 2);
+  assert.match(suspended.error ?? "", /suspended/i);
+  assert.equal(actionState.listingUpdates.length, 0);
+  assert.equal(actionState.offeringUpdates.length, 0);
 });

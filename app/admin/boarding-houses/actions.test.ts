@@ -214,6 +214,41 @@ test("updateBoardingHouseReportResult rejects invalid status values and missing 
   assert.ok(typeof reportPatch?.resolved_at === "string");
 });
 
+test("publishBoardingHouseListingResult forwards expectedUpdatedAt revision token and surfaces stale-review conflict", async () => {
+  const { publishBoardingHouseListingResult } = await actions;
+  const revision = "2026-12-04T07:00:00.123456+00:00";
+  listings.set("bh-1", { id: "bh-1", slug: "sunshine-dorm" });
+
+  const ok = await publishBoardingHouseListingResult(
+    makeForm({ id: "bh-1", expectedUpdatedAt: revision }),
+  );
+  assert.deepEqual(ok, { message: "Listing published." });
+  assert.equal(rpcCalls.length, 1);
+  assert.equal(rpcCalls[0]?.fn, "moderate_boarding_house_listing");
+  assert.equal(rpcCalls[0]?.args.p_expected_updated_at, revision);
+
+  // Invalid revision timestamp is rejected before calling RPC.
+  rpcCalls = [];
+  const bad = await publishBoardingHouseListingResult(
+    makeForm({ id: "bh-1", expectedUpdatedAt: "not-a-timestamp" }),
+  );
+  assert.deepEqual(bad, { error: "Invalid listing revision timestamp." });
+  assert.equal(rpcCalls.length, 0);
+
+  // Conflict raised by moderate_boarding_house_listing aborts revalidation.
+  revalidatedBoardingCache = 0;
+  rpcError = {
+    message: "Listing changed while review was open; reload and review again.",
+  };
+  const conflict = await publishBoardingHouseListingResult(
+    makeForm({ id: "bh-1", expectedUpdatedAt: revision }),
+  );
+  assert.deepEqual(conflict, {
+    error: "Listing changed while review was open; reload and review again.",
+  });
+  assert.equal(revalidatedBoardingCache, 0);
+});
+
 test("boarding house admin actions fail closed when unauthorized", async () => {
   const {
     publishBoardingHouseListingResult,

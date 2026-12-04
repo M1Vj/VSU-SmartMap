@@ -38,14 +38,36 @@ test("v2 security migration creates private bug-report-screenshots bucket and st
   );
 });
 
-test("v2 security migration hardens approve_owner_application to require both identity and authority documents", async () => {
+test("v2 security migration hardens approve_owner_application to require server-confirmed identity and authority documents", async () => {
   const sql = await migrationSql();
+  assert.match(
+    sql,
+    /ALTER TABLE public\.owner_verification_documents ADD COLUMN IF NOT EXISTS uploaded_at TIMESTAMPTZ/,
+  );
+  assert.match(
+    sql,
+    /DROP POLICY IF EXISTS "Users can create their own verification document rows" ON public\.owner_verification_documents/,
+  );
+  assert.match(
+    sql,
+    /DROP POLICY IF EXISTS "Admins can manage verification document rows" ON public\.owner_verification_documents/,
+  );
+  assert.match(
+    sql,
+    /REVOKE INSERT, UPDATE, DELETE ON TABLE public\.owner_verification_documents FROM anon, authenticated/,
+  );
+  assert.match(
+    sql,
+    /DROP POLICY IF EXISTS "Owners can upload private verification documents" ON storage\.objects/,
+  );
   assert.match(
     sql,
     /CREATE OR REPLACE FUNCTION public\.approve_owner_application\( p_application_id UUID, p_reviewer_id UUID, p_reviewer_note TEXT DEFAULT NULL \)[\s\S]*SECURITY DEFINER SET search_path = ''/,
   );
   assert.match(sql, /FROM public\.owner_applications WHERE id = p_application_id FOR UPDATE/);
   assert.match(sql, /doc\.storage_bucket = 'boarding-house-verification'/);
+  const uploadedAtChecks = sql.match(/doc\.uploaded_at IS NOT NULL/g) ?? [];
+  assert.equal(uploadedAtChecks.length, 2, "both identity and authority queries must require uploaded_at IS NOT NULL");
   assert.match(sql, /\/identity-\[0-9\]\{1,16\}-\[a-z0-9\.-\]\*\$/);
   assert.match(sql, /\/authority-\[0-9\]\{1,16\}-\[a-z0-9\.-\]\*\$/);
   assert.match(sql, /IF NOT \(v_has_identity AND v_has_authority\) THEN RAISE EXCEPTION/);
@@ -81,6 +103,13 @@ test("v2 security migration revokes direct authenticated boarding-house writes a
     sql,
     /REVOKE INSERT, UPDATE, DELETE ON TABLE public\.boarding_house_listings, public\.boarding_house_offerings, public\.boarding_house_photos FROM anon, authenticated/,
   );
+  for (const photoPolicy of [
+    "Owners can upload boarding house listing photos",
+    "Owners can manage their boarding house listing photos",
+    "Owners can delete their boarding house listing photos",
+  ]) {
+    assert.match(sql, new RegExp(`DROP POLICY IF EXISTS "${photoPolicy}" ON storage\\.objects`));
+  }
   assert.match(
     sql,
     /CREATE OR REPLACE FUNCTION public\.update_owner_listing_atomic\( p_listing_id UUID, p_owner_id UUID, p_actor_id UUID, p_expected_status TEXT, p_expected_updated_at TIMESTAMPTZ, p_requires_review BOOLEAN, p_listing_patch JSONB, p_offerings JSONB, p_photos JSONB, p_moderation_event_type TEXT \)[\s\S]*SECURITY DEFINER SET search_path = ''/,
@@ -162,10 +191,34 @@ test("v2 security migration bounds rate-limit cleanup and never deletes storage.
   );
 });
 
+test("v2 security migration adds revision-bound moderate_boarding_house_listing RPC", async () => {
+  const sql = await migrationSql();
+  assert.match(
+    sql,
+    /DROP FUNCTION IF EXISTS public\.moderate_boarding_house_listing\(UUID, TEXT, UUID, TEXT\)/,
+  );
+  assert.match(
+    sql,
+    /CREATE OR REPLACE FUNCTION public\.moderate_boarding_house_listing\( p_listing_id UUID, p_action TEXT, p_actor_id UUID, p_note TEXT DEFAULT NULL, p_expected_updated_at TIMESTAMPTZ DEFAULT NULL \)[\s\S]*SECURITY DEFINER SET search_path = ''/,
+  );
+  assert.match(
+    sql,
+    /IF p_expected_updated_at IS NOT NULL AND listing\.updated_at <> p_expected_updated_at THEN RAISE EXCEPTION 'Listing changed while review was open; reload and review again\.'/,
+  );
+  assert.match(
+    sql,
+    /REVOKE ALL ON FUNCTION public\.moderate_boarding_house_listing\(UUID, TEXT, UUID, TEXT, TIMESTAMPTZ\) FROM PUBLIC, anon, authenticated, service_role/,
+  );
+  assert.match(
+    sql,
+    /GRANT EXECUTE ON FUNCTION public\.moderate_boarding_house_listing\(UUID, TEXT, UUID, TEXT, TIMESTAMPTZ\) TO service_role/,
+  );
+});
+
 test("every SECURITY DEFINER function in v2 security migration uses empty search_path", async () => {
   const sql = await migrationSql();
   const definerBlocks = sql.match(/SECURITY DEFINER[^$]*AS \$\$/g) ?? [];
-  assert.equal(definerBlocks.length, 4, "expected 4 SECURITY DEFINER functions");
+  assert.equal(definerBlocks.length, 5, "expected 5 SECURITY DEFINER functions");
   for (const block of definerBlocks) {
     assert.match(block, /SET search_path = ''/);
   }

@@ -22,12 +22,38 @@ export type ResolveScheduleReviewResult =
   | { resolved: true }
   | { resolved: false; reason: "stale-review" };
 
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => canonicalJson(item)).join(",")}]`;
+  }
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record)
+    .filter((key) => record[key] !== undefined)
+    .sort();
+  return `{${keys
+    .map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`)
+    .join(",")}}`;
+}
+
+export function getLocalConflictFingerprint(
+  review: Pick<StoredScheduleConflict, "local" | "localDeleted">,
+): string {
+  return canonicalJson({
+    localDeleted: Boolean(review.localDeleted),
+    local: review.local ?? null,
+  });
+}
+
 export async function resolveDexieScheduleReview(
   database: VSUDatabase,
   scope: ScheduleScope,
   key: string,
   choice: "local" | "remote" | "discard-quarantine",
   expectedServerRevision: number,
+  expectedLocalFingerprint?: string,
   dependencies: ScheduleMutationDependencies = defaultScheduleMutationDependencies,
 ): Promise<ResolveScheduleReviewResult> {
   return database.transaction(
@@ -64,12 +90,28 @@ export async function resolveDexieScheduleReview(
         .first();
       const isLocalDeletion =
         currentMutation?.operation === "delete" ||
-        (currentMutation?.operation !== "upsert" && review.localDeleted === true);
-      const selected = choice === "local"
-        ? isLocalDeletion
-          ? undefined
-          : currentMutation?.course ?? currentRow?.course ?? review.local
-        : review.remote;
+        (currentMutation?.operation !== "upsert" &&
+          !currentRow &&
+          (review.localDeleted === true ||
+            (expectedLocalFingerprint !== undefined && review.local !== undefined)));
+      const liveLocal = isLocalDeletion
+        ? undefined
+        : currentMutation?.course ?? currentRow?.course ?? review.local;
+      if (expectedLocalFingerprint !== undefined) {
+        const currentLocalFingerprint = getLocalConflictFingerprint({
+          localDeleted: isLocalDeletion,
+          local: liveLocal,
+        });
+        if (currentLocalFingerprint !== expectedLocalFingerprint) {
+          await database.schedule_conflicts.put({
+            ...review,
+            local: liveLocal,
+            localDeleted: isLocalDeletion ? true : undefined,
+          });
+          return { resolved: false, reason: "stale-review" };
+        }
+      }
+      const selected = choice === "local" ? liveLocal : review.remote;
       if (choice === "local" && !selected) {
         if (!isLocalDeletion) {
           throw new Error("Local schedule version is unavailable.");

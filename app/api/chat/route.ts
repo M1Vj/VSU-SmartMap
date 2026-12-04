@@ -498,10 +498,31 @@ function deriveContextualFollowUps(input: {
   return normalizeFollowUps(undefined, suggestions).followUps ?? [];
 }
 
-async function buildCachedFinalPayload(cacheHit: ChatAnswerCacheHit, requestTime: Date): Promise<FinalChatPayload> {
+async function buildCachedFinalPayload(
+  cacheHit: ChatAnswerCacheHit,
+  requestTime: Date,
+): Promise<FinalChatPayload | null> {
   const facilities = await resolveFacilityMatches(cacheHit.facilities);
   const boardingHouses = await resolveBoardingHouseMatches(cacheHit.boardingHouses);
   const events = await resolveEventMatches(cacheHit.events, requestTime);
+
+  const resolvedFacilityIds = new Set(facilities.map((match) => match.facility.id));
+  if ((cacheHit.facilities ?? []).some((ref) => !resolvedFacilityIds.has(ref.facilityId))) {
+    return null;
+  }
+
+  const resolvedBoardingHouseIds = new Set(boardingHouses.map((match) => match.listingId));
+  if (
+    (cacheHit.boardingHouses ?? []).some((ref) => !resolvedBoardingHouseIds.has(ref.listingId))
+  ) {
+    return null;
+  }
+
+  const resolvedEventIds = new Set(events.map((match) => match.eventId));
+  if ((cacheHit.events ?? []).some((ref) => !resolvedEventIds.has(ref.eventId))) {
+    return null;
+  }
+
   const storedFollowUps = normalizeFollowUps(cacheHit.followUp, cacheHit.followUps);
   const followUpFields = storedFollowUps.followUps?.length
     ? storedFollowUps
@@ -668,19 +689,22 @@ export async function POST(request: Request) {
     const cacheHit = contextFreeQuestion ? await getCachedChatAnswer(questionHash) : null;
 
     if (cacheHit) {
-      const payload = attachTurnCredential(await buildCachedFinalPayload(cacheHit, requestTime), session);
-      session.markFirstToken();
-      await finalizeTurn(session, payload, "cached", { cacheState: "hit" });
+      const cachedPayload = await buildCachedFinalPayload(cacheHit, requestTime);
+      if (cachedPayload) {
+        const payload = attachTurnCredential(cachedPayload, session);
+        session.markFirstToken();
+        await finalizeTurn(session, payload, "cached", { cacheState: "hit" });
 
-      if (streaming) {
-        return createSseResponse((controller, streamSignal) => {
-          enqueueSse(controller, { type: "chunk", content: payload.content }, streamSignal);
-          enqueueSse(controller, { type: "final", ...clientPayload(payload) }, streamSignal);
-          closeSse(controller);
-        }, request.signal);
+        if (streaming) {
+          return createSseResponse((controller, streamSignal) => {
+            enqueueSse(controller, { type: "chunk", content: payload.content }, streamSignal);
+            enqueueSse(controller, { type: "final", ...clientPayload(payload) }, streamSignal);
+            closeSse(controller);
+          }, request.signal);
+        }
+
+        return NextResponse.json(clientPayload(payload), { headers: { "Cache-Control": "no-store" } });
       }
-
-      return NextResponse.json(clientPayload(payload), { headers: { "Cache-Control": "no-store" } });
     }
 
     if (streaming) {

@@ -91,26 +91,21 @@ type SupabaseAdminClient = Exclude<
 
 async function resolveEditRoomTarget(
   suggestion: { targetId: string | null; payload: Record<string, unknown> },
-  overridePayload: unknown,
   client: SupabaseAdminClient,
 ) {
   const originalPayload =
     suggestion.payload && typeof suggestion.payload === "object"
       ? suggestion.payload
       : {};
-  const overrideObj =
-    overridePayload && typeof overridePayload === "object"
-      ? (overridePayload as Record<string, unknown>)
-      : {};
 
   const payloadRoomId =
-    (typeof originalPayload.roomId === "string" && originalPayload.roomId.trim()) ||
-    (typeof overrideObj.roomId === "string" && overrideObj.roomId.trim()) ||
-    null;
+    typeof originalPayload.roomId === "string" && originalPayload.roomId.trim()
+      ? originalPayload.roomId.trim()
+      : null;
 
   const primaryId = payloadRoomId ?? suggestion.targetId;
   if (!primaryId) {
-    return { roomId: null, currentRoom: null };
+    return { roomId: null, currentRoom: null, payloadRoomId };
   }
 
   let { data: currentRoom } = await getRoomById({ id: primaryId, client });
@@ -124,7 +119,82 @@ async function resolveEditRoomTarget(
     }
   }
 
-  return { roomId: resolvedId, currentRoom };
+  return { roomId: resolvedId, currentRoom, payloadRoomId };
+}
+
+export type ExpectedSuggestionTarget = {
+  expectedTargetId?: string | null;
+  expectedRoomId?: string | null;
+};
+
+function readNonEmptyString(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function resolveExpectedTargetBinding(
+  overridePayload: unknown,
+  expectedTarget?: ExpectedSuggestionTarget,
+):
+  | { ok: true; expectedTargetId: string | null; expectedRoomId: string | null }
+  | { ok: false; error: string } {
+  const overrideObj =
+    overridePayload && typeof overridePayload === "object" && !Array.isArray(overridePayload)
+      ? (overridePayload as Record<string, unknown>)
+      : {};
+
+  const argTargetId = readNonEmptyString(expectedTarget?.expectedTargetId);
+  const payloadTargetId = readNonEmptyString(overrideObj.expectedTargetId);
+  if (
+    expectedTarget?.expectedTargetId !== undefined &&
+    expectedTarget?.expectedTargetId !== null &&
+    !argTargetId
+  ) {
+    return { ok: false, error: "Invalid target binding." };
+  }
+  if (
+    overrideObj.expectedTargetId !== undefined &&
+    overrideObj.expectedTargetId !== null &&
+    !payloadTargetId
+  ) {
+    return { ok: false, error: "Invalid target binding." };
+  }
+  if (argTargetId && payloadTargetId && argTargetId !== payloadTargetId) {
+    return {
+      ok: false,
+      error: "Target does not match this suggestion. Please reload and review again.",
+    };
+  }
+
+  const argRoomId = readNonEmptyString(expectedTarget?.expectedRoomId);
+  const payloadRoomId = readNonEmptyString(overrideObj.expectedRoomId);
+  if (
+    expectedTarget?.expectedRoomId !== undefined &&
+    expectedTarget?.expectedRoomId !== null &&
+    !argRoomId
+  ) {
+    return { ok: false, error: "Invalid room target binding." };
+  }
+  if (
+    overrideObj.expectedRoomId !== undefined &&
+    overrideObj.expectedRoomId !== null &&
+    !payloadRoomId
+  ) {
+    return { ok: false, error: "Invalid room target binding." };
+  }
+  if (argRoomId && payloadRoomId && argRoomId !== payloadRoomId) {
+    return {
+      ok: false,
+      error: "Target room does not match this suggestion. Please reload and review again.",
+    };
+  }
+
+  return {
+    ok: true,
+    expectedTargetId: argTargetId ?? payloadTargetId,
+    expectedRoomId: argRoomId ?? payloadRoomId,
+  };
 }
 
 async function claimPendingSuggestion(
@@ -159,13 +229,26 @@ function mapAtomicApprovalError(message?: string | null): string {
   if (message?.includes("suggestion_already_processed")) {
     return "Suggestion already processed.";
   }
+  if (message?.includes("target_facility_mismatch")) {
+    return "Target facility does not match this suggestion. Please reload and review again.";
+  }
   return message ?? GENERIC_ERROR;
 }
 
-export async function approveSuggestion(id: string, overridePayload?: unknown) {
+export async function approveSuggestion(
+  id: string,
+  overridePayload?: unknown,
+  expectedTarget?: ExpectedSuggestionTarget,
+) {
   const admin = await assertAdminAction();
   if ("error" in admin) return { error: admin.error };
   const client = admin.serviceClient;
+
+  const binding = resolveExpectedTargetBinding(overridePayload, expectedTarget);
+  if (!binding.ok) {
+    return { error: binding.error };
+  }
+  const { expectedTargetId, expectedRoomId } = binding;
 
   const { data: suggestion, error } = await getSuggestionById(id, client);
 
@@ -177,6 +260,15 @@ export async function approveSuggestion(id: string, overridePayload?: unknown) {
     return { error: "Suggestion already processed." };
   }
 
+  const originalPayloadObj =
+    suggestion.payload && typeof suggestion.payload === "object" && !Array.isArray(suggestion.payload)
+      ? (suggestion.payload as Record<string, unknown>)
+      : {};
+  const overrideObj =
+    overridePayload && typeof overridePayload === "object" && !Array.isArray(overridePayload)
+      ? (overridePayload as Record<string, unknown>)
+      : {};
+
   const payloadToUse = overridePayload ?? suggestion.payload;
   let facilityPayload: Record<string, unknown> | null = null;
   let roomPayload: Record<string, unknown> | null = null;
@@ -185,6 +277,11 @@ export async function approveSuggestion(id: string, overridePayload?: unknown) {
 
   switch (suggestion.type) {
     case "ADD_FACILITY": {
+      if (expectedTargetId !== null || expectedRoomId !== null) {
+        return {
+          error: "Target does not match this suggestion. Please reload and review again.",
+        };
+      }
       const parsed = unifiedFacilitySchema.safeParse(payloadToUse);
       if (!parsed.success) {
         return { error: "Suggestion payload is invalid." };
@@ -196,6 +293,14 @@ export async function approveSuggestion(id: string, overridePayload?: unknown) {
     case "EDIT_FACILITY": {
       if (!suggestion.targetId) {
         return { error: "Missing target facility for edit." };
+      }
+      if (expectedRoomId !== null) {
+        return { error: "Unexpected room target for facility edit." };
+      }
+      if (expectedTargetId !== null && expectedTargetId !== suggestion.targetId) {
+        return {
+          error: "Target facility does not match this suggestion. Please reload and review again.",
+        };
       }
 
       const partialSchema = baseFacilitySchema
@@ -227,12 +332,29 @@ export async function approveSuggestion(id: string, overridePayload?: unknown) {
     }
 
     case "ADD_ROOM": {
+      if (expectedRoomId !== null) {
+        return { error: "Unexpected room target for room addition." };
+      }
+      const originalFacilityId = readNonEmptyString(originalPayloadObj.facilityId);
+      const canonicalFacilityId = suggestion.targetId ?? originalFacilityId;
+      if (!canonicalFacilityId) {
+        return { error: "Missing target facility for room." };
+      }
+      if (expectedTargetId !== null && expectedTargetId !== canonicalFacilityId) {
+        return {
+          error: "Target facility does not match this suggestion. Please reload and review again.",
+        };
+      }
+      const overrideFacilityId = readNonEmptyString(overrideObj.facilityId);
+      if (overrideFacilityId !== null && overrideFacilityId !== canonicalFacilityId) {
+        return {
+          error: "Target facility does not match this suggestion. Please reload and review again.",
+        };
+      }
+
       const roomInput =
-        payloadToUse &&
-        typeof payloadToUse === "object" &&
-        !("facilityId" in payloadToUse) &&
-        suggestion.targetId
-          ? { ...(payloadToUse as Record<string, unknown>), facilityId: suggestion.targetId }
+        payloadToUse && typeof payloadToUse === "object" && !Array.isArray(payloadToUse)
+          ? { ...(payloadToUse as Record<string, unknown>), facilityId: canonicalFacilityId }
           : payloadToUse;
 
       const parsed = roomSchema.safeParse(roomInput);
@@ -250,13 +372,50 @@ export async function approveSuggestion(id: string, overridePayload?: unknown) {
         return { error: "Room payload is invalid." };
       }
 
-      const { roomId: resolvedRoomId, currentRoom } = await resolveEditRoomTarget(
-        suggestion,
-        overridePayload,
-        client,
-      );
+      const {
+        roomId: resolvedRoomId,
+        currentRoom,
+        payloadRoomId: originalPayloadRoomId,
+      } = await resolveEditRoomTarget(suggestion, client);
       if (!resolvedRoomId) {
         return { error: "Missing target room for edit." };
+      }
+
+      if (expectedRoomId !== null && expectedRoomId !== resolvedRoomId) {
+        return {
+          error: "Target room does not match this suggestion. Please reload and review again.",
+        };
+      }
+      const overrideRoomId = readNonEmptyString(overrideObj.roomId);
+      if (overrideRoomId !== null && overrideRoomId !== resolvedRoomId) {
+        return {
+          error: "Target room does not match this suggestion. Please reload and review again.",
+        };
+      }
+
+      const originalFacilityId = readNonEmptyString(originalPayloadObj.facilityId);
+      const canonicalFacilityId =
+        currentRoom?.facility_id ??
+        originalFacilityId ??
+        (originalPayloadRoomId ? suggestion.targetId : null);
+
+      if (
+        expectedTargetId !== null &&
+        canonicalFacilityId !== null &&
+        expectedTargetId !== canonicalFacilityId
+      ) {
+        return {
+          error: "Target facility does not match this suggestion. Please reload and review again.",
+        };
+      }
+      if (
+        parsed.data.facilityId !== undefined &&
+        canonicalFacilityId !== null &&
+        parsed.data.facilityId !== canonicalFacilityId
+      ) {
+        return {
+          error: "Target facility does not match this suggestion. Please reload and review again.",
+        };
       }
 
       const isClearing = parsed.data.imageUrl === null || parsed.data.imageUrl === "";
@@ -353,7 +512,7 @@ export async function rejectSuggestion(id: string, reason?: string) {
         await deleteImage(suggestedImageUrl, true);
       }
     } else if (suggestion.type === "EDIT_ROOM") {
-      const { currentRoom } = await resolveEditRoomTarget(suggestion, undefined, client);
+      const { currentRoom } = await resolveEditRoomTarget(suggestion, client);
 
       if (
         currentRoom &&

@@ -93,11 +93,22 @@ async function moderateListingResult(
   if (!listingRow) return { error: "Listing not found." };
 
   const note = String(formData.get("note") ?? "").trim() || null;
+  const rawExpectedUpdatedAt = formData.get("expectedUpdatedAt");
+  let expectedUpdatedAt: string | null = null;
+  if (typeof rawExpectedUpdatedAt === "string" && rawExpectedUpdatedAt.trim()) {
+    const trimmed = rawExpectedUpdatedAt.trim();
+    if (Number.isNaN(Date.parse(trimmed))) {
+      return { error: "Invalid listing revision timestamp." };
+    }
+    expectedUpdatedAt = trimmed;
+  }
+
   const { error } = await admin.serviceClient.rpc("moderate_boarding_house_listing", {
     p_listing_id: id,
     p_action: action,
     p_actor_id: admin.user.id,
     p_note: note,
+    p_expected_updated_at: expectedUpdatedAt,
   });
 
   if (error) return { error: error.message };

@@ -65,7 +65,18 @@ export default async function SuggestionDetailPage(props: { params: Promise<{ id
 
   if (isRoomSuggestion) {
     const parsedPayload = roomSchema.partial().safeParse(suggestion.payload);
-    const payload = parsedPayload.success ? parsedPayload.data : {};
+    const expectedTargetId = targetFacility?.id ?? resolvedFacilityId ?? null;
+    const expectedRoomId =
+      suggestion.type === "EDIT_ROOM"
+        ? (currentRoom?.id ?? payloadRoomId ?? suggestion.targetId ?? null)
+        : null;
+    const payload = {
+      ...(parsedPayload.success ? parsedPayload.data : {}),
+      ...(expectedTargetId
+        ? { facilityId: expectedTargetId, expectedTargetId }
+        : {}),
+      ...(expectedRoomId ? { roomId: expectedRoomId, expectedRoomId } : {}),
+    };
 
     return (
       <div className="space-y-6">
@@ -92,7 +103,14 @@ export default async function SuggestionDetailPage(props: { params: Promise<{ id
   if (isFacilitySuggestion) {
     const partialSchema = baseFacilitySchema.extend({ hasRooms: z.boolean().optional() }).partial();
     const parsedPayload = partialSchema.safeParse(suggestion.payload);
-    const payload = parsedPayload.success ? parsedPayload.data : {};
+    const expectedTargetId =
+      suggestion.type === "EDIT_FACILITY"
+        ? (currentFacility?.id ?? suggestion.targetId ?? null)
+        : null;
+    const payload = {
+      ...(parsedPayload.success ? parsedPayload.data : {}),
+      ...(expectedTargetId ? { expectedTargetId } : {}),
+    };
 
     return (
       <div className="space-y-6">

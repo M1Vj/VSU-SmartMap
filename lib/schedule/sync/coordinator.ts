@@ -191,10 +191,15 @@ export class ScheduleSyncCoordinator {
   private async run(scope: ScheduleScope, runToken: number): Promise<SyncRunResult> {
     const cancelled = () => this.cancellation.signal.aborted;
     try {
-      const pending = [...await this.options.store.listOutbox(scope)].sort(
-        (a, b) => (a.sequence ?? Number.MAX_SAFE_INTEGER) -
-          (b.sequence ?? Number.MAX_SAFE_INTEGER),
-      );
+      const pending = [...await this.options.store.listOutbox(scope)].sort((a, b) => {
+        const opRankA = a.operation === "delete" ? 0 : 1;
+        const opRankB = b.operation === "delete" ? 0 : 1;
+        if (opRankA !== opRankB) return opRankA - opRankB;
+        return (
+          (a.sequence ?? Number.MAX_SAFE_INTEGER) -
+          (b.sequence ?? Number.MAX_SAFE_INTEGER)
+        );
+      });
       if (cancelled()) return { kind: "scope-changed", scope };
       for (const mutation of pending) {
         let result: CloudMutationResult;

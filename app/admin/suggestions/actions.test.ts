@@ -455,3 +455,101 @@ test("rejectSuggestion cleans up new uploaded image for EDIT_ROOM but preserves 
   assert.deepEqual(res2, { data: true });
   assert.equal(deletedImages.length, 0);
 });
+
+test("approveSuggestion rejects mismatched expectedTargetId or expectedRoomId before invoking RPC", async () => {
+  const { approveSuggestion } = await actions;
+  const OTHER_FACILITY_ID = "99999999-9999-4999-8999-999999999999";
+  const OTHER_ROOM_ID = "88888888-8888-4888-8888-888888888888";
+
+  // 1. EDIT_FACILITY: expectedTargetId mismatch via overridePayload or 3rd arg
+  facilitiesById.set(FACILITY_ID, makeFacility());
+  suggestionStore.set(SUGGESTION_ID, {
+    id: SUGGESTION_ID,
+    type: "EDIT_FACILITY",
+    status: "PENDING",
+    targetId: FACILITY_ID,
+    payload: { name: "Updated ICT" },
+    adminNote: null,
+    createdAt: "2026-01-01T00:00:00Z",
+    updatedAt: "2026-01-01T00:00:00Z",
+  });
+  const mismatchFacility = await approveSuggestion(
+    SUGGESTION_ID,
+    { name: "Updated ICT", expectedTargetId: OTHER_FACILITY_ID },
+  );
+  assert.match(mismatchFacility.error ?? "", /does not match/i);
+  assert.equal(rpcCalls.length, 0);
+
+  const matchingFacility = await approveSuggestion(
+    SUGGESTION_ID,
+    { name: "Updated ICT", expectedTargetId: FACILITY_ID },
+  );
+  assert.deepEqual(matchingFacility, { data: true });
+  assert.equal(rpcCalls.length, 1);
+
+  // 2. ADD_ROOM: spoofed facilityId or mismatched expectedTargetId rejected
+  rpcCalls = [];
+  const addRoomId = "55555555-5555-4555-8555-555555555555";
+  suggestionStore.set(addRoomId, {
+    id: addRoomId,
+    type: "ADD_ROOM",
+    status: "PENDING",
+    targetId: FACILITY_ID,
+    payload: { roomCode: "ICT 401", facilityId: FACILITY_ID },
+    adminNote: null,
+    createdAt: "2026-01-01T00:00:00Z",
+    updatedAt: "2026-01-01T00:00:00Z",
+  });
+  const spoofedAddRoom = await approveSuggestion(addRoomId, {
+    roomCode: "ICT 401",
+    facilityId: OTHER_FACILITY_ID,
+  });
+  assert.match(spoofedAddRoom.error ?? "", /does not match/i);
+  assert.equal(rpcCalls.length, 0);
+
+  const mismatchAddRoomTarget = await approveSuggestion(
+    addRoomId,
+    { roomCode: "ICT 401" },
+    { expectedTargetId: OTHER_FACILITY_ID },
+  );
+  assert.match(mismatchAddRoomTarget.error ?? "", /does not match/i);
+  assert.equal(rpcCalls.length, 0);
+
+  // 3. EDIT_ROOM: mismatched expectedRoomId or spoofed override roomId rejected
+  const editRoomId = "66666666-6666-4666-8666-666666666666";
+  roomsById.set(ROOM_ID, makeRoomRow({ image_url: null }));
+  suggestionStore.set(editRoomId, {
+    id: editRoomId,
+    type: "EDIT_ROOM",
+    status: "PENDING",
+    targetId: FACILITY_ID,
+    payload: { roomId: ROOM_ID, facilityId: FACILITY_ID, roomCode: "ICT 101" },
+    adminNote: null,
+    createdAt: "2026-01-01T00:00:00Z",
+    updatedAt: "2026-01-01T00:00:00Z",
+  });
+  const mismatchRoom = await approveSuggestion(editRoomId, {
+    roomCode: "ICT 101",
+    expectedRoomId: OTHER_ROOM_ID,
+    expectedTargetId: FACILITY_ID,
+  });
+  assert.match(mismatchRoom.error ?? "", /does not match/i);
+  assert.equal(rpcCalls.length, 0);
+
+  const mismatchRoomFacility = await approveSuggestion(editRoomId, {
+    roomCode: "ICT 101",
+    expectedRoomId: ROOM_ID,
+    expectedTargetId: OTHER_FACILITY_ID,
+  });
+  assert.match(mismatchRoomFacility.error ?? "", /does not match/i);
+  assert.equal(rpcCalls.length, 0);
+
+  const matchingRoom = await approveSuggestion(editRoomId, {
+    roomCode: "ICT 101",
+    expectedRoomId: ROOM_ID,
+    expectedTargetId: FACILITY_ID,
+  });
+  assert.deepEqual(matchingRoom, { data: true });
+  assert.equal(rpcCalls.length, 1);
+  assert.equal(rpcCalls[0]?.args.p_target_room_id, ROOM_ID);
+});

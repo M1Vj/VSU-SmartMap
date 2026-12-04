@@ -37,8 +37,25 @@ ALTER TABLE public.bug_reports
   );
 
 -- ============================================================================
--- 2. Harden owner application approval: require durable identity & authority docs
+-- 2. Harden owner application approval: require server-confirmed identity & authority docs
 -- ============================================================================
+
+ALTER TABLE public.owner_verification_documents
+  ADD COLUMN IF NOT EXISTS uploaded_at TIMESTAMPTZ;
+
+-- Verification document registration and Storage uploads must go strictly
+-- through server-side service_role actions so uploaded_at is server-confirmed.
+DROP POLICY IF EXISTS "Users can create their own verification document rows"
+  ON public.owner_verification_documents;
+DROP POLICY IF EXISTS "Admins can manage verification document rows"
+  ON public.owner_verification_documents;
+
+REVOKE INSERT, UPDATE, DELETE
+  ON TABLE public.owner_verification_documents
+  FROM anon, authenticated;
+
+DROP POLICY IF EXISTS "Owners can upload private verification documents"
+  ON storage.objects;
 
 CREATE OR REPLACE FUNCTION public.approve_owner_application(
   p_application_id UUID,
@@ -80,6 +97,7 @@ BEGIN
       AND doc.storage_bucket = 'boarding-house-verification'
       AND doc.storage_path IS NOT NULL
       AND pg_catalog.btrim(doc.storage_path) <> ''
+      AND doc.uploaded_at IS NOT NULL
       AND doc.deletion_started_at IS NULL
       AND (doc.delete_after IS NULL OR doc.delete_after > pg_catalog.now())
       AND doc.storage_path ~* (
@@ -97,6 +115,7 @@ BEGIN
       AND doc.storage_bucket = 'boarding-house-verification'
       AND doc.storage_path IS NOT NULL
       AND pg_catalog.btrim(doc.storage_path) <> ''
+      AND doc.uploaded_at IS NOT NULL
       AND doc.deletion_started_at IS NULL
       AND (doc.delete_after IS NULL OR doc.delete_after > pg_catalog.now())
       AND doc.storage_path ~* (
@@ -207,6 +226,16 @@ REVOKE INSERT, UPDATE, DELETE
            public.boarding_house_offerings,
            public.boarding_house_photos
   FROM anon, authenticated;
+
+-- Extend owner photo write restrictions to Storage so all listing and room
+-- photo writes/deletes flow strictly through server-side service_role actions
+-- and the atomic listing update RPC.
+DROP POLICY IF EXISTS "Owners can upload boarding house listing photos"
+  ON storage.objects;
+DROP POLICY IF EXISTS "Owners can manage their boarding house listing photos"
+  ON storage.objects;
+DROP POLICY IF EXISTS "Owners can delete their boarding house listing photos"
+  ON storage.objects;
 
 CREATE OR REPLACE FUNCTION public.update_owner_listing_atomic(
   p_listing_id UUID,
@@ -681,9 +710,16 @@ BEGIN
       RAISE EXCEPTION 'invalid_room_payload' USING ERRCODE = '22023';
     END IF;
 
+    IF v_suggestion.target_id IS NOT NULL
+       AND NULLIF(p_room_payload->>'facility_id', '')::UUID IS NOT NULL
+       AND NULLIF(p_room_payload->>'facility_id', '')::UUID <> v_suggestion.target_id
+    THEN
+      RAISE EXCEPTION 'target_facility_mismatch' USING ERRCODE = '22023';
+    END IF;
+
     v_facility_id := COALESCE(
-      NULLIF(p_room_payload->>'facility_id', '')::UUID,
-      v_suggestion.target_id
+      v_suggestion.target_id,
+      NULLIF(p_room_payload->>'facility_id', '')::UUID
     );
     IF v_facility_id IS NULL THEN
       RAISE EXCEPTION 'missing_target_facility' USING ERRCODE = '22023';
@@ -850,4 +886,93 @@ $$;
 REVOKE ALL ON FUNCTION public.cleanup_security_rate_limit_buckets(INTERVAL, INTEGER)
   FROM PUBLIC, anon, authenticated, service_role;
 GRANT EXECUTE ON FUNCTION public.cleanup_security_rate_limit_buckets(INTERVAL, INTEGER)
+  TO service_role;
+
+-- ============================================================================
+-- 6. Revision-bound boarding-house listing moderation
+-- ============================================================================
+
+DROP FUNCTION IF EXISTS public.moderate_boarding_house_listing(UUID, TEXT, UUID, TEXT);
+
+CREATE OR REPLACE FUNCTION public.moderate_boarding_house_listing(
+  p_listing_id UUID,
+  p_action TEXT,
+  p_actor_id UUID,
+  p_note TEXT DEFAULT NULL,
+  p_expected_updated_at TIMESTAMPTZ DEFAULT NULL
+)
+RETURNS VOID
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $$
+DECLARE
+  listing public.boarding_house_listings%ROWTYPE;
+BEGIN
+  IF p_listing_id IS NULL OR p_action IS NULL OR p_actor_id IS NULL THEN
+    RAISE EXCEPTION 'Invalid moderation parameters' USING ERRCODE = '22023';
+  END IF;
+
+  SELECT * INTO listing
+  FROM public.boarding_house_listings
+  WHERE id = p_listing_id
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Listing not found';
+  END IF;
+
+  IF p_expected_updated_at IS NOT NULL
+     AND listing.updated_at <> p_expected_updated_at
+  THEN
+    RAISE EXCEPTION 'Listing changed while review was open; reload and review again.'
+      USING ERRCODE = '40001';
+  END IF;
+
+  IF p_action = 'publish' THEN
+    IF listing.status NOT IN (
+      'pending_review'::public.boarding_house_status,
+      'unpublished'::public.boarding_house_status,
+      'suspended'::public.boarding_house_status,
+      'draft'::public.boarding_house_status
+    ) THEN
+      RAISE EXCEPTION 'Cannot publish a listing in status %', listing.status;
+    END IF;
+    UPDATE public.boarding_house_listings
+      SET status = 'published'::public.boarding_house_status,
+          verification_status = 'verified'::public.boarding_house_verification_status,
+          published_at = pg_catalog.now(),
+          suspended_at = NULL,
+          rejected_at = NULL,
+          moderation_note = NULL
+      WHERE id = p_listing_id;
+  ELSIF p_action = 'reject' THEN
+    UPDATE public.boarding_house_listings
+      SET status = 'rejected'::public.boarding_house_status,
+          rejected_at = pg_catalog.now(),
+          moderation_note = p_note
+      WHERE id = p_listing_id;
+  ELSIF p_action = 'unpublish' THEN
+    UPDATE public.boarding_house_listings
+      SET status = 'unpublished'::public.boarding_house_status,
+          moderation_note = p_note
+      WHERE id = p_listing_id;
+  ELSIF p_action = 'suspend' THEN
+    UPDATE public.boarding_house_listings
+      SET status = 'suspended'::public.boarding_house_status,
+          suspended_at = pg_catalog.now(),
+          moderation_note = p_note
+      WHERE id = p_listing_id;
+  ELSE
+    RAISE EXCEPTION 'Unknown moderation action %', p_action;
+  END IF;
+
+  INSERT INTO public.boarding_house_moderation_events (listing_id, actor_id, event_type, note)
+  VALUES (p_listing_id, p_actor_id, 'listing_' || p_action, p_note);
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.moderate_boarding_house_listing(UUID, TEXT, UUID, TEXT, TIMESTAMPTZ)
+  FROM PUBLIC, anon, authenticated, service_role;
+GRANT EXECUTE ON FUNCTION public.moderate_boarding_house_listing(UUID, TEXT, UUID, TEXT, TIMESTAMPTZ)
   TO service_role;

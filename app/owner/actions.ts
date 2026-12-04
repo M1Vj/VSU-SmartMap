@@ -224,6 +224,9 @@ export async function submitOwnerApplication(formData: FormData): Promise<Action
     document: inspectedIdentity,
   });
   if ("error" in uploadResult) {
+    if (uploadResult.uploadedStoragePath) {
+      uploadedPaths.push(uploadResult.uploadedStoragePath);
+    }
     await rollbackApplication();
     return { error: uploadResult.error };
   }
@@ -236,6 +239,9 @@ export async function submitOwnerApplication(formData: FormData): Promise<Action
     document: inspectedAuthority,
   });
   if ("error" in authorityUploadResult) {
+    if (authorityUploadResult.uploadedStoragePath) {
+      uploadedPaths.push(authorityUploadResult.uploadedStoragePath);
+    }
     await rollbackApplication();
     return { error: authorityUploadResult.error };
   }
@@ -418,6 +424,7 @@ export async function updateOfferingSlots(
   listingId: string,
   offeringId: string,
   nextSlots: number,
+  expectedUpdatedAt?: string,
 ): Promise<ActionResult> {
   const owner = await assertOwnerAction();
   if ("error" in owner) return { error: owner.error };
@@ -437,45 +444,68 @@ export async function updateOfferingSlots(
     };
   }
 
-  const { data: offering, error: offeringError } = await serviceClient
+  const revisionUpdatedAt = expectedUpdatedAt?.trim() || ownership.listing.updated_at;
+  if (expectedUpdatedAt && ownership.listing.updated_at !== revisionUpdatedAt) {
+    return {
+      error: "This listing was updated elsewhere. Please refresh and try again.",
+    };
+  }
+
+  const { data: offeringRows, error: offeringsError } = await serviceClient
     .from("boarding_house_offerings")
-    .select("id, listing_id")
-    .eq("id", offeringId)
-    .eq("listing_id", ownership.listing.id)
-    .maybeSingle();
-  if (offeringError || !offering) {
-    if (offeringError) console.error("updateOfferingSlots lookup failed", offeringError);
+    .select("id, listing_id, available_slots")
+    .eq("listing_id", ownership.listing.id);
+  if (offeringsError) {
+    console.error("updateOfferingSlots lookup failed", offeringsError);
+    return { error: GENERIC_SAVE_ERROR };
+  }
+
+  const rows = (offeringRows ?? []) as Array<{
+    id: string;
+    listing_id?: string;
+    available_slots?: number | null;
+  }>;
+  const offering = rows.find((row) => row.id === offeringId);
+  if (!offering) {
     return { error: "Room offering was not found." };
   }
 
-  const { error: updateError } = await serviceClient
-    .from("boarding_house_offerings")
-    .update({ available_slots: nextSlots })
-    .eq("id", offering.id);
-  if (updateError) {
-    console.error("updateOfferingSlots update failed", updateError);
-    return { error: GENERIC_SAVE_ERROR };
-  }
-
-  const { data: rows, error: sumError } = await serviceClient
-    .from("boarding_house_offerings")
-    .select("available_slots")
-    .eq("listing_id", ownership.listing.id);
-  if (sumError) {
-    console.error("updateOfferingSlots sum failed", sumError);
-    return { error: GENERIC_SAVE_ERROR };
-  }
-  const totalSlots = (rows ?? []).reduce(
-    (sum, row) => sum + (row.available_slots ?? 0),
+  const totalSlots = rows.reduce(
+    (sum, row) => sum + (row.id === offering.id ? nextSlots : (row.available_slots ?? 0)),
     0,
   );
 
-  const { error: listingError } = await serviceClient
+  // Enforce parent listing ownership, non-suspended status, and optimistic
+  // concurrency on updated_at before mutating the child offering row.
+  const { data: updatedListing, error: listingError } = await serviceClient
     .from("boarding_house_listings")
     .update({ available_slots: totalSlots })
-    .eq("id", ownership.listing.id);
+    .eq("id", ownership.listing.id)
+    .eq("owner_id", ownership.listing.owner_id)
+    .neq("status", "suspended")
+    .eq("updated_at", revisionUpdatedAt)
+    .select("id")
+    .maybeSingle();
   if (listingError) {
     console.error("updateOfferingSlots listing sync failed", listingError);
+    return { error: GENERIC_SAVE_ERROR };
+  }
+  if (!updatedListing) {
+    return {
+      error:
+        "This listing was updated or suspended while saving availability. Please refresh and try again.",
+    };
+  }
+
+  const { data: updatedOffering, error: updateError } = await serviceClient
+    .from("boarding_house_offerings")
+    .update({ available_slots: nextSlots })
+    .eq("id", offering.id)
+    .eq("listing_id", ownership.listing.id)
+    .select("id")
+    .maybeSingle();
+  if (updateError || !updatedOffering) {
+    if (updateError) console.error("updateOfferingSlots update failed", updateError);
     return { error: GENERIC_SAVE_ERROR };
   }
 
@@ -623,14 +653,78 @@ export async function updateOwnerListing(
     ...offeringBuild.uploadedPaths,
     ...photoPlan.uploadedPaths,
   ];
-  const cleanupAllUploadedPaths = async () => {
-    if (allUploadedPaths.length > 0) {
+  // Reconcile against live DB state before deleting uploaded objects on RPC
+  // failure or uncertain network errors so committed objects are never deleted.
+  const cleanupUnreferencedUploadedPaths = async () => {
+    if (allUploadedPaths.length === 0) return;
+
+    try {
+      const [listingReadback, photosReadback, offeringsReadback] = await Promise.all([
+        serviceClient
+          .from("boarding_house_listings")
+          .select("thumbnail_url")
+          .eq("id", current.id)
+          .maybeSingle(),
+        serviceClient
+          .from("boarding_house_photos")
+          .select("storage_path")
+          .eq("listing_id", current.id),
+        serviceClient
+          .from("boarding_house_offerings")
+          .select("image_path")
+          .eq("listing_id", current.id),
+      ]);
+
+      if (listingReadback.error || photosReadback.error || offeringsReadback.error) {
+        console.error(
+          "updateOwnerListing rollback readback failed; skipping storage cleanup",
+          {
+            listingError: listingReadback.error,
+            photosError: photosReadback.error,
+            offeringsError: offeringsReadback.error,
+          },
+        );
+        return;
+      }
+
+      const referencedPaths = new Set<string>();
+      const thumbnailUrl = (
+        listingReadback.data as { thumbnail_url?: string | null } | null
+      )?.thumbnail_url;
+      if (typeof thumbnailUrl === "string" && thumbnailUrl.length > 0) {
+        referencedPaths.add(thumbnailUrl);
+      }
+      for (const row of (photosReadback.data ?? []) as Array<{
+        storage_path?: string | null;
+      }>) {
+        if (typeof row.storage_path === "string" && row.storage_path.length > 0) {
+          referencedPaths.add(row.storage_path);
+        }
+      }
+      for (const row of (offeringsReadback.data ?? []) as Array<{
+        image_path?: string | null;
+      }>) {
+        if (typeof row.image_path === "string" && row.image_path.length > 0) {
+          referencedPaths.add(row.image_path);
+        }
+      }
+
+      const unreferencedPaths = allUploadedPaths.filter(
+        (path) => !referencedPaths.has(path),
+      );
+      if (unreferencedPaths.length === 0) return;
+
       const { error: cleanupError } = await serviceClient.storage
         .from(PHOTO_BUCKET)
-        .remove(allUploadedPaths);
+        .remove(unreferencedPaths);
       if (cleanupError) {
         console.error("updateOwnerListing upload rollback failed", cleanupError);
       }
+    } catch (readbackError) {
+      console.error(
+        "updateOwnerListing rollback readback threw; skipping storage cleanup",
+        readbackError,
+      );
     }
   };
 
@@ -701,9 +795,9 @@ export async function updateOwnerListing(
     ? "owner_resubmitted_for_review"
     : "owner_edited";
 
-  const { error: rpcError } = await serviceClient.rpc(
-    "update_owner_listing_atomic",
-    {
+  let rpcError: { message?: string } | null = null;
+  try {
+    const rpcResult = await serviceClient.rpc("update_owner_listing_atomic", {
       p_listing_id: current.id,
       p_owner_id: current.owner_id,
       p_actor_id: owner.user.id,
@@ -714,12 +808,17 @@ export async function updateOwnerListing(
       p_offerings: offeringBuild.rows,
       p_photos: photosPayload,
       p_moderation_event_type: moderationEventType,
-    },
-  );
+    });
+    rpcError = rpcResult.error;
+  } catch (thrownError) {
+    console.error("updateOwnerListing atomic RPC threw", thrownError);
+    await cleanupUnreferencedUploadedPaths();
+    return { error: GENERIC_SAVE_ERROR };
+  }
 
   if (rpcError) {
     console.error("updateOwnerListing atomic RPC failed", rpcError);
-    await cleanupAllUploadedPaths();
+    await cleanupUnreferencedUploadedPaths();
     if (rpcError.message?.includes("listing_suspended")) {
       return {
         error:
@@ -804,7 +903,7 @@ async function uploadVerificationDocument({
   userId: string;
   label: VerificationDocumentLabel;
   document: ValidatedDocument;
-}): Promise<{ storagePath: string } | { error: string }> {
+}): Promise<{ storagePath: string } | { error: string; uploadedStoragePath?: string }> {
   const serviceClient = getSupabaseServiceRoleClient();
   const documentId = randomUUID();
   const now = Date.now();
@@ -830,6 +929,7 @@ async function uploadVerificationDocument({
       original_filename: document.originalFilename,
       mime_type: document.contentType,
       size_bytes: document.bytes.byteLength,
+      uploaded_at: null,
       delete_after: new Date(now + 90 * 24 * 60 * 60 * 1000).toISOString(),
     });
 
@@ -855,6 +955,19 @@ async function uploadVerificationDocument({
       console.error("uploadVerificationDocument retention expedite failed");
     }
     return { error: "Could not upload your documents. Please try again." };
+  }
+
+  const { error: confirmError } = await serviceClient
+    .from("owner_verification_documents")
+    .update({ uploaded_at: new Date().toISOString() })
+    .eq("id", documentId);
+
+  if (confirmError) {
+    console.error("uploadVerificationDocument confirmation update failed");
+    return {
+      error: "Could not confirm your uploaded documents. Please try again.",
+      uploadedStoragePath: storagePath,
+    };
   }
   return { storagePath };
 }

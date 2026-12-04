@@ -6,7 +6,11 @@ import type { StoredScheduleConflict } from "@/lib/schedule/local-types";
 import { GUEST_SCHEDULE_SCOPE, type ScheduleScope } from "@/lib/schedule/scope";
 import { SupabaseScheduleGateway } from "@/lib/schedule/sync/cloud-gateway";
 import { ScheduleSyncCoordinator, type SyncRunResult } from "@/lib/schedule/sync/coordinator";
-import { createDexieScheduleSyncLocalStore, resolveDexieScheduleReview } from "@/lib/schedule/sync/dexie-sync-store";
+import {
+  createDexieScheduleSyncLocalStore,
+  getLocalConflictFingerprint,
+  resolveDexieScheduleReview,
+} from "@/lib/schedule/sync/dexie-sync-store";
 import { createScheduleSyncRuntimeController, type ScheduleSyncRuntimeController } from "@/lib/schedule/sync/runtime-controller";
 import {
   initialScheduleSyncState,
@@ -20,7 +24,7 @@ const GENERIC_SYNC_SETUP_ERROR =
 const GENERIC_REVIEW_ERROR =
   "This schedule review could not be completed. Try again.";
 const STALE_REVIEW_NOTICE =
-  "This schedule conflict was updated by a newer cloud sync. Review the updated version before choosing.";
+  "This schedule conflict was updated by a newer cloud sync or local edit. Review the updated version before choosing.";
 const QUOTA_EXCEEDED_SYNC_ERROR =
   "Cloud schedule course limit reached. Your local changes were kept — remove a course and select Sync now to retry.";
 
@@ -330,9 +334,15 @@ export function useScheduleSync(input: {
   const resolveReview = useCallback(async (
     choice: "local" | "remote" | "discard-quarantine",
     expectedServerRevision?: number,
+    expectedLocalFingerprint?: string,
   ): Promise<"resolved" | "stale-review" | "error" | "skipped"> => {
     if (!review || review.scope !== input.scope) return "skipped";
     const targetRevision = expectedServerRevision ?? review.serverRevision;
+    const targetLocalFingerprint =
+      expectedLocalFingerprint ??
+      (review.reviewKind === "quarantine"
+        ? undefined
+        : getLocalConflictFingerprint(review));
     const generation = reviewGeneration.current;
     const scope = input.scope;
     if (
@@ -348,6 +358,7 @@ export function useScheduleSync(input: {
         review.key,
         choice,
         targetRevision,
+        targetLocalFingerprint,
       );
       if (
         generationRef.current !== generation ||

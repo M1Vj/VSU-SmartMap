@@ -3,6 +3,7 @@
 import { ConfirmDialog } from "@/components/admin/confirm-dialog";
 import type { StoredScheduleConflict } from "@/lib/schedule/local-types";
 import type { ScheduleScope } from "@/lib/schedule/scope";
+import { getLocalConflictFingerprint } from "@/lib/schedule/sync/dexie-sync-store";
 import type { ReconciliationCandidate } from "@/lib/schedule/sync/types";
 import { ScheduleConflictDialog } from "./schedule-conflict-dialog";
 
@@ -19,6 +20,7 @@ export function ScheduleOngoingReviewDialog({
   onResolve: (
     choice: "local" | "remote" | "discard-quarantine",
     expectedServerRevision: number,
+    expectedLocalFingerprint?: string,
   ) => void;
   onCancel: () => void;
 }) {
@@ -76,6 +78,7 @@ export function ScheduleOngoingReviewDialog({
         onResolve(
           resolution.source === "cloud" ? "remote" : "local",
           review.serverRevision,
+          getLocalConflictFingerprint(review),
         );
       }}
     />

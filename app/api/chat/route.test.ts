@@ -699,6 +699,90 @@ test("cache hit honors stored followUps when present and derives fallback chips 
   assert.equal(storedBody.followUp, "Custom stored follow-up?");
 });
 
+for (const streaming of [false, true]) {
+  test(`missing cached event ID triggers a cache miss and fresh live generation (${streaming ? "SSE" : "JSON"})`, async () => {
+    // Cached answer references ev-expired-1, which no longer exists in mockEventsData
+    mockEventsData = [];
+    generatedContent = "Fresh live answer without the disappeared event.";
+    mockCacheHit = {
+      questionHash: "question-hash",
+      question: "What campus events are coming up?",
+      content: "Stale cached answer referencing the deleted event.",
+      events: [
+        {
+          eventId: "ev-expired-1",
+          title: "Cancelled Assembly",
+          startTime: "2026-12-06T01:00:00.000Z",
+          endTime: "2026-12-06T03:00:00.000Z",
+          locationText: "VSU Gymnasium",
+          category: "academic",
+        },
+      ],
+      model: "gemini-2.5-flash",
+    };
+
+    const { POST } = await routeModule;
+    const response = await POST(request("What campus events are coming up?", streaming));
+    assert.equal(response.status, 200);
+
+    let content: string;
+    if (streaming) {
+      const text = await response.text();
+      const finalLine = text.split("\n").find((line) => line.startsWith('data: {"type":"final"'));
+      assert.ok(finalLine, text);
+      content = JSON.parse(finalLine.slice(6)).content;
+    } else {
+      content = (await response.json()).content;
+    }
+    assert.equal(content, "Fresh live answer without the disappeared event.");
+    assert.equal(executeCalls, 1);
+    assert.equal(finalizations.length, 1);
+    assert.equal(finalizations[0]?.outcome, "live");
+    assert.equal(finalizations[0]?.cacheState, "miss");
+    assert.equal(cacheWrites.length, 1);
+  });
+}
+
+test("missing cached facility or boarding house ID triggers a cache miss and fresh live generation", async () => {
+  const { POST } = await routeModule;
+
+  // Missing facility ID
+  fallbackFacilities = [];
+  generatedContent = "Fresh facility answer.";
+  mockCacheHit = {
+    questionHash: "question-hash",
+    question: "Where is the Registrar?",
+    content: "Stale cached facility answer.",
+    facilities: [{ facilityId: registrar.id, name: registrar.name }],
+    model: "gemini-2.5-flash",
+  };
+  const facilityRes = await POST(request("Where is the Registrar?", false));
+  const facilityBody = await facilityRes.json();
+  assert.equal(facilityBody.content, "Fresh facility answer.");
+  assert.equal(executeCalls, 1);
+  assert.equal(finalizations[0]?.outcome, "live");
+  assert.equal(finalizations[0]?.cacheState, "miss");
+
+  // Missing boarding house ID
+  executeCalls = 0;
+  finalizations = [];
+  mockBoardingData = [];
+  generatedContent = "Fresh boarding house answer.";
+  mockCacheHit = {
+    questionHash: "question-hash",
+    question: "Boarding houses near gate?",
+    content: "Stale cached boarding house answer.",
+    boardingHouses: [{ listingId: "bh-deleted-1", name: "Closed Dorm" }],
+    model: "gemini-2.5-flash",
+  };
+  const boardingRes = await POST(request("Boarding houses near gate?", false));
+  const boardingBody = await boardingRes.json();
+  assert.equal(boardingBody.content, "Fresh boarding house answer.");
+  assert.equal(executeCalls, 1);
+  assert.equal(finalizations[0]?.outcome, "live");
+  assert.equal(finalizations[0]?.cacheState, "miss");
+});
+
 test("cancelling SSE response body aborts generation signal, skips cache, and records request_aborted", async () => {
   let resolveStarted!: () => void;
   const started = new Promise<void>((resolve) => {

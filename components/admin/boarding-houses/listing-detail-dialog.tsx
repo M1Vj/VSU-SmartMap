@@ -299,19 +299,21 @@ export function ListingDetailDialog({
 }
 
 export function ListingModerationActions({ listing }: { listing: AdminListing }) {
-  const { id, status } = listing;
+  const { id, status, updatedAt } = listing;
 
   if (status === "pending_review") {
     return (
       <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
         <form action={publishBoardingHouseListing}>
           <input type="hidden" name="id" value={id} />
+          <input type="hidden" name="expectedUpdatedAt" value={updatedAt} />
           <Button size="sm" className="w-full rounded-full sm:w-auto">
             Publish
           </Button>
         </form>
         <form action={rejectBoardingHouseListing} className="flex flex-1 gap-2">
           <input type="hidden" name="id" value={id} />
+          <input type="hidden" name="expectedUpdatedAt" value={updatedAt} />
           <Input name="note" placeholder="Reason for rejection" className="h-9" />
           <Button size="sm" variant="outline" className="rounded-full">
             Reject
@@ -326,12 +328,14 @@ export function ListingModerationActions({ listing }: { listing: AdminListing })
       <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
         <form action={unpublishBoardingHouseListing}>
           <input type="hidden" name="id" value={id} />
+          <input type="hidden" name="expectedUpdatedAt" value={updatedAt} />
           <Button size="sm" variant="outline" className="w-full rounded-full sm:w-auto">
             Unpublish
           </Button>
         </form>
         <form action={suspendBoardingHouseListing} className="flex flex-1 gap-2">
           <input type="hidden" name="id" value={id} />
+          <input type="hidden" name="expectedUpdatedAt" value={updatedAt} />
           <Input name="note" placeholder="Reason for suspension" className="h-9" />
           <Button size="sm" variant="destructive" className="rounded-full">
             Suspend
@@ -345,6 +349,7 @@ export function ListingModerationActions({ listing }: { listing: AdminListing })
     return (
       <form action={publishBoardingHouseListing}>
         <input type="hidden" name="id" value={id} />
+        <input type="hidden" name="expectedUpdatedAt" value={updatedAt} />
         <Button size="sm" className="rounded-full">
           Publish
         </Button>
@@ -361,6 +366,7 @@ export function ListingModerationActions({ listing }: { listing: AdminListing })
       <div className="flex flex-col gap-1.5">
         <form action={unpublishBoardingHouseListing}>
           <input type="hidden" name="id" value={id} />
+          <input type="hidden" name="expectedUpdatedAt" value={updatedAt} />
           <Button size="sm" variant="outline" className="rounded-full">
             Reconsider (move to unpublished)
           </Button>

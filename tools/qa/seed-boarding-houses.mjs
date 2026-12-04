@@ -138,6 +138,7 @@ async function main() {
     .single();
   if (appErr) throw appErr;
   const seedDocTimestamp = Date.now();
+  const seedUploadedAt = new Date(seedDocTimestamp).toISOString();
   const seedDeleteAfter = new Date(seedDocTimestamp + 90 * 24 * 60 * 60 * 1000).toISOString();
   const { error: docsErr } = await sb.from("owner_verification_documents").insert([
     {
@@ -148,6 +149,7 @@ async function main() {
       original_filename: "seed-id.webp",
       mime_type: "image/webp",
       size_bytes: 1024,
+      uploaded_at: seedUploadedAt,
       delete_after: seedDeleteAfter,
     },
     {
@@ -158,6 +160,7 @@ async function main() {
       original_filename: "seed-authority.pdf",
       mime_type: "application/pdf",
       size_bytes: 2048,
+      uploaded_at: seedUploadedAt,
       delete_after: seedDeleteAfter,
     },
   ]);
