@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useReducer, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useReducer, useRef, useState } from "react";
 import { db } from "@/lib/db";
 import type { StoredScheduleConflict } from "@/lib/schedule/local-types";
 import { GUEST_SCHEDULE_SCOPE, type ScheduleScope } from "@/lib/schedule/scope";
@@ -39,11 +39,13 @@ export function useScheduleSync(input: {
   const generationRef = useRef(0);
   const reviewGeneration = useRef(0);
   const scopeRef = useRef(input.scope);
-  scopeRef.current = input.scope;
   const stateRef = useRef(state);
-  stateRef.current = state;
   const quarantinedRef = useRef(quarantined);
-  quarantinedRef.current = quarantined;
+  useLayoutEffect(() => {
+    scopeRef.current = input.scope;
+    stateRef.current = state;
+    quarantinedRef.current = quarantined;
+  }, [input.scope, quarantined, state]);
 
   useEffect(() => {
     runtime.current?.dispose();
