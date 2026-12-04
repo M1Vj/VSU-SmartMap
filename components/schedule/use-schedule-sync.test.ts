@@ -9,16 +9,18 @@ const B = "user:fixture-b" as const;
 const need: Array<(rows: StoredScheduleConflict[])=>void> = [];
 let fallbackTest = false;
 let failReads = false;
+let failedPendingReads = 0;
+let failedConflictReads = 0;
 const fixture: StoredScheduleConflict = {key:"fixture", scope:A, courseId:"c", serverRevision:1};
 mock.module("@/lib/db", {namedExports: {db: {
   schedule_sync_state: {get: async () => undefined},
   schedule_outbox: {where: () => ({equals: () => ({count: async () => {
-    if (failReads) throw new Error("Unavailable test store");
+    if (failReads) { failedPendingReads++; throw new Error("Unavailable test store"); }
     return fallbackTest ? 7 : 0;
   }})})},
   schedule_conflicts: {where: () => ({equals: () => ({
     toArray: async () => {
-      if (failReads) throw new Error("Unavailable test store");
+      if (failReads) { failedConflictReads++; throw new Error("Unavailable test store"); }
       return fallbackTest ? [fixture, { ...fixture, key: "quarantined", reviewKind: "quarantine" }] : [];
     },
     sortBy: () => new Promise<StoredScheduleConflict[]>(r=>need.push(r)),
@@ -75,6 +77,8 @@ test("review feedback stays with the committed schedule view", async(t)=>{
   await t.test("same-account refresh keeps the last visible counts when reads fail", async () => {
     fallbackTest = true;
     failReads = false;
+    failedPendingReads = 0;
+    failedConflictReads = 0;
     const root = createRoot(document.getElementById("app")!);
     function Panel({ revision }: { revision: number }) {
       const result = useScheduleSync({ enabled: false, scope: A, authenticated: true, offlineVerified: false, consentEnabled: false, reconciliationVersion: revision });
@@ -85,6 +89,8 @@ test("review feedback stays with the committed schedule view", async(t)=>{
       assert.equal(document.querySelector("output")?.textContent, "7/1/1");
       failReads = true;
       await act(async () => root.render(createElement(Panel, { revision: 1 })));
+      assert.equal(failedPendingReads, 1, "The revision change retries the pending count");
+      assert.equal(failedConflictReads, 1, "The revision change retries review counts");
       assert.equal(document.querySelector("output")?.textContent, "7/1/1");
     } finally {
       await act(async () => root.unmount());
