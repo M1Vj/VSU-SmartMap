@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { dirname, join, resolve } from "node:path";
 import { createClient } from "@supabase/supabase-js";
 
+import { formatBootstrapError, retrySupabaseOperation } from "./bootstrap-readiness.mjs";
 import { assertLocalSupabaseUrl, parseSupabaseEnv } from "./local-supabase.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -74,6 +75,16 @@ function ensureLocalEnv({ url, anonKey, serviceKey }) {
   writeFileSync(ENV_PATH, contents, { encoding: "utf8", mode: 0o600, flag: "wx" });
 }
 
+function runSupabaseStep(label, operation) {
+  return retrySupabaseOperation(label, operation, {
+    onRetry(stepLabel, attempt, maxAttempts, error) {
+      console.warn(
+        `Local bootstrap retrying ${stepLabel} (attempt ${attempt}/${maxAttempts}) after transient Supabase error: ${formatBootstrapError(error)}`,
+      );
+    },
+  });
+}
+
 async function findUser(client, email) {
   for (let page = 1; page <= 5; page += 1) {
     const { data, error } = await client.auth.admin.listUsers({ page, perPage: 200 });
@@ -86,25 +97,27 @@ async function findUser(client, email) {
 }
 
 async function ensureUser(client, email, fullName) {
-  let user = await findUser(client, email);
-  if (!user) {
-    const { data, error } = await client.auth.admin.createUser({
-      email,
-      password: PASSWORD,
-      email_confirm: true,
-      user_metadata: { full_name: fullName },
-    });
-    if (error) throw error;
-    user = data.user;
-  } else {
-    const { error } = await client.auth.admin.updateUserById(user.id, {
-      password: PASSWORD,
-      email_confirm: true,
-      user_metadata: { full_name: fullName },
-    });
-    if (error) throw error;
-  }
-  return user;
+  return runSupabaseStep(`ensureUser(${email})`, async () => {
+    let user = await findUser(client, email);
+    if (!user) {
+      const { data, error } = await client.auth.admin.createUser({
+        email,
+        password: PASSWORD,
+        email_confirm: true,
+        user_metadata: { full_name: fullName },
+      });
+      if (error) throw error;
+      user = data.user;
+    } else {
+      const { error } = await client.auth.admin.updateUserById(user.id, {
+        password: PASSWORD,
+        email_confirm: true,
+        user_metadata: { full_name: fullName },
+      });
+      if (error) throw error;
+    }
+    return user;
+  });
 }
 
 async function main() {
@@ -122,10 +135,12 @@ async function main() {
     { user_id: users.get("admin@smartmap.example").id, role: "admin" },
     { user_id: users.get("owner@smartmap.example").id, role: "boarding_house_owner" },
   ];
-  const { error: roleError } = await client.from("app_user_roles").upsert(roles, {
-    onConflict: "user_id,role",
+  await runSupabaseStep("upsert(app_user_roles)", async () => {
+    const { error: roleError } = await client.from("app_user_roles").upsert(roles, {
+      onConflict: "user_id,role",
+    });
+    if (roleError) throw roleError;
   });
-  if (roleError) throw roleError;
 
   execFileSync(process.execPath, [join(ROOT, "tools/qa/seed-boarding-houses.mjs")], {
     cwd: ROOT,
@@ -143,6 +158,6 @@ async function main() {
 }
 
 main().catch((error) => {
-  console.error(`Local bootstrap failed: ${error.message}`);
+  console.error(`Local bootstrap failed: ${formatBootstrapError(error)}`);
   process.exit(1);
 });
