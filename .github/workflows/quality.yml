@@ -46,6 +46,9 @@ jobs:
   database:
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    env:
+      # Existing DB checks do not use the local mail-capture service.
+      SUPABASE_INBUCKET_ENABLED: 'false'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
