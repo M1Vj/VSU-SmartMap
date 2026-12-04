@@ -95,7 +95,8 @@ test("offline satellite misses keep the selected imagery layer and theme surface
   assert.match(source, /\.map-wrapper \.leaflet-container\s*\{[\s\S]*background:\s*hsl\(var\(--background\)\)/);
 });
 
-test("the Broad map uses one continuous zoom bridge without timing CSS", async () => {
+test("all Leaflet maps share one continuous zoom bridge without timing CSS", async () => {
+  const controlSource = await readFile(new URL("./continuous-zoom-control.tsx", import.meta.url), "utf8");
   const surfaces = await Promise.all([
     readFile(new URL("./map-wrapper.tsx", import.meta.url), "utf8"),
     readFile(new URL("./location-picker-map.tsx", import.meta.url), "utf8"),
@@ -108,41 +109,38 @@ test("the Broad map uses one continuous zoom bridge without timing CSS", async (
   for (const surface of surfaces) {
     assert.doesNotMatch(surface, /SmoothWheelZoom|SmoothZoomControl|smooth-wheel-zoom/);
     assert.match(surface, /zoomControl=\{false\}/);
+    assert.match(surface, /<ContinuousZoomControl\b/);
+    assert.doesNotMatch(surface, /<ZoomControl\b/);
   }
 
-  assert.match(source, /function ContinuousZoomControl\(/);
-  assert.match(source, /nextZoomTarget\(/);
-  assert.match(source, /createLeafletContinuousZoom\(/);
-  assert.match(source, /new L\.Control\(\{ position: "bottomleft" \}\)/);
-  assert.match(source, /L\.DomUtil\.create\("a"/);
-  assert.match(source, /L\.DomEvent\.disableClickPropagation/);
-  assert.match(source, /engine\.zoomBy\(/);
-  assert.match(source, /wheelDelta:\s*L\.DomEvent\.getWheelDelta/);
-  assert.match(source, /zoomIn\.innerHTML = '<span aria-hidden="true">\+<\/span>'/);
-  assert.match(source, /zoomOut\.innerHTML = '<span aria-hidden="true">&#x2212;<\/span>'/);
-  assert.match(source, /zoomIn\.title = "Zoom in"/);
-  assert.match(source, /zoomOut\.title = "Zoom out"/);
-  assert.match(source, /setAttribute\("aria-label", label\)/);
-  assert.match(source, /\[zoomIn, "Zoom in"\]/);
-  assert.match(source, /\[zoomOut, "Zoom out"\]/);
-  assert.match(source, /handleZoomControlKey\(/);
-  assert.match(source, /if \(nextZoom === targetZoom\) \{/);
-  assert.match(source, /DomEvent\.off\(container, "keydown"/);
-  assert.match(source, /DomEvent\.off\(container, "mousedown touchstart dblclick contextmenu"/);
-  assert.match(source, /engine\.dispose\(\)/);
-  assert.match(source, /DomEvent\.off\(zoomIn, "keydown"/);
-  assert.match(source, /DomEvent\.off\(zoomOut, "keydown"/);
-  assert.match(source, /map\.on\("dragstart", handleDragStart\)/);
-  assert.match(source, /map\.off\("dragstart", handleDragStart\)/);
+  assert.match(controlSource, /export function ContinuousZoomControl\(/);
+  assert.match(controlSource, /nextZoomTarget\(/);
+  assert.match(controlSource, /createLeafletContinuousZoom\(/);
+  assert.match(controlSource, /new L\.Control\(\{ position \}\)/);
+  assert.match(controlSource, /L\.DomUtil\.create\("a"/);
+  assert.match(controlSource, /L\.DomEvent\.disableClickPropagation/);
+  assert.match(controlSource, /engine\.zoomBy\(/);
+  assert.match(controlSource, /wheelDelta:\s*L\.DomEvent\.getWheelDelta/);
+  assert.match(controlSource, /zoomIn\.innerHTML = '<span aria-hidden="true">\+<\/span>'/);
+  assert.match(controlSource, /zoomOut\.innerHTML = '<span aria-hidden="true">&#x2212;<\/span>'/);
+  assert.match(controlSource, /zoomIn\.title = "Zoom in"/);
+  assert.match(controlSource, /zoomOut\.title = "Zoom out"/);
+  assert.match(controlSource, /setAttribute\("aria-label", label\)/);
+  assert.match(controlSource, /\[zoomIn, "Zoom in"\]/);
+  assert.match(controlSource, /\[zoomOut, "Zoom out"\]/);
+  assert.match(controlSource, /handleZoomControlKey\(/);
+  assert.match(controlSource, /if \(nextZoom === targetZoom\) \{/);
+  assert.match(controlSource, /DomEvent\.off\(container, "keydown"/);
+  assert.match(controlSource, /DomEvent\.off\(container, "mousedown touchstart dblclick contextmenu"/);
+  assert.match(controlSource, /engine\.dispose\(\)/);
+  assert.match(controlSource, /DomEvent\.off\(zoomIn, "keydown"/);
+  assert.match(controlSource, /DomEvent\.off\(zoomOut, "keydown"/);
+  assert.match(controlSource, /map\.on\("dragstart", handleDragStart\)/);
+  assert.match(controlSource, /map\.off\("dragstart", handleDragStart\)/);
   assert.doesNotMatch(source, /className="leaflet-bottom leaflet-left"/);
   assert.doesNotMatch(source, /leaflet-control-zoom button/);
-  assert.doesNotMatch(source, /<ZoomControl position="bottomleft" \/>/);
   assert.doesNotMatch(source, /\.map-wrapper \.leaflet-zoom-anim \.leaflet-zoom-animated/);
   assert.doesNotMatch(css, /\.map-wrapper \.leaflet-zoom-anim \.leaflet-zoom-animated/);
-
-  assert.equal(surfaces[1].match(/<ZoomControl position="bottomleft" \/>/g)?.length, 1);
-  assert.equal(surfaces[2].match(/<ZoomControl position="bottomleft" \/>/g)?.length, 1);
-  assert.equal(surfaces[3].match(/<ZoomControl position="bottomleft" \/>/g)?.length, 1);
 });
 
 test("the map keeps the vector mirror and tile layers current during live map movement", async () => {
@@ -155,7 +153,7 @@ test("the map keeps the vector mirror and tile layers current during live map mo
   assert.match(source, /updateWhenIdle=\{false\}/);
 });
 
-test("all Leaflet raster tile layers request CORS-readable responses", async () => {
+test("all Leaflet raster tile layers request CORS-readable responses and stream during live zoom", async () => {
   const sources = await Promise.all([
     readMapWrapperSource(),
     readFile(new URL("./location-picker-map.tsx", import.meta.url), "utf8"),
@@ -168,6 +166,25 @@ test("all Leaflet raster tile layers request CORS-readable responses", async () 
     assert.ok(tileLayers.length > 0);
     for (const tileLayer of tileLayers) {
       assert.match(tileLayer, /crossOrigin="anonymous"/);
+      assert.match(tileLayer, /updateWhenIdle=\{false\}/);
     }
   }
+});
+
+test("dark mode lifts roads and buildings on vector and raster basemaps", async () => {
+  const sources = await Promise.all([
+    readMapWrapperSource(),
+    readFile(new URL("./location-picker-map.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../admin/location-preview-map.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../admin/navigation/editor-map-content.tsx", import.meta.url), "utf8"),
+  ]);
+  const css = await readFile(new URL("../../app/globals.css", import.meta.url), "utf8");
+
+  assert.match(sources[0], /applyDarkBasemapEnhancements\(mapLibreMap\)/);
+  assert.match(sources[0], /DARK_3D_BUILDING_COLOR/);
+  assert.match(sources[0], /mapLibreMap\.once\("style\.load", customizeVectorLayer\)/);
+  for (const source of sources) {
+    assert.match(source, /DARK_RASTER_TILE_CLASS/);
+  }
+  assert.match(css, /\.vsu-dark-raster-tiles\s*\{[\s\S]*filter:\s*brightness\(1\.55\)/);
 });
