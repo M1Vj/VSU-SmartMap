@@ -10,27 +10,44 @@ export const RETIRED_SITE_HOSTS = new Set([
   "vsumap.maba-studio.fun",
 ]);
 
-const URI_SCHEME_PATTERN = /^[a-zA-Z][a-zA-Z\d+\-.]*:/;
+const EXPLICIT_HTTP_SCHEME_PATTERN = /^https?:\/\//i;
+// Matches any URI scheme (e.g. javascript:, ftp://, https:foo) without treating
+// bare host:port values like localhost:3000 or example.com:8443/path as schemes.
+const NON_HTTP_OR_MALFORMED_SCHEME_PATTERN =
+  /^[a-zA-Z][a-zA-Z\d+\-.]*:(?!\d+(?:[/?#]|$))/;
 
 // One origin for metadataBase, robots.txt and the sitemap so canonical URLs,
 // the advertised sitemap and og:image never drift across domains.
 //
 // Explicit NEXT_PUBLIC_SITE_URL wins over VERCEL_PROJECT_PRODUCTION_URL, with
 // DEFAULT_SITE_URL as the last resort. Retired domains whose DNS records are no
-// longer active, as well as malformed or non-http(s) values, are skipped so a
-// stale env var cannot turn shared links, sitemap entries, or robots.txt into
-// unreachable URLs.
+// longer active, as well as malformed, userinfo-bearing, protocol-relative, or
+// non-http(s) values, are skipped so a stale env var cannot turn shared links,
+// sitemap entries, or robots.txt into unreachable or spoofed URLs.
 export function normalizeSiteOrigin(raw?: string): string | null {
   if (!raw) {
     return null;
   }
 
   const trimmed = raw.trim();
-  if (!trimmed) {
+  if (!trimmed || /^[/\\]/.test(trimmed) || trimmed.includes("\\")) {
     return null;
   }
 
-  const candidate = URI_SCHEME_PATTERN.test(trimmed) ? trimmed : `https://${trimmed}`;
+  let candidate: string;
+  if (EXPLICIT_HTTP_SCHEME_PATTERN.test(trimmed)) {
+    candidate = trimmed;
+  } else if (NON_HTTP_OR_MALFORMED_SCHEME_PATTERN.test(trimmed)) {
+    return null;
+  } else {
+    candidate = `https://${trimmed}`;
+  }
+
+  const schemeEnd = candidate.indexOf("://");
+  const authority = candidate.slice(schemeEnd + 3).split(/[/?#]/, 1)[0];
+  if (!authority || authority.includes("@")) {
+    return null;
+  }
 
   let parsed: URL;
   try {
@@ -43,12 +60,20 @@ export function normalizeSiteOrigin(raw?: string): string | null {
     return null;
   }
 
-  const normalizedHost = parsed.hostname.toLowerCase().replace(/\.+$/, "");
-  if (RETIRED_SITE_HOSTS.has(normalizedHost)) {
+  if (parsed.username || parsed.password) {
     return null;
   }
 
-  return parsed.origin;
+  if (parsed.hostname.includes("..")) {
+    return null;
+  }
+
+  const normalizedHost = parsed.hostname.toLowerCase().replace(/\.$/, "");
+  if (!normalizedHost || RETIRED_SITE_HOSTS.has(normalizedHost)) {
+    return null;
+  }
+
+  return `${parsed.protocol}//${normalizedHost}${parsed.port ? `:${parsed.port}` : ""}`;
 }
 
 export function resolveSiteUrl(
