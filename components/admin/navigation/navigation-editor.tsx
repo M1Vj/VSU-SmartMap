@@ -1224,7 +1224,7 @@ export function NavigationEditor() {
                                           }
                                           return n;
                                       });
-                                      updateNodes(newNodes);
+                                      if (!updateNodes(newNodes)) return;
                                       toast.success("Applied auto-detected roles");
                                   }}
                               >
