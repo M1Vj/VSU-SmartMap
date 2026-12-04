@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { DialogScaffoldBody, DialogScaffoldContent, DialogScaffoldFooter, DialogScaffoldHeader } from "@/components/ui/dialog-scaffold";
@@ -38,6 +38,11 @@ export function ScheduleTransferDialog({
   const [termStart, setTermStart] = useState(today);
   const [termEnd, setTermEnd] = useState(today);
   const [error, setError] = useState("");
+  const readVersion = useRef(0);
+
+  useLayoutEffect(() => {
+    return () => { readVersion.current += 1; };
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -49,12 +54,15 @@ export function ScheduleTransferDialog({
 
   const selectFile = async (file?: File) => {
     if (!file) return;
+    const version = ++readVersion.current;
     setError("");
     try {
       assertScheduleFileSize(file.size);
-      const backup = parseScheduleBackup(await file.text());
-      onRestoreReady(backup);
+      const contents = await file.text();
+      if (readVersion.current !== version) return;
+      onRestoreReady(parseScheduleBackup(contents));
     } catch (cause) {
+      if (readVersion.current !== version) return;
       setError(cause instanceof Error ? cause.message : "Unable to read this backup.");
     }
   };
