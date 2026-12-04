@@ -11,33 +11,47 @@ export const RETIRED_SITE_HOSTS = new Set([
 ]);
 
 const EXPLICIT_HTTP_SCHEME_PATTERN = /^https?:\/\//i;
-// Matches any URI scheme (e.g. javascript:, ftp://, https:foo) without treating
-// bare host:port values like localhost:3000 or example.com:8443/path as schemes.
+// Reject scheme-without-// payloads (e.g. https:443, http:3000, javascript:123)
+// before allowing bare host:port inputs like localhost:3000.
+const SCHEME_WITHOUT_SLASHES_PATTERN =
+  /^(?:https?|javascript|data|file|ftp|vbscript|mailto):(?!\/\/)/i;
+// Matches any other URI scheme (e.g. ftp://, ws://, mailto:a@b) without
+// treating bare host:port values like localhost:3000 or example.com:8443/path as schemes.
 const NON_HTTP_OR_MALFORMED_SCHEME_PATTERN =
   /^[a-zA-Z][a-zA-Z\d+\-.]*:(?!\d+(?:[/?#]|$))/;
+const DISALLOWED_CONTROL_OR_WHITESPACE_PATTERN = /[\s\u0000-\u001f\u007f]/;
 
 // One origin for metadataBase, robots.txt and the sitemap so canonical URLs,
 // the advertised sitemap and og:image never drift across domains.
 //
 // Explicit NEXT_PUBLIC_SITE_URL wins over VERCEL_PROJECT_PRODUCTION_URL, with
 // DEFAULT_SITE_URL as the last resort. Retired domains whose DNS records are no
-// longer active, as well as malformed, userinfo-bearing, protocol-relative, or
-// non-http(s) values, are skipped so a stale env var cannot turn shared links,
-// sitemap entries, or robots.txt into unreachable or spoofed URLs.
+// longer active, as well as malformed, control-character, userinfo-bearing,
+// protocol-relative, or non-http(s) values, are skipped so a stale env var
+// cannot turn shared links, sitemap entries, or robots.txt into unreachable or
+// spoofed URLs.
 export function normalizeSiteOrigin(raw?: string): string | null {
   if (!raw) {
     return null;
   }
 
   const trimmed = raw.trim();
-  if (!trimmed || /^[/\\]/.test(trimmed) || trimmed.includes("\\")) {
+  if (
+    !trimmed ||
+    /^[/\\]/.test(trimmed) ||
+    trimmed.includes("\\") ||
+    DISALLOWED_CONTROL_OR_WHITESPACE_PATTERN.test(trimmed)
+  ) {
     return null;
   }
 
   let candidate: string;
   if (EXPLICIT_HTTP_SCHEME_PATTERN.test(trimmed)) {
     candidate = trimmed;
-  } else if (NON_HTTP_OR_MALFORMED_SCHEME_PATTERN.test(trimmed)) {
+  } else if (
+    SCHEME_WITHOUT_SLASHES_PATTERN.test(trimmed) ||
+    NON_HTTP_OR_MALFORMED_SCHEME_PATTERN.test(trimmed)
+  ) {
     return null;
   } else {
     candidate = `https://${trimmed}`;
@@ -69,7 +83,11 @@ export function normalizeSiteOrigin(raw?: string): string | null {
   }
 
   const normalizedHost = parsed.hostname.toLowerCase().replace(/\.$/, "");
-  if (!normalizedHost || RETIRED_SITE_HOSTS.has(normalizedHost)) {
+  if (
+    !normalizedHost ||
+    normalizedHost.startsWith(".") ||
+    RETIRED_SITE_HOSTS.has(normalizedHost)
+  ) {
     return null;
   }
 
