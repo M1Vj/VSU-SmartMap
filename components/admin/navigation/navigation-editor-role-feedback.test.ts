@@ -112,9 +112,12 @@ test("auto-apply reports success only for an edit accepted by the navigation edi
     await click(button("Auto-apply Roles"));
     assert.equal(mapNode()?.textContent, "path_start");
     assert.equal(successes(), 1);
+    await click(button("Auto-apply Roles"));
+    const repeatedSuccesses = successes();
     assert.equal(button("Undo").disabled, false);
     await click(button("Undo"));
-    assert.equal(mapNode()?.textContent, "node");
+    assert.deepEqual({ successCount: repeatedSuccesses, roleAfterOneUndo: mapNode()?.textContent },
+      { successCount: 1, roleAfterOneUndo: "node" });
   } finally {
     if (resolveSave) {
       const complete = resolveSave;

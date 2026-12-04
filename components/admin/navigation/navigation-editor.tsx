@@ -1220,10 +1220,11 @@ export function NavigationEditor() {
                                               n.type !== 'building_entry'
                                           ) {
                                               const inferred = getInferredNodeType(n.id);
-                                              if (inferred) return { ...n, type: inferred };
+                                              if (inferred && inferred !== n.type) return { ...n, type: inferred };
                                           }
                                           return n;
                                       });
+                                      if (newNodes.every((node, index) => node === nodes[index])) return;
                                       if (!updateNodes(newNodes)) return;
                                       toast.success("Applied auto-detected roles");
                                   }}
