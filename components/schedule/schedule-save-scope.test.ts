@@ -1,0 +1,198 @@
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import test, { mock } from "node:test";
+import { act, createContext, createElement, useContext, type ReactNode } from "react";
+
+import { accountScheduleScope } from "@/lib/schedule/scope";
+import { ScheduleValidationError } from "@/lib/schedule/validation";
+
+const A = accountScheduleScope("00000000-0000-4000-8000-000000000001");
+const B = accountScheduleScope("00000000-0000-4000-8000-000000000002");
+const empty: never[] = [];
+const noop = () => {};
+const hidden = () => null;
+const facilityData = {
+  facilities: empty, rooms: empty, optionsQuery: "", source: "local",
+  loading: false, error: null,
+};
+let scope = A;
+let saves: Array<{
+  scope: typeof A;
+  resolve(): void;
+  reject(error: Error): void;
+}> = [];
+let feedback: Array<"error" | "success"> = [];
+
+// Keep the page and form real; replace only infrastructure and layout wrappers.
+function html(tag: string) {
+  return function Html({ variant, size, asChild, ...props }: Record<string, unknown>) {
+    void variant; void size; void asChild;
+    return createElement(tag, props);
+  };
+}
+
+const Open = createContext(false);
+function TestDialog({ open, children }: { open: boolean; children: ReactNode }) {
+  return createElement(Open.Provider, { value: open }, children);
+}
+function TestDialogContent({ children }: { children: ReactNode }) {
+  const open = useContext(Open);
+  return open ? createElement("section", null, children) : null;
+}
+
+for (const [name, namedExports] of Object.entries({
+  dexie: {
+    liveQuery: () => ({
+      subscribe({ next }: { next(value: never[]): void }) {
+        let active = true;
+        queueMicrotask(() => { if (active) next(empty); });
+        return { unsubscribe: () => { active = false; } };
+      },
+    }),
+  },
+  "next/navigation": { useRouter: () => ({ push: noop }) },
+  "lucide-react": { CalendarDays: hidden, Database: hidden, Plus: hidden, Trash2: hidden },
+  sonner: {
+    toast: {
+      error: () => { feedback.push("error"); },
+      success: () => { feedback.push("success"); },
+    },
+  },
+  "@/components/ui/button": { Button: html("button") },
+  "@/components/ui/input": { Input: html("input") },
+  "@/components/ui/label": { Label: html("label") },
+  "@/components/ui/textarea": { Textarea: html("textarea") },
+  "@/components/ui/dialog": {
+    Dialog: TestDialog, DialogDescription: html("p"), DialogTitle: html("h2"),
+  },
+  "@/components/ui/dialog-scaffold": {
+    DialogScaffoldBody: html("div"), DialogScaffoldContent: TestDialogContent,
+    DialogScaffoldFooter: html("footer"), DialogScaffoldHeader: html("header"),
+  },
+  "@/components/ui/card": {
+    Card: html("section"), CardContent: html("div"),
+    CardHeader: html("header"), CardTitle: html("h2"),
+  },
+  "@/components/admin/confirm-dialog": { ConfirmDialog: hidden },
+  "@/components/facility/use-facility-search-data": {
+    useFacilitySearchData: () => facilityData,
+  },
+  "@/components/facility/facility-search-combobox": { FacilitySearchCombobox: hidden },
+  "@/lib/schedule/repository": {
+    ScheduleRepository: class {
+      constructor(private readonly scope: typeof A) {}
+      put() {
+        return new Promise<void>((resolve, reject) => {
+          saves.push({ scope: this.scope, resolve, reject });
+        });
+      }
+    },
+  },
+  "@/lib/schedule/sync/feature-flag": { isScheduleAccountSyncEnabled: () => true },
+  "./schedule-agenda": { ScheduleAgenda: hidden },
+  "./schedule-week-grid": { ScheduleWeekGrid: hidden },
+  "./schedule-transfer-dialog": { ScheduleTransferDialog: hidden },
+  "./schedule-account-panel": { ScheduleAccountPanel: hidden },
+  "./schedule-reconciliation-dialog": { ScheduleReconciliationDialog: hidden },
+  "./schedule-ongoing-review-dialog": { ScheduleOngoingReviewDialog: hidden },
+  "./use-schedule-account": {
+    useScheduleAccount: () => ({ scope, account: { kind: "authenticated" } }),
+  },
+  "./use-schedule-reconciliation": { useScheduleReconciliation: () => ({}) },
+  "./use-schedule-sync": { useScheduleSync: () => ({ requestSync: noop }) },
+})) {
+  mock.module(name, { namedExports });
+}
+
+const requireForTest = createRequire(__filename);
+// Only the test process uses this DOM. No account, network, or persistent store.
+const { JSDOM } = requireForTest("jsdom") as {
+  JSDOM: new (html: string, options: { url: string }) => { window: Window & typeof globalThis };
+};
+const dom = new JSDOM("<main id='app'></main>", { url: "http://localhost/" });
+for (const key of ["window", "document", "navigator", "HTMLElement", "HTMLInputElement", "Event"] as const) {
+  Object.defineProperty(globalThis, key, { configurable: true, value: key === "window" ? dom.window : dom.window[key] });
+}
+Object.defineProperty(globalThis, "IS_REACT_ACT_ENVIRONMENT", { configurable: true, value: true });
+const errorSummary = "Review the highlighted schedule fields.";
+
+function click(text: string) {
+  const button = [...document.querySelectorAll("button")].find((entry) => entry.textContent?.trim() === text);
+  assert(button, `Missing button: ${text}`);
+  button.click();
+}
+
+function fill(id: string, value: string) {
+  const input = document.getElementById(id);
+  assert(input instanceof HTMLInputElement);
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(input, value);
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+}
+
+test("schedule save settlement affects only the current form", async (t) => {
+  t.after(() => dom.window.close());
+  const { createRoot } = await import("react-dom/client");
+  const { SchedulePageClient } = await import("./schedule-page-client");
+  for (const [name, path, reject, busy] of [
+    ["late success after A→B", [B], false, false],
+    ["late rejection after A→B", [B], true, false],
+    ["late success after A→B→A", [B, A], false, false],
+    ["late rejection after A→B→A", [B, A], true, false],
+    ["late success while B is saving", [B], false, true],
+    ["late rejection while B is saving", [B], true, true],
+    ["same-account success", [], false, false],
+    ["same-account rejection", [], true, false],
+  ] as const) {
+    await t.test(name, async () => {
+      scope = A;
+      saves = [];
+      feedback = [];
+      const mount = document.getElementById("app");
+      assert(mount);
+      const root = createRoot(mount);
+      const render = () => root.render(createElement(SchedulePageClient));
+      const hasSummary = () => document.body.textContent?.includes(errorSummary);
+      try {
+        await act(async () => render());
+        await act(async () => click("Add course"));
+        await act(async () => { fill("course-code", "CS101"); fill("course-title", "Synthetic course"); });
+        await act(async () => click("Save course"));
+        assert.equal(saves.length, 1);
+        assert.equal(saves[0].scope, A);
+
+        for (const next of path) {
+          scope = next;
+          await act(async () => render());
+        }
+        if (path.length) {
+          await act(async () => click("Add course"));
+          await act(async () => click("Save course"));
+          assert(hasSummary(), "The new form must have its own validation summary before the old save completes");
+        }
+        if (busy) {
+          await act(async () => { fill("course-code", "CS102"); fill("course-title", "Current course"); });
+          await act(async () => click("Save course"));
+          assert.equal(saves.length, 2);
+          assert.equal(saves[1].scope, B);
+        }
+
+        await act(async () => {
+          if (reject) saves[0].reject(new ScheduleValidationError([{ field: "title", message: "Invalid title" }]));
+          else saves[0].resolve();
+        });
+
+        assert.deepEqual(feedback, path.length ? [] : [reject ? "error" : "success"]);
+        assert.equal(hasSummary(), Boolean(path.length || reject));
+        assert.equal(Boolean(document.getElementById("course-code")), Boolean(path.length || reject));
+        assert.equal([...document.querySelectorAll("button")].some((button) => button.textContent === "Saving…"), busy);
+        if (busy) {
+          await act(async () => saves[1].resolve());
+          assert.deepEqual(feedback, ["success"]);
+          assert.equal(document.getElementById("course-code"), null);
+        }
+      } finally {
+        await act(async () => root.unmount());
+      }
+    });
+  }
+});
