@@ -341,9 +341,42 @@ test("formatBootstrapError redacts secrets and never dumps unstructured objects"
     formatBootstrapError("apikey=sb_secret_1234567890"),
     "apikey=[REDACTED]",
   );
+
+  const suffixedAndEdgeErr = new Error(
+    'SECRET_KEY=raw_sec_1 TURNSTILE_SECRET_KEY=raw_turnstile_2 NEXT_PUBLIC_SUPABASE_ANON_KEY=raw_anon_3 ABUSE_RATE_LIMIT_PEPPER=raw_pep_4 Authorization: Bearer abcd {"password": "my \\"secret\\" pass"} https://ghp_secretToken12345@github.com/org/repo',
+  );
+  const formattedSuffixed = formatBootstrapError(suffixedAndEdgeErr);
+  for (const leaked of [
+    "raw_sec_1",
+    "raw_turnstile_2",
+    "raw_anon_3",
+    "raw_pep_4",
+    "abcd",
+    'my \\"secret\\" pass',
+    "ghp_secretToken12345",
+  ]) {
+    assert.equal(formattedSuffixed.includes(leaked), false, `should redact ${leaked}`);
+  }
 });
 
-test("isRetryableSupabaseError and formatBootstrapError handle non-empty, top-level, and cyclic AggregateError", () => {
+test("formatBootstrapError runs in linear time on large adversarial payloads", () => {
+  const payloads = [
+    "a".repeat(50_000),
+    '"password": "' + "x".repeat(50_000),
+    "token_".repeat(5_000),
+    "a-".repeat(20_000),
+    "eyJ" + "a".repeat(20_000) + "." + "b".repeat(20_000),
+  ];
+
+  const startedAt = performance.now();
+  for (const payload of payloads) {
+    formatBootstrapError(new Error(payload));
+  }
+  const elapsedMs = performance.now() - startedAt;
+  assert.ok(elapsedMs < 250, `redaction took too long: ${elapsedMs.toFixed(1)}ms`);
+});
+
+test("isRetryableSupabaseError and formatBootstrapError handle non-empty, top-level, nested, and cyclic AggregateError", () => {
   const nonEmptyMsgAgg = Object.assign(new TypeError("net"), {
     cause: new AggregateError(
       [Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" })],
@@ -352,6 +385,29 @@ test("isRetryableSupabaseError and formatBootstrapError handle non-empty, top-le
   });
   assert.equal(isRetryableSupabaseError(nonEmptyMsgAgg), true);
   assert.match(formatBootstrapError(nonEmptyMsgAgg), /ECONNREFUSED/);
+
+  const mixedAgg = Object.assign(new TypeError("net"), {
+    cause: new AggregateError(
+      [
+        Object.assign(new Error("ipv6"), { code: "ENETUNREACH" }),
+        Object.assign(new Error("ipv4"), { code: "ECONNREFUSED" }),
+      ],
+      "",
+    ),
+  });
+  assert.equal(isRetryableSupabaseError(mixedAgg), true);
+
+  const nestedCause = Object.assign(new Error("outer"), {
+    cause: Object.assign(new Error("mid"), {
+      cause: Object.assign(new Error("inner"), { code: "ECONNREFUSED" }),
+    }),
+  });
+  assert.equal(isRetryableSupabaseError(nestedCause), true);
+
+  const messageOnlyCause = Object.assign(new Error("request failed"), {
+    cause: new Error("socket hang up"),
+  });
+  assert.equal(isRetryableSupabaseError(messageOnlyCause), true);
 
   const topLevelAgg = new AggregateError(
     [Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" })],
