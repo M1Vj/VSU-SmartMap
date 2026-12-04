@@ -8,7 +8,7 @@ export const dynamic = "force-dynamic";
 
 export const metadata: Metadata = {
   title: "AI Knowledge | Campus SmartMap for VSU Admin",
-  description: "Manage university facts used by the campus assistant.",
+  description: "Organize and manage categorized university facts used by the campus assistant.",
 };
 
 export default async function AiKnowledgePage() {
@@ -28,7 +28,7 @@ export default async function AiKnowledgePage() {
         <div className="space-y-1">
           <h1 className="text-3xl font-bold">AI Knowledge</h1>
           <p className="text-muted-foreground">
-            Add trusted university facts that the campus assistant can use.
+            Add and organize trusted university facts by category for the campus assistant.
           </p>
         </div>
       </div>

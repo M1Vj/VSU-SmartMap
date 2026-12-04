@@ -47,19 +47,45 @@ export async function resolveExternalRouteProviders(
   return null;
 }
 
-// fetch() that aborts on a timeout or when the caller's signal aborts (combining
-// both without relying on AbortSignal.any for older runtimes).
-async function fetchWithTimeout(url: string, signal?: AbortSignal): Promise<Response> {
+// Fetches JSON with a single timeout & caller-abort budget covering BOTH the
+// initial fetch() handshake AND reading/parsing the response body (response.json()).
+export async function fetchJsonWithTimeout<T>(
+  url: string,
+  signal?: AbortSignal,
+  timeoutMs = REQUEST_TIMEOUT_MS,
+): Promise<T | null> {
   signal?.throwIfAborted();
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-  const onAbort = () => controller.abort();
-  signal?.addEventListener("abort", onAbort);
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let onAbort: (() => void) | null = null;
+
+  const abortOrTimeout = new Promise<never>((_resolve, reject) => {
+    onAbort = () => {
+      controller.abort();
+      reject(new DOMException("External route request was cancelled", "AbortError"));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    timer = setTimeout(() => {
+      controller.abort();
+      reject(new DOMException("External route request timed out", "TimeoutError"));
+    }, timeoutMs);
+  });
+
+  const readJson = async (): Promise<T | null> => {
+    const response = await fetch(url, { signal: controller.signal });
+    if (!response.ok) return null;
+    return (await response.json()) as T;
+  };
+
   try {
-    return await fetch(url, { signal: controller.signal });
+    return await Promise.race([readJson(), abortOrTimeout]);
   } finally {
-    clearTimeout(timer);
-    signal?.removeEventListener("abort", onAbort);
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+    if (onAbort) {
+      signal?.removeEventListener("abort", onAbort);
+    }
   }
 }
 
@@ -130,16 +156,54 @@ function toMinutes(
   return Math.max(1, Math.ceil(distanceMeters / FALLBACK_SPEEDS[mode]));
 }
 
+interface OsrmRouteResponse {
+  routes?: Array<{
+    geometry?: {
+      type?: string;
+      coordinates: Array<[number, number]>;
+    };
+    distance: number;
+    duration?: number;
+  }>;
+}
+
+interface GeoapifyRouteResponse {
+  features?: Array<{
+    geometry?:
+      | { type: "LineString"; coordinates: Array<[number, number]> }
+      | { type: "MultiLineString"; coordinates: Array<Array<[number, number]>> };
+    properties?: {
+      distance?: number;
+      time?: number;
+    };
+  }>;
+}
+
+interface OrsRouteResponse {
+  features?: Array<{
+    geometry?: {
+      type?: string;
+      coordinates: Array<[number, number]>;
+    };
+    properties?: {
+      summary?: {
+        distance?: number;
+        duration?: number;
+      };
+    };
+  }>;
+}
+
 async function fetchOsrm(
   start: Point,
   end: Point,
   mode: TransportMode,
   signal?: AbortSignal,
 ): Promise<PathResult | null> {
-  const response = await fetchWithTimeout(buildExternalRoutingUrl(start, end, mode), signal);
-  if (!response.ok) return null;
-
-  const data = await response.json();
+  const data = await fetchJsonWithTimeout<OsrmRouteResponse>(
+    buildExternalRoutingUrl(start, end, mode),
+    signal,
+  );
   const route = data?.routes?.[0];
   if (!route?.geometry || route.geometry.type !== "LineString") return null;
 
@@ -166,16 +230,19 @@ async function fetchGeoapify(
   apiKey: string,
   signal?: AbortSignal,
 ): Promise<PathResult | null> {
-  const response = await fetchWithTimeout(
+  const data = await fetchJsonWithTimeout<GeoapifyRouteResponse>(
     buildGeoapifyRoutingUrl(start, end, mode, apiKey),
     signal,
   );
-  if (!response.ok) return null;
-
-  const data = await response.json();
   const feature = data?.features?.[0];
   const geometry = feature?.geometry;
-  if (!geometry) return null;
+  if (
+    !geometry ||
+    (geometry.type !== "LineString" && geometry.type !== "MultiLineString") ||
+    !Array.isArray(geometry.coordinates)
+  ) {
+    return null;
+  }
 
   // Geoapify returns LineString or MultiLineString; coordinates are [lng, lat].
   const rings: Array<Array<[number, number]>> =
@@ -205,13 +272,10 @@ async function fetchOrs(
   apiKey: string,
   signal?: AbortSignal,
 ): Promise<PathResult | null> {
-  const response = await fetchWithTimeout(
+  const data = await fetchJsonWithTimeout<OrsRouteResponse>(
     buildOrsRoutingUrl(start, end, mode, apiKey),
     signal,
   );
-  if (!response.ok) return null;
-
-  const data = await response.json();
   const feature = data?.features?.[0];
   const geometry = feature?.geometry;
   if (!geometry || geometry.type !== "LineString") return null;

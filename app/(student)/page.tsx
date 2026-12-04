@@ -32,7 +32,6 @@ import {
   Navigation2,
   GitFork,
 } from "lucide-react";
-import { SuggestAddModal } from "@/components/suggestions/suggest-add-modal";
 import { getCachedFacilities, setCachedFacilities } from "@/lib/cache/facilities-cache";
 import { getCachedBoardingHouses, setCachedBoardingHouses } from "@/lib/cache/boarding-houses-cache";
 import { getCachedNavigationGraph, setCachedNavigationGraph } from "@/lib/cache/navigation-cache";
@@ -42,7 +41,6 @@ import { setCachedRooms } from "@/lib/cache/rooms-cache";
 import { useGeolocation } from "@/hooks/use-geolocation";
 import type { LatLng } from "leaflet";
 import type { TransportMode } from "@/lib/types/graph";
-import { ReportRouteDialog } from "@/components/navigation/report-route-dialog";
 import { filterGraphToRoutingBoundary } from "@/lib/pathfinding/transition-gates";
 import { clampPointToVsuCampus } from "@/lib/map/vsu-campus-boundary";
 import { doesNavigationOwnViewport } from "@/lib/navigation/map-camera-policy";
@@ -141,6 +139,16 @@ const NavigationLayer = dynamic(
 
 const ManualStartPin = dynamic(
   () => loadManualStartPin().then((m) => m.ManualStartPin),
+  { ssr: false },
+);
+
+const SuggestAddModal = dynamic(
+  () => import("@/components/suggestions/suggest-add-modal").then((m) => m.SuggestAddModal),
+  { ssr: false },
+);
+
+const ReportRouteDialog = dynamic(
+  () => import("@/components/navigation/report-route-dialog").then((m) => m.ReportRouteDialog),
   { ssr: false },
 );
 
@@ -321,7 +329,19 @@ function MapTab() {
   }, [debouncedQuery, selectedCategories]);
 
   useEffect(() => {
+      let cancelled = false;
+      let roomsIdleId: number | null = null;
+      let roomsTimeoutId: ReturnType<typeof setTimeout> | null = null;
+      const idleWindow = window as Window & {
+        requestIdleCallback?: (
+          callback: IdleRequestCallback,
+          options?: IdleRequestOptions,
+        ) => number;
+        cancelIdleCallback?: (handle: number) => void;
+      };
+
       const applyFacilitySnapshot = (facilities: readonly Facility[]) => {
+        if (cancelled) return;
         const { debouncedQuery: currentQuery, selectedCategories: currentCategories } = loadFiltersRef.current;
         const visibleFacilities = getVisibleFacilitiesForMapLoad(
           facilities,
@@ -348,8 +368,11 @@ function MapTab() {
 
       const load = async () => {
         setNavigationGraphError(null);
-        const cached = await getCachedFacilities();
-        const cachedNav = await getCachedNavigationGraph();
+        const [cached, cachedNav] = await Promise.all([
+          getCachedFacilities(),
+          getCachedNavigationGraph(),
+        ]);
+        if (cancelled) return;
         
         if (cached && cached.length > 0) {
           applyFacilitySnapshot(cached);
@@ -372,13 +395,14 @@ function MapTab() {
              ? filterGraphToRoutingBoundary(cachedNav.nodes, cachedNav.edges)
              : null;
            const cachedGraphAvailable = Boolean(cachedGraph?.nodes.length && cachedGraph.edges.length);
-           if (cachedGraph) setGraphData(cachedGraph);
+           if (cachedGraph && !cancelled) setGraphData(cachedGraph);
            
            try {
              const [nodesRes, edgesRes] = await Promise.all([
                getMapNodes(),
                getMapEdges()
              ]);
+             if (cancelled) return;
              
              // These resolve to { data, error } rather than throwing, so a
              // failed query used to fall straight through this branch: the
@@ -401,54 +425,88 @@ function MapTab() {
              }
            } catch (e) {
              console.warn("Failed to sync navigation graph", e);
-             if (!cachedGraphAvailable) {
+             if (!cancelled && !cachedGraphAvailable) {
                setNavigationGraphError(DIRECTIONS_UNAVAILABLE_MESSAGE);
                toast.error(DIRECTIONS_UNAVAILABLE_MESSAGE);
              }
            }
         };
 
-        // Pre-fetch rooms for search indexing/offline use
-      // This is done in the background to avoid blocking facility loading
-      const loadRooms = async () => {
-        try {
-          const { data: roomData } = await searchRooms({ term: "", includeFacility: true });
-          if (roomData) {
-            setCachedRooms(roomData);
+        // Pre-fetch rooms for search indexing/offline use once the browser is idle
+        // so it never competes with initial map tiles, facilities, or navigation graph.
+        const loadRooms = async () => {
+          try {
+            const { data: roomData } = await searchRooms({ term: "", includeFacility: true });
+            if (roomData) {
+              setCachedRooms(roomData);
+            }
+          } catch (e) {
+            console.warn("Failed to pre-fetch rooms for offline cache", e);
           }
-        } catch (e) {
-          console.warn("Failed to pre-fetch rooms for offline cache", e);
-        }
-      };
+        };
+
+        const scheduleRoomsPrefetch = () => {
+          if (cancelled) return;
+          if (typeof idleWindow.requestIdleCallback === "function") {
+            roomsIdleId = idleWindow.requestIdleCallback(
+              () => {
+                roomsIdleId = null;
+                if (!cancelled) {
+                  void loadRooms();
+                }
+              },
+              { timeout: 1500 },
+            );
+          } else {
+            roomsTimeoutId = setTimeout(() => {
+              roomsTimeoutId = null;
+              if (!cancelled) {
+                void loadRooms();
+              }
+            }, 1500);
+          }
+        };
 
         const fetchFacilities = async (fallbackCache: Facility[] | null) => {
-        const { data, error: fetchError } = await getFacilitiesLite();
+          const { data, error: fetchError } = await getFacilitiesLite();
+          if (cancelled) return;
 
-        if (fetchError || !data) {
-          if (fallbackCache && fallbackCache.length > 0) {
-            setError(null);
-          } else {
-            setError("Unable to load map data. Please try again later.");
-            setItems([]);
-            setFiltered([]);
+          if (fetchError || !data) {
+            if (fallbackCache && fallbackCache.length > 0) {
+              setError(null);
+            } else {
+              setError("Unable to load map data. Please try again later.");
+              setItems([]);
+              setFiltered([]);
+            }
+            setIsLoading(false);
+            return;
           }
-          setIsLoading(false);
-          return;
-        }
 
-        // Cast Lite objects to Facility for now since coordinates/etc match.
-        // The components will need to handle missing descriptions if they try to access them.
-        // We'll fix the cache logic to handle Lite objects in a moment or cast it.
-        setCachedFacilities(data as unknown as Facility[]);
-        applyFacilitySnapshot(data as unknown as Facility[]);
-        setError(null);
-        setIsLoading(false);
+          // Cast Lite objects to Facility for now since coordinates/etc match.
+          // The components will need to handle missing descriptions if they try to access them.
+          // We'll fix the cache logic to handle Lite objects in a moment or cast it.
+          setCachedFacilities(data as unknown as Facility[]);
+          applyFacilitySnapshot(data as unknown as Facility[]);
+          setError(null);
+          setIsLoading(false);
+        };
+
+        void Promise.all([fetchFacilities(cached), loadNavigation()]);
+        scheduleRoomsPrefetch();
       };
 
-      void Promise.all([fetchFacilities(cached), loadRooms(), loadNavigation()]);
-    };
+      void load();
 
-    void load();
+      return () => {
+        cancelled = true;
+        if (roomsIdleId !== null && typeof idleWindow.cancelIdleCallback === "function") {
+          idleWindow.cancelIdleCallback(roomsIdleId);
+        }
+        if (roomsTimeoutId !== null) {
+          clearTimeout(roomsTimeoutId);
+        }
+      };
   }, [reloadKey]);
 
   useEffect(() => {
@@ -568,11 +626,13 @@ function MapTab() {
         />
       </div>
 
-      <SuggestAddModal
-        open={suggestOpen}
-        onOpenChange={setSuggestOpen}
-        onSuccess={() => setSuggestOpen(false)}
-      />
+      {suggestOpen && (
+        <SuggestAddModal
+          open={suggestOpen}
+          onOpenChange={setSuggestOpen}
+          onSuccess={() => setSuggestOpen(false)}
+        />
+      )}
     </section>
   );
 }
@@ -1569,11 +1629,13 @@ function MapView({
           </div>
         )}
 
-        <ReportRouteDialog
-          open={routeReportOpen}
-          onOpenChange={setRouteReportOpen}
-          context={reportContext}
-        />
+        {routeReportOpen && (
+          <ReportRouteDialog
+            open={routeReportOpen}
+            onOpenChange={setRouteReportOpen}
+            context={reportContext}
+          />
+        )}
 
         {!hasResults && !error && !isLoading && hasActiveFilters && (
           <div

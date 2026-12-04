@@ -77,8 +77,10 @@ export function FacilityCard({
               src={facility.imageUrl}
               alt={facility.name}
               fill
+              loading="lazy"
+              decoding="async"
               className="object-cover transition-transform duration-300 group-hover:scale-105"
-              sizes="(max-width: 640px) 128px, 192px"
+              sizes="(max-width: 639px) 128px, 192px"
             />
           </button>
         )}
@@ -159,7 +161,7 @@ export function FacilityCard({
         </CardContent>
       </Card>
 
-      {facility.imageUrl && (
+      {zoomOpen && facility.imageUrl && (
         <ImageZoomDialog
           open={zoomOpen}
           onOpenChange={setZoomOpen}

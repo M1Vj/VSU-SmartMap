@@ -2,7 +2,9 @@
 
 ## v2.0.0
 - Add turn-by-turn walking/driving guidance, auto-fit route camera, in-HUD mode switcher, auto-arrival detection, alternate campus routes, and closure detour notices
-- Fix live GPS reroute storms, 60Hz compass DOM thrash, iOS Safari compass resume, closed-gate handoffs, closure date/time bugs, boarding-house popup routing storms, and Leaflet listener rebinding
+- Fix live GPS reroute storms, 60Hz compass DOM thrash, iOS Safari compass resume, closed-gate handoffs, closure date/time bugs, boarding-house popup routing storms, Leaflet listener rebinding, and the infinite bottom-right `"Loading route..."` toast race (delayed loading indicator, Sonner macrotask-safe dismiss, and JSON-body/route timeout caps)
+- Add AI Knowledge categories (9 VSU campus domains, additive migration with non-destructive backfill, category-weighted search, chatbot `[Category]` context, and Grouped/Flat admin filter UI)
+- Optimize site-wide performance: remove 1,277-line `guides.tsx`, Dexie sync-queue, and Cloudflare Turnstile from root layout critical JS; add `AVIF/WebP`, `optimizePackageImports`, immutable icon/image caching, preconnect hints, parallel `/` startup cache reads, lazy-mounted modals, and instant `/directory` cache-hit rendering
 - Add VSU room-code decoding with `?room=` highlighting, offline room lookup, and upcoming events inside facility sheets
 - Upgrade Events with `Asia/Manila` formatting, live status/countdown badges, multi-day end dates, one-click `.ics` export, direct map navigation, and hardened PostgREST query escaping
 - Add persistent boarding-house shortlist, side-by-side comparison tray with move-in cash calculator, 1-tap college walk-time presets, Owner Console shell with listing completeness scores, and admin offering review

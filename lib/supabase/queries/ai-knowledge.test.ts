@@ -2,7 +2,14 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import Module from "node:module";
 import test, { mock } from "node:test";
-import type { AiKnowledgeEntryRow } from "@/lib/types/ai-knowledge";
+import {
+  AI_KNOWLEDGE_CATEGORIES,
+  AI_KNOWLEDGE_CATEGORY_VALUES,
+  DEFAULT_AI_KNOWLEDGE_CATEGORY,
+  getAiKnowledgeCategoryMeta,
+  normalizeAiKnowledgeCategory,
+  type AiKnowledgeEntryRow,
+} from "@/lib/types/ai-knowledge";
 
 const cacheStore = new Map<string, unknown>();
 let updateTagCalls: string[] = [];
@@ -55,6 +62,7 @@ mock.module("@/lib/supabase/server-client", {
               {
                 id: "entry-1",
                 title: "Registrar",
+                category: "registrar",
                 content: "Registrar office hours",
                 keywords: ["registrar"],
                 source: "handbook",
@@ -198,6 +206,7 @@ test("getAiKnowledgeForChatCached does not cache DB errors and returns data once
   const recovered = await getAiKnowledgeForChatCached({ query: "registrar", limit: 5 });
   assert.equal(recovered.error, null);
   assert.equal(recovered.data?.length, 1);
+  assert.equal(recovered.data?.[0]?.category, "registrar");
   assert.equal(cacheStore.size, 1);
   assert.equal(dbCallCount, 2);
 
@@ -230,4 +239,171 @@ test("purgeChatAnswerCache deletes cached answers and never throws on DB error",
 
   deleteShouldFail = true;
   await assert.doesNotReject(() => purgeChatAnswerCache());
+});
+
+test("canonical AI knowledge categories normalize values and expose metadata", () => {
+  assert.equal(DEFAULT_AI_KNOWLEDGE_CATEGORY, "general");
+  assert.deepEqual(
+    AI_KNOWLEDGE_CATEGORIES.map((item) => item.value),
+    [...AI_KNOWLEDGE_CATEGORY_VALUES],
+  );
+  assert.equal(AI_KNOWLEDGE_CATEGORIES.length, 9);
+
+  for (const meta of AI_KNOWLEDGE_CATEGORIES) {
+    assert.ok(meta.label.length > 0);
+    assert.ok(meta.description.length > 0);
+    assert.ok(meta.badgeClassName.length > 0);
+    assert.equal(normalizeAiKnowledgeCategory(meta.value), meta.value);
+    assert.deepEqual(getAiKnowledgeCategoryMeta(meta.value), meta);
+  }
+
+  assert.equal(normalizeAiKnowledgeCategory("  Student Services "), "student_services");
+  assert.equal(normalizeAiKnowledgeCategory("student-services"), "student_services");
+  assert.equal(normalizeAiKnowledgeCategory("REGISTRAR"), "registrar");
+  assert.equal(normalizeAiKnowledgeCategory("unknown_topic"), "general");
+  assert.equal(normalizeAiKnowledgeCategory(null), "general");
+  assert.equal(normalizeAiKnowledgeCategory(undefined), "general");
+  assert.equal(getAiKnowledgeCategoryMeta("unknown").label, "General & Campus Info");
+});
+
+test("toAiKnowledgeEntry normalizes legacy, null, and unknown categories to general", async () => {
+  const { toAiKnowledgeEntry } = await queryModule;
+
+  const legacy = toAiKnowledgeEntry(makeRow(1));
+  assert.equal(legacy.category, "general");
+
+  const unknown = toAiKnowledgeEntry({ ...makeRow(2), category: "not-a-category" });
+  assert.equal(unknown.category, "general");
+
+  const categorized = toAiKnowledgeEntry({ ...makeRow(3), category: "registrar" });
+  assert.equal(categorized.category, "registrar");
+});
+
+test("getAiKnowledgeEntries selects category and applies optional category filter", async () => {
+  const { getAiKnowledgeEntries } = await queryModule;
+  const selectCalls: string[] = [];
+  const eqCalls: Array<[string, unknown]> = [];
+
+  const client = {
+    from() {
+      return {
+        select(columns: string) {
+          selectCalls.push(columns);
+          const chain = {
+            eq(column: string, value: unknown) {
+              eqCalls.push([column, value]);
+              return chain;
+            },
+            order() {
+              return chain;
+            },
+            then(resolve: (value: unknown) => unknown) {
+              return Promise.resolve({
+                data: [
+                  {
+                    ...makeRow(1),
+                    category: "registrar",
+                  },
+                ],
+                error: null,
+              }).then(resolve);
+            },
+          };
+          return chain;
+        },
+      };
+    },
+  };
+
+  const unfiltered = await getAiKnowledgeEntries({ client: client as never });
+  assert.equal(unfiltered.error, null);
+  assert.equal(unfiltered.data?.[0]?.category, "registrar");
+  assert.equal(eqCalls.length, 0);
+  assert.match(selectCalls[0] ?? "", /\bcategory\b/);
+
+  const filtered = await getAiKnowledgeEntries({
+    client: client as never,
+    category: "registrar",
+  });
+  assert.equal(filtered.error, null);
+  assert.deepEqual(eqCalls, [["category", "registrar"]]);
+});
+
+test("createAiKnowledgeEntry and updateAiKnowledgeEntry persist normalized categories without overwriting omitted fields", async () => {
+  const { createAiKnowledgeEntry, updateAiKnowledgeEntry } = await queryModule;
+  const insertedPayloads: Array<Record<string, unknown>> = [];
+  const updatedPayloads: Array<Record<string, unknown>> = [];
+
+  const client = {
+    from() {
+      return {
+        insert(payload: Record<string, unknown>) {
+          insertedPayloads.push(payload);
+          return {
+            select() {
+              return {
+                async single() {
+                  return {
+                    data: {
+                      ...makeRow(1),
+                      ...payload,
+                      id: "created-1",
+                    },
+                    error: null,
+                  };
+                },
+              };
+            },
+          };
+        },
+        update(payload: Record<string, unknown>) {
+          updatedPayloads.push(payload);
+          return {
+            eq() {
+              return {
+                select() {
+                  return {
+                    async single() {
+                      return {
+                        data: {
+                          ...makeRow(1),
+                          ...payload,
+                          id: "entry-1",
+                        },
+                        error: null,
+                      };
+                    },
+                  };
+                },
+              };
+            },
+          };
+        },
+      };
+    },
+  };
+
+  const createdDefault = await createAiKnowledgeEntry(
+    { title: "General FAQ", content: "Campus overview details here." },
+    client as never,
+  );
+  assert.equal(createdDefault.data?.category, "general");
+  assert.equal(insertedPayloads[0]?.category, "general");
+
+  const createdCategorized = await createAiKnowledgeEntry(
+    {
+      title: "Admission Guide",
+      category: "admissions",
+      content: "VSUCAT application steps and enrollment deadlines.",
+    },
+    client as never,
+  );
+  assert.equal(createdCategorized.data?.category, "admissions");
+  assert.equal(insertedPayloads[1]?.category, "admissions");
+
+  await updateAiKnowledgeEntry("entry-1", { isActive: false }, client as never);
+  assert.deepEqual(updatedPayloads[0], { is_active: false });
+
+  await updateAiKnowledgeEntry("entry-1", { category: "policies" }, client as never);
+  assert.deepEqual(updatedPayloads[1], { category: "policies" });
 });

@@ -11,6 +11,11 @@ export type CachedFacilityRef = {
   factHash?: string;
 };
 
+export type CachedPromptFacilityDep = {
+  facilityId: string;
+  factHash: string;
+};
+
 export type FacilityFactRoomInput = {
   roomCode?: string | null;
   name?: string | null;
@@ -59,11 +64,19 @@ export type ChatAnswerCachePayload = {
   question: string;
   content: string;
   facilities?: CachedFacilityRef[];
+  promptFacilityDeps?: CachedPromptFacilityDep[];
   events?: CachedEventRef[];
   eventSetHash?: string;
   boardingHouses?: CachedBoardingHouseRef[];
   model?: string;
 };
+
+type CachedPromptFacilityDepsMeta = {
+  __kind: "prompt_facility_deps";
+  refs: CachedPromptFacilityDep[];
+};
+
+type StoredCachedFacilityEntry = CachedFacilityRef | CachedPromptFacilityDepsMeta;
 
 type CachedEventSetMeta = {
   __kind: "prompt_event_set";
@@ -84,7 +97,7 @@ type ChatAnswerCacheRow = {
   question_hash: string;
   question: string;
   content: string;
-  facilities: CachedFacilityRef[] | null;
+  facilities: StoredCachedFacilityEntry[] | null;
   events: StoredCachedEventEntry[] | null;
   boarding_houses: CachedBoardingHouseRef[] | null;
   model: string | null;
@@ -105,7 +118,7 @@ export function normalizeChatQuestion(question: string): string {
 
 // Bump when prompt/behavior changes make previously cached answers wrong;
 // old rows simply stop matching and expire on their own TTL.
-export const CHAT_ANSWER_CACHE_BEHAVIOR_VERSION = "v7";
+export const CHAT_ANSWER_CACHE_BEHAVIOR_VERSION = "v8";
 
 function compareStrings(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
@@ -290,6 +303,87 @@ export function computeEventSetHash(
   return createHash("sha256").update(JSON.stringify(hashes)).digest("hex");
 }
 
+function isAnySentinelEntry(value: unknown): boolean {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    typeof (value as { __kind?: unknown }).__kind === "string"
+  );
+}
+
+function normalizePromptFacilityDeps(
+  deps: readonly CachedPromptFacilityDep[] | undefined,
+): CachedPromptFacilityDep[] {
+  if (!Array.isArray(deps) || deps.length === 0) {
+    return [];
+  }
+  const byId = new Map<string, string>();
+  for (const dep of deps) {
+    if (
+      typeof dep?.facilityId === "string" &&
+      dep.facilityId.length > 0 &&
+      typeof dep?.factHash === "string" &&
+      dep.factHash.length > 0
+    ) {
+      byId.set(dep.facilityId, dep.factHash);
+    }
+  }
+  return Array.from(byId.entries())
+    .sort(([a], [b]) => compareStrings(a, b))
+    .map(([facilityId, factHash]) => ({ facilityId, factHash }));
+}
+
+function isCachedPromptFacilityDepsMeta(
+  value: unknown,
+): value is CachedPromptFacilityDepsMeta {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    (value as { __kind?: unknown }).__kind === "prompt_facility_deps" &&
+    Array.isArray((value as { refs?: unknown }).refs)
+  );
+}
+
+function serializeCachedFacilitiesColumn(
+  facilities: readonly CachedFacilityRef[] | undefined,
+  promptFacilityDeps: readonly CachedPromptFacilityDep[] | undefined,
+): StoredCachedFacilityEntry[] | null {
+  const entries: StoredCachedFacilityEntry[] = [...(facilities ?? [])];
+  const normalizedDeps = normalizePromptFacilityDeps(promptFacilityDeps);
+  if (normalizedDeps.length > 0) {
+    entries.push({ __kind: "prompt_facility_deps", refs: normalizedDeps });
+  }
+  return entries.length > 0 ? entries : null;
+}
+
+function deserializeCachedFacilitiesColumn(
+  raw: readonly StoredCachedFacilityEntry[] | null | undefined,
+): {
+  facilities?: CachedFacilityRef[];
+  promptFacilityDeps?: CachedPromptFacilityDep[];
+} {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    return {};
+  }
+  const facilities: CachedFacilityRef[] = [];
+  const rawDeps: CachedPromptFacilityDep[] = [];
+  for (const entry of raw) {
+    if (isCachedPromptFacilityDepsMeta(entry)) {
+      rawDeps.push(...entry.refs);
+      continue;
+    }
+    if (isAnySentinelEntry(entry)) {
+      continue;
+    }
+    facilities.push(entry);
+  }
+  const promptFacilityDeps = normalizePromptFacilityDeps(rawDeps);
+  return {
+    ...(facilities.length > 0 ? { facilities } : {}),
+    ...(promptFacilityDeps.length > 0 ? { promptFacilityDeps } : {}),
+  };
+}
+
 function isCachedEventSetMeta(value: unknown): value is CachedEventSetMeta {
   return (
     typeof value === "object" &&
@@ -424,12 +518,16 @@ export async function getCachedChatAnswer(
     if (shouldBypassAnswerCacheForPayload({ boardingHouses: row.boarding_houses })) {
       return null;
     }
+    const { facilities, promptFacilityDeps } = deserializeCachedFacilitiesColumn(
+      row.facilities,
+    );
     const { events, eventSetHash } = deserializeCachedEventsColumn(row.events);
     return {
       questionHash: row.question_hash,
       question: row.question,
       content: row.content,
-      facilities: row.facilities ?? undefined,
+      facilities,
+      ...(promptFacilityDeps ? { promptFacilityDeps } : {}),
       events,
       ...(eventSetHash ? { eventSetHash } : {}),
       boardingHouses: row.boarding_houses ?? undefined,
@@ -460,7 +558,10 @@ export async function upsertCachedChatAnswer(
         question_hash: questionHash,
         question: payload.question,
         content: payload.content,
-        facilities: payload.facilities ?? null,
+        facilities: serializeCachedFacilitiesColumn(
+          payload.facilities,
+          payload.promptFacilityDeps,
+        ),
         events: serializeCachedEventsColumn(payload.events, payload.eventSetHash),
         boarding_houses: payload.boardingHouses ?? null,
         model: payload.model ?? null,

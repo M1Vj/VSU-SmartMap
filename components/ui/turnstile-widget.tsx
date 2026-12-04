@@ -43,6 +43,89 @@ declare global {
 // a generic execution error; both usually clear on a second attempt.
 const MAX_CHALLENGE_RETRIES = 2;
 
+export const TURNSTILE_SCRIPT_SRC =
+  "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
+const TURNSTILE_SCRIPT_MATCH = "challenges.cloudflare.com/turnstile/v0/api.js";
+
+let turnstileScriptPromise: Promise<void> | null = null;
+
+/**
+ * Loads Cloudflare Turnstile on demand the first time a form mounts a widget,
+ * deduplicating concurrent mounts and cleaning up failed script tags so a
+ * later retry can recover cleanly.
+ */
+export function ensureTurnstileScriptLoaded(): Promise<void> {
+  if (typeof window === "undefined" || typeof document === "undefined") {
+    return Promise.resolve();
+  }
+
+  if (window.turnstile) {
+    return Promise.resolve();
+  }
+
+  if (turnstileScriptPromise) {
+    return turnstileScriptPromise;
+  }
+
+  turnstileScriptPromise = new Promise<void>((resolve, reject) => {
+    const existingScript = document.querySelector<HTMLScriptElement>(
+      `script[src*="${TURNSTILE_SCRIPT_MATCH}"]`,
+    );
+
+    if (existingScript) {
+      if (window.turnstile || existingScript.dataset.turnstileLoaded === "true") {
+        resolve();
+        return;
+      }
+
+      const handleLoad = () => {
+        existingScript.dataset.turnstileLoaded = "true";
+        resolve();
+      };
+      const handleError = () => {
+        turnstileScriptPromise = null;
+        reject(new Error("Failed to load Cloudflare Turnstile script"));
+      };
+
+      existingScript.addEventListener("load", handleLoad, { once: true });
+      existingScript.addEventListener("error", handleError, { once: true });
+      return;
+    }
+
+    const script = document.createElement("script");
+    script.src = TURNSTILE_SCRIPT_SRC;
+    script.async = true;
+    script.defer = true;
+
+    script.addEventListener(
+      "load",
+      () => {
+        script.dataset.turnstileLoaded = "true";
+        resolve();
+      },
+      { once: true },
+    );
+
+    script.addEventListener(
+      "error",
+      () => {
+        turnstileScriptPromise = null;
+        script.remove();
+        reject(new Error("Failed to load Cloudflare Turnstile script"));
+      },
+      { once: true },
+    );
+
+    (document.head ?? document.body ?? document.documentElement).appendChild(script);
+  });
+
+  return turnstileScriptPromise;
+}
+
+export function resetTurnstileScriptLoaderForTests(): void {
+  turnstileScriptPromise = null;
+}
+
 const generateIdempotencyKey = () => {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
     return crypto.randomUUID();
@@ -138,7 +221,8 @@ export const TurnstileWidget = memo(function TurnstileWidget({
       return;
     }
 
-    let intervalId: NodeJS.Timeout | undefined;
+    let intervalId: ReturnType<typeof setInterval> | undefined;
+    let pollTimeoutId: ReturnType<typeof setTimeout> | undefined;
     let cancelled = false;
 
     const renderWidget = () => {
@@ -159,19 +243,48 @@ export const TurnstileWidget = memo(function TurnstileWidget({
     if (window.turnstile) {
       renderWidget();
     } else {
-      intervalId = setInterval(() => {
-        if (window.turnstile) {
-          renderWidget();
-          if (intervalId) {
-            clearInterval(intervalId);
+      void ensureTurnstileScriptLoaded()
+        .then(() => {
+          if (cancelled) return;
+          if (window.turnstile) {
+            renderWidget();
+            return;
           }
-        }
-      }, 100);
+          intervalId = setInterval(() => {
+            if (window.turnstile) {
+              renderWidget();
+              if (intervalId) {
+                clearInterval(intervalId);
+                intervalId = undefined;
+              }
+              if (pollTimeoutId) {
+                clearTimeout(pollTimeoutId);
+                pollTimeoutId = undefined;
+              }
+            }
+          }, 100);
+          pollTimeoutId = setTimeout(() => {
+            if (intervalId) {
+              clearInterval(intervalId);
+              intervalId = undefined;
+            }
+          }, 10000);
+        })
+        .catch(() => {
+          if (cancelled) return;
+          captureClientLogEvent({
+            level: "error",
+            eventName: "turnstile.script_load_failed",
+            message: "Cloudflare Turnstile script failed to load",
+          });
+          onError?.("script-load-failed");
+        });
     }
 
     return () => {
       cancelled = true;
       if (intervalId) clearInterval(intervalId);
+      if (pollTimeoutId) clearTimeout(pollTimeoutId);
       if (widgetIdRef.current && window.turnstile) {
         try {
           window.turnstile.remove(widgetIdRef.current);
@@ -181,7 +294,7 @@ export const TurnstileWidget = memo(function TurnstileWidget({
         widgetIdRef.current = null;
       }
     };
-  }, [siteKey, resolvedTheme, buildRenderOptions]);
+  }, [siteKey, resolvedTheme, buildRenderOptions, onError]);
 
   useEffect(() => {
     if (resetSignal === undefined) return;

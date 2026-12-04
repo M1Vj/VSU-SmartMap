@@ -301,7 +301,20 @@ test("v2 security migration revokes direct authenticated boarding-house writes a
   );
   assert.match(
     sql,
-    /commit_outcome TEXT NOT NULL DEFAULT 'pending' CHECK \(commit_outcome IN \('pending', 'committed', 'aborted'\)\)/,
+    /commit_outcome TEXT NOT NULL DEFAULT 'pending' CHECK \(commit_outcome IN \('pending', 'committed', 'aborted', 'unknown'\)\)/,
+  );
+  assert.match(
+    sql,
+    /owner_listing_write_operations_commit_outcome_check CHECK \( commit_outcome IN \('pending', 'committed', 'aborted', 'unknown'\) \)/,
+  );
+  assert.match(
+    sql,
+    /WHEN status = 'reconciled' THEN 'unknown'/,
+  );
+  assert.doesNotMatch(
+    sql,
+    /WHEN status = 'reconciled' AND retired_paths <> '\{\}'::TEXT\[\] THEN 'committed'/,
+    "legacy reconciled rows must be preserved as 'unknown' rather than guessing 'committed' from retired_paths",
   );
   assert.match(
     sql,
@@ -349,6 +362,14 @@ test("v2 security migration revokes direct authenticated boarding-house writes a
   assert.match(sql, /INSERT INTO public\.boarding_house_photos/);
   assert.match(sql, /INSERT INTO public\.boarding_house_moderation_events/);
   assert.match(sql, /UPDATE public\.owner_listing_write_operations SET commit_outcome = 'committed'/);
+  assert.match(
+    sql,
+    /WHERE operation_id = p_operation_id AND commit_outcome = 'pending' AND cleanup_status = 'pending'/,
+  );
+  assert.match(
+    sql,
+    /IF v_op\.commit_outcome NOT IN \('pending', 'aborted'\) THEN RETURN; END IF;/,
+  );
   assert.doesNotMatch(
     sql,
     /ON CONFLICT \(operation_id\) DO UPDATE SET status = 'committed'/,

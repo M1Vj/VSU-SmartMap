@@ -35,13 +35,13 @@ test("getChatQuestionHash produces stable hashes for equivalent questions", () =
 });
 
 test("getChatQuestionHash invalidates entries when release behavior changes", () => {
-  assert.equal(CHAT_ANSWER_CACHE_BEHAVIOR_VERSION, "v7");
-  const legacyV6Hash = createHash("sha256")
-    .update("v6|release-a|where is the library")
+  assert.equal(CHAT_ANSWER_CACHE_BEHAVIOR_VERSION, "v8");
+  const legacyV7Hash = createHash("sha256")
+    .update("v7|release-a|where is the library")
     .digest("hex");
   assert.notEqual(
     getChatQuestionHash("Where is the library?", "release-a"),
-    legacyV6Hash,
+    legacyV7Hash,
   );
   assert.notEqual(
     getChatQuestionHash("Where is the library?", "release-a"),
@@ -790,4 +790,135 @@ test("eventSetHash round-trips through events JSONB sentinel without leaking int
   const hitEmptyCards = await getCachedChatAnswer("hash-empty-set", readEmptyCardsMock.client);
   assert.equal(hitEmptyCards?.events, undefined);
   assert.equal(hitEmptyCards?.eventSetHash, "set-hash-empty");
+});
+
+test("promptFacilityDeps round-trips through facilities JSONB sentinel sorted, deduplicated, and stripped from hit.facilities", async () => {
+  const now = new Date("2026-12-04T06:00:00.000Z");
+  const libCard = {
+    facilityId: "fac-lib",
+    name: "Main Library",
+    factHash: "hash-lib-v1",
+  };
+
+  // 1. With facility card + unsorted/duplicate promptFacilityDeps
+  const withDepsMock = createMockCacheSupabase({});
+  await upsertCachedChatAnswer(
+    "hash-fac-deps",
+    {
+      question: "How do I walk from Registrar to Main Library?",
+      content: "Walk north from the Registrar to reach the Main Library.",
+      facilities: [libCard],
+      promptFacilityDeps: [
+        { facilityId: "fac-reg", factHash: "hash-reg-stale" },
+        { facilityId: "fac-lib", factHash: "hash-lib-v1" },
+        { facilityId: "fac-reg", factHash: "hash-reg-v1" },
+      ],
+      model: "gemini-2.5-flash",
+    },
+    now,
+    withDepsMock.client,
+  );
+
+  assert.equal(withDepsMock.calls.upserts.length, 1);
+  assert.deepEqual(withDepsMock.calls.upserts[0]?.row.facilities, [
+    libCard,
+    {
+      __kind: "prompt_facility_deps",
+      refs: [
+        { facilityId: "fac-lib", factHash: "hash-lib-v1" },
+        { facilityId: "fac-reg", factHash: "hash-reg-v1" },
+      ],
+    },
+  ]);
+
+  const readWithDepsMock = createMockCacheSupabase({
+    row: {
+      question_hash: "hash-fac-deps",
+      question: "How do I walk from Registrar to Main Library?",
+      content: "Walk north from the Registrar to reach the Main Library.",
+      facilities: withDepsMock.calls.upserts[0]?.row.facilities,
+      events: null,
+      boarding_houses: null,
+      model: "gemini-2.5-flash",
+    },
+  });
+  const hitWithDeps = await getCachedChatAnswer("hash-fac-deps", readWithDepsMock.client);
+  assert.deepEqual(hitWithDeps?.facilities, [libCard]);
+  assert.deepEqual(hitWithDeps?.promptFacilityDeps, [
+    { facilityId: "fac-lib", factHash: "hash-lib-v1" },
+    { facilityId: "fac-reg", factHash: "hash-reg-v1" },
+  ]);
+
+  // 2. With 0 facility cards + promptFacilityDeps: hit.facilities stays undefined while deps survive
+  const depOnlyMock = createMockCacheSupabase({});
+  await upsertCachedChatAnswer(
+    "hash-fac-deps-only",
+    {
+      question: "Compare Registrar and Library",
+      content: "Both are in Upper Campus.",
+      promptFacilityDeps: [{ facilityId: "fac-reg", factHash: "hash-reg-v1" }],
+      model: "gemini-2.5-flash",
+    },
+    now,
+    depOnlyMock.client,
+  );
+  assert.deepEqual(depOnlyMock.calls.upserts[0]?.row.facilities, [
+    {
+      __kind: "prompt_facility_deps",
+      refs: [{ facilityId: "fac-reg", factHash: "hash-reg-v1" }],
+    },
+  ]);
+
+  const readDepOnlyMock = createMockCacheSupabase({
+    row: {
+      question_hash: "hash-fac-deps-only",
+      question: "Compare Registrar and Library",
+      content: "Both are in Upper Campus.",
+      facilities: depOnlyMock.calls.upserts[0]?.row.facilities,
+      events: null,
+      boarding_houses: null,
+      model: "gemini-2.5-flash",
+    },
+  });
+  const hitDepOnly = await getCachedChatAnswer("hash-fac-deps-only", readDepOnlyMock.client);
+  assert.equal(hitDepOnly?.facilities, undefined);
+  assert.deepEqual(hitDepOnly?.promptFacilityDeps, [
+    { facilityId: "fac-reg", factHash: "hash-reg-v1" },
+  ]);
+
+  // 3. With empty promptFacilityDeps: no sentinel written to facilities JSONB
+  const emptyDepsMock = createMockCacheSupabase({});
+  await upsertCachedChatAnswer(
+    "hash-no-deps",
+    {
+      question: "Where is Main Library?",
+      content: "Near the Upper Oval.",
+      facilities: [libCard],
+      promptFacilityDeps: [],
+      model: "gemini-2.5-flash",
+    },
+    now,
+    emptyDepsMock.client,
+  );
+  assert.deepEqual(emptyDepsMock.calls.upserts[0]?.row.facilities, [libCard]);
+
+  // 4. Unknown/malformed sentinel entries are stripped and never leak into hit.facilities
+  const malformedSentinelMock = createMockCacheSupabase({
+    row: {
+      question_hash: "hash-malformed",
+      question: "Where is Main Library?",
+      content: "Near the Upper Oval.",
+      facilities: [
+        libCard,
+        { __kind: "prompt_facility_deps", refs: "corrupted" },
+        { __kind: "future_meta", extra: true },
+      ],
+      events: null,
+      boarding_houses: null,
+      model: "gemini-2.5-flash",
+    },
+  });
+  const hitMalformed = await getCachedChatAnswer("hash-malformed", malformedSentinelMock.client);
+  assert.deepEqual(hitMalformed?.facilities, [libCard]);
+  assert.equal(hitMalformed?.promptFacilityDeps, undefined);
 });

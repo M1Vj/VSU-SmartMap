@@ -27,7 +27,7 @@ type OperationRecord = {
   operation_id: string;
   listing_id?: string;
   actor_id?: string;
-  commit_outcome: "pending" | "committed" | "aborted";
+  commit_outcome: "pending" | "committed" | "aborted" | "unknown";
   cleanup_status: "pending" | "claimed" | "reconciled";
   cleanup_claim_token?: string | null;
   cleanup_claimed_at?: string | null;
@@ -72,6 +72,9 @@ type MockState = {
   // Create-listing controls
   photoInsertError: { message: string } | null;
   thumbnailUpdateError: { message: string } | null;
+  listingDeleteError: { message: string } | null;
+  listingDeleteReturnsNull: boolean;
+  listingDeleteThrows: Error | null;
   // State tracking
   docs: DocRecord[];
   events: string[];
@@ -80,6 +83,7 @@ type MockState = {
   removedPaths: string[];
   deletedDocIds: string[];
   deletedListingIds: string[];
+  deletedListingFilters: Array<Record<string, unknown>>;
   redirectCalls: string[];
   notifications: number;
   revalidatedPaths: string[];
@@ -123,6 +127,9 @@ const state: MockState = {
   storageRemoveThrows: null,
   photoInsertError: null,
   thumbnailUpdateError: null,
+  listingDeleteError: null,
+  listingDeleteReturnsNull: false,
+  listingDeleteThrows: null,
   docs: [],
   events: [],
   rpcCalls: [],
@@ -130,6 +137,7 @@ const state: MockState = {
   removedPaths: [],
   deletedDocIds: [],
   deletedListingIds: [],
+  deletedListingFilters: [],
   redirectCalls: [],
   notifications: 0,
   revalidatedPaths: [],
@@ -173,6 +181,9 @@ function resetState(overrides?: Partial<MockState>) {
   state.storageRemoveThrows = null;
   state.photoInsertError = null;
   state.thumbnailUpdateError = null;
+  state.listingDeleteError = null;
+  state.listingDeleteReturnsNull = false;
+  state.listingDeleteThrows = null;
   state.docs = [];
   state.events = [];
   state.rpcCalls = [];
@@ -180,6 +191,7 @@ function resetState(overrides?: Partial<MockState>) {
   state.removedPaths = [];
   state.deletedDocIds = [];
   state.deletedListingIds = [];
+  state.deletedListingFilters = [];
   state.redirectCalls = [];
   state.notifications = 0;
   state.revalidatedPaths = [];
@@ -260,7 +272,9 @@ function createMockServiceClient() {
           return { data: [], error: null };
         }
         if (abortIfPending) {
-          if (opRow.commit_outcome === "committed") return { data: [], error: null };
+          if (opRow.commit_outcome !== "pending" && opRow.commit_outcome !== "aborted") {
+            return { data: [], error: null };
+          }
           opRow.commit_outcome = "aborted";
         } else if (opRow.commit_outcome !== "committed") {
           return { data: [], error: null };
@@ -528,9 +542,23 @@ function createMockServiceClient() {
             return { data: { id: LISTING_UUID }, error: null };
           }
           if (op === "delete") {
-            state.deletedListingIds.push(String(eqFilters.id ?? ""));
-            state.events.push(`db:listings:delete:${String(eqFilters.id ?? "")}`);
-            return { data: null, error: null };
+            const targetId = String(eqFilters.id ?? "");
+            state.deletedListingFilters.push({ ...eqFilters });
+            if (state.listingDeleteThrows) {
+              state.events.push(`db:listings:delete-throw:${targetId}`);
+              throw state.listingDeleteThrows;
+            }
+            if (state.listingDeleteError) {
+              state.events.push(`db:listings:delete-error:${targetId}`);
+              return { data: null, error: state.listingDeleteError };
+            }
+            if (state.listingDeleteReturnsNull) {
+              state.events.push(`db:listings:delete-miss:${targetId}`);
+              return { data: null, error: null };
+            }
+            state.deletedListingIds.push(targetId);
+            state.events.push(`db:listings:delete:${targetId}`);
+            return { data: { id: targetId }, error: null };
           }
           if (op === "update") {
             if (state.thumbnailUpdateError && payload && "thumbnail_url" in payload) {
@@ -1240,7 +1268,31 @@ function makeCreateListingFormData(): FormData {
   return fd;
 }
 
-test("createOwnerListing returns { error }, cleans up uploads & draft, and does NOT redirect when gallery upload fails", async () => {
+test("updateOwnerListing NEVER treats a historical 'unknown' commit_outcome receipt as committed", async () => {
+  resetState({
+    listingRpcError: { code: "40001", message: "listing_operation_not_staged" },
+    onListingRpcCall: (args) => {
+      const opId = String(args.p_operation_id);
+      state.operations.set(opId, {
+        operation_id: opId,
+        listing_id: LISTING_UUID,
+        commit_outcome: "unknown",
+        cleanup_status: "reconciled",
+        staged_paths: (args.p_staged_paths as string[]) ?? [],
+        retired_paths: (args.p_retired_paths as string[]) ?? [],
+        reconciled_at: "2026-12-04T07:05:00.000Z",
+      });
+    },
+  });
+  const { updateOwnerListing } = await ownerActions;
+
+  const result = await updateOwnerListing(LISTING_UUID, makeListingUpdateFormData());
+  assert.match(result.error ?? "", /could not confirm.*refresh/i);
+  assert.equal(result.message, undefined);
+  assert.deepEqual(state.removedPaths, [], "must not delete any media when commit_outcome is unknown");
+});
+
+test("createOwnerListing returns { error }, deletes draft strictly BEFORE storage.remove, and does NOT redirect when gallery upload fails", async () => {
   // Attempt 0 = offering image succeeds; attempt 1 = gallery photo upload fails.
   resetState({
     existingPhotos: [],
@@ -1252,11 +1304,21 @@ test("createOwnerListing returns { error }, cleans up uploads & draft, and does 
   assert.match(result.error ?? "", /could not upload your photos/i);
   assert.deepEqual(state.redirectCalls, [], "must NOT redirect when gallery upload fails");
   assert.deepEqual(state.deletedListingIds, [LISTING_UUID], "must roll back draft listing on gallery failure");
+  assert.deepEqual(state.deletedListingFilters, [
+    { id: LISTING_UUID, owner_id: "owner-profile-1", status: "draft" },
+  ]);
   assert.equal(state.uploadedPaths.length, 1);
   assert.deepEqual(state.removedPaths, state.uploadedPaths, "must clean up uploaded offering image");
+
+  const deleteIdx = state.events.indexOf(`db:listings:delete:${LISTING_UUID}`);
+  const removeIdx = state.events.findIndex((e) => e.startsWith("storage:remove:"));
+  assert.ok(
+    deleteIdx >= 0 && removeIdx > deleteIdx,
+    `Expected draft DB delete strictly BEFORE storage.remove, got: ${state.events.join(" -> ")}`,
+  );
 });
 
-test("createOwnerListing returns { error }, cleans up uploads & draft, and does NOT redirect when gallery photo DB commit fails", async () => {
+test("createOwnerListing returns { error }, deletes draft strictly BEFORE storage.remove, and does NOT redirect when gallery photo DB commit fails", async () => {
   resetState({
     existingPhotos: [],
     photoInsertError: { message: "db constraint failure" },
@@ -1269,6 +1331,78 @@ test("createOwnerListing returns { error }, cleans up uploads & draft, and does 
   assert.deepEqual(state.deletedListingIds, [LISTING_UUID], "must roll back draft listing");
   assert.equal(state.uploadedPaths.length, 2);
   assert.deepEqual([...state.removedPaths].sort(), [...state.uploadedPaths].sort());
+
+  const deleteIdx = state.events.indexOf(`db:listings:delete:${LISTING_UUID}`);
+  const removeIdx = state.events.findIndex((e) => e.startsWith("storage:remove:"));
+  assert.ok(
+    deleteIdx >= 0 && removeIdx > deleteIdx,
+    `Expected draft DB delete strictly BEFORE storage.remove, got: ${state.events.join(" -> ")}`,
+  );
+});
+
+test("createOwnerListing keeps uploaded photos, revalidates /owner, and returns draft recovery instructions when draft deletion errors", async () => {
+  resetState({
+    existingPhotos: [],
+    uploadBehaviorByAttempt: ["ok", "error"],
+    listingDeleteError: { message: "transient delete failure" },
+  });
+  const { createOwnerListing } = await ownerActions;
+
+  const result = await createOwnerListing(makeCreateListingFormData());
+  assert.deepEqual(state.redirectCalls, [], "must NOT redirect when rollback fails");
+  assert.deepEqual(state.deletedListingIds, [], "draft was not deleted");
+  assert.equal(state.uploadedPaths.length, 1);
+  assert.deepEqual(state.removedPaths, [], "must NOT delete Storage photos when draft deletion fails");
+  assert.equal(
+    state.events.some((e) => e.startsWith("storage:remove:")),
+    false,
+    "must make ZERO storage.remove calls when draft deletion fails",
+  );
+  assert.ok(
+    state.revalidatedPaths.includes("/owner"),
+    "must revalidate /owner so owner immediately sees the kept draft",
+  );
+  assert.ok(result.error?.includes("Sunset Dormitory"), "error must identify the kept draft name");
+  assert.ok(result.error?.includes(LISTING_UUID), "error must identify the kept draft ID");
+  assert.ok(result.error?.includes("/owner"), "error must direct owner to /owner for recovery");
+});
+
+test("createOwnerListing keeps all uploaded photos, revalidates /owner, and returns draft recovery instructions when draft deletion returns null or throws", async () => {
+  const { createOwnerListing } = await ownerActions;
+
+  // Case 1: thumbnail sync fails and draft deletion confirms 0 rows (null).
+  resetState({
+    existingPhotos: [],
+    thumbnailUpdateError: { message: "thumbnail update timeout" },
+    listingDeleteReturnsNull: true,
+  });
+  const nullResult = await createOwnerListing(makeCreateListingFormData());
+  assert.deepEqual(state.redirectCalls, []);
+  assert.deepEqual(state.deletedListingIds, []);
+  assert.equal(state.uploadedPaths.length, 2);
+  assert.deepEqual(state.removedPaths, []);
+  assert.equal(state.events.some((e) => e.startsWith("storage:remove:")), false);
+  assert.ok(state.revalidatedPaths.includes("/owner"));
+  assert.ok(nullResult.error?.includes("Sunset Dormitory"));
+  assert.ok(nullResult.error?.includes(LISTING_UUID));
+  assert.ok(nullResult.error?.includes("/owner"));
+
+  // Case 2: gallery photo DB insert fails and draft deletion throws.
+  resetState({
+    existingPhotos: [],
+    photoInsertError: { message: "db connection reset" },
+    listingDeleteThrows: new Error("ECONNRESET during draft delete"),
+  });
+  const throwResult = await createOwnerListing(makeCreateListingFormData());
+  assert.deepEqual(state.redirectCalls, []);
+  assert.deepEqual(state.deletedListingIds, []);
+  assert.equal(state.uploadedPaths.length, 2);
+  assert.deepEqual(state.removedPaths, []);
+  assert.equal(state.events.some((e) => e.startsWith("storage:remove:")), false);
+  assert.ok(state.revalidatedPaths.includes("/owner"));
+  assert.ok(throwResult.error?.includes("Sunset Dormitory"));
+  assert.ok(throwResult.error?.includes(LISTING_UUID));
+  assert.ok(throwResult.error?.includes("/owner"));
 });
 
 test("createOwnerListing redirects to /owner when listing, offerings, and gallery photos all succeed", async () => {

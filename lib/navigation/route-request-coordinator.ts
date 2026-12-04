@@ -11,8 +11,9 @@ interface RouteRequestCallbacks<Result> {
 
 interface StartRouteRequest<Result> {
   loadingMessage?: string;
+  loadingDelayMs?: number;
   successMessage?: string;
-  errorMessage?: string;
+  errorMessage?: string | ((error: unknown) => string);
   sessionId?: number;
   isSuccessAnnounced?: () => boolean;
   shouldAnnounceSuccess?: () => boolean;
@@ -31,6 +32,8 @@ interface ActiveRequest {
   successToastTracked: boolean;
   isSuccessAnnounced?: () => boolean;
   requestId: number;
+  loadingTimer: ReturnType<typeof setTimeout> | null;
+  settled: boolean;
 }
 
 let nextToastId = 0;
@@ -41,7 +44,16 @@ export function createRouteRequestCoordinator<Result>(
 ) {
   let active: ActiveRequest | null = null;
 
+  const clearLoadingTimer = (request: ActiveRequest) => {
+    if (request.loadingTimer !== null) {
+      clearTimeout(request.loadingTimer);
+      request.loadingTimer = null;
+    }
+  };
+
   const cancel = (request: ActiveRequest) => {
+    request.settled = true;
+    clearLoadingTimer(request);
     request.controller.abort();
     if (request.toastVisible) {
       const preserveSuccess =
@@ -71,16 +83,30 @@ export function createRouteRequestCoordinator<Result>(
         successToastTracked: false,
         isSuccessAnnounced: options.isSuccessAnnounced,
         requestId: options.requestId ?? ++nextRequestId,
+        loadingTimer: null,
+        settled: false,
       };
       active = request;
       if (options.resolve) callbacks.requestStarted?.(request.requestId);
       callbacks.clear();
 
       const isSuccessAnnounced = options.isSuccessAnnounced?.() === true;
+      const loadingDelayMs = options.loadingDelayMs ?? 0;
       if (options.loadingMessage && !isSuccessAnnounced) {
-        callbacks.loading(options.loadingMessage, request.id);
-        request.toastVisible = true;
-        request.toastType = "loading";
+        if (loadingDelayMs > 0) {
+          const message = options.loadingMessage;
+          request.loadingTimer = setTimeout(() => {
+            request.loadingTimer = null;
+            if (active !== request || request.controller.signal.aborted || request.settled) return;
+            callbacks.loading(message, request.id);
+            request.toastVisible = true;
+            request.toastType = "loading";
+          }, loadingDelayMs);
+        } else {
+          callbacks.loading(options.loadingMessage, request.id);
+          request.toastVisible = true;
+          request.toastType = "loading";
+        }
       }
 
       if (options.resolve) {
@@ -89,6 +115,8 @@ export function createRouteRequestCoordinator<Result>(
           if (active !== request || request.controller.signal.aborted) return;
           const result = await options.resolve!(request.controller.signal);
           if (active !== request || request.controller.signal.aborted) return;
+          request.settled = true;
+          clearLoadingTimer(request);
           callbacks.publish(result, request.requestId);
           if (options.shouldAnnounceSuccess && !options.shouldAnnounceSuccess()) {
             if (request.toastVisible) {
@@ -106,11 +134,17 @@ export function createRouteRequestCoordinator<Result>(
         })()
           .catch((error: unknown) => {
             if (active !== request || request.controller.signal.aborted) return;
+            request.settled = true;
+            clearLoadingTimer(request);
             options.onError?.();
             callbacks.reportError?.(error, request.requestId);
             callbacks.clear();
+            const resolvedErrorMessage =
+              typeof options.errorMessage === "function"
+                ? options.errorMessage(error)
+                : options.errorMessage;
             callbacks.error(
-              options.errorMessage ?? "No route found. External routing may be unavailable.",
+              resolvedErrorMessage ?? "No route found. External routing may be unavailable.",
               request.id,
             );
             request.toastVisible = true;

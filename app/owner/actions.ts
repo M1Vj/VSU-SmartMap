@@ -836,36 +836,48 @@ export async function createOwnerListing(formData: FormData): Promise<ActionResu
     return { error: GENERIC_SAVE_ERROR };
   }
 
-  // New listing has zero existing offering photos in DB.
-  const offeringBuild = await buildOfferingRowsWithImages(
-    serviceClient,
-    listing.id,
-    parsed.data.offerings,
-    parsed.data.occupancyPolicies[0],
-    formData,
-    new Set<string>(),
-  );
-  if ("error" in offeringBuild) {
-    const { error: cleanupError } = await serviceClient
-      .from("boarding_house_listings")
-      .delete()
-      .eq("id", listing.id);
-    if (cleanupError) {
-      console.error("createOwnerListing orphan cleanup failed", cleanupError);
+  const rollbackCreatedListing = async (
+    uploadedPaths: string[],
+    fallbackError: string,
+    failureReason = "Photos could not be saved",
+  ): Promise<ActionResult> => {
+    let draftDeleted = false;
+    try {
+      const { data: deletedRow, error: deleteError } = await serviceClient
+        .from("boarding_house_listings")
+        .delete()
+        .eq("id", listing.id)
+        .eq("owner_id", ownerProfile.id)
+        .eq("status", "draft")
+        .select("id")
+        .maybeSingle();
+      if (deleteError) {
+        console.error("createOwnerListing orphan cleanup failed", deleteError);
+      } else if (deletedRow?.id === listing.id) {
+        draftDeleted = true;
+      } else {
+        console.error(
+          "createOwnerListing orphan cleanup did not confirm draft deletion",
+          { listingId: listing.id },
+        );
+      }
+    } catch (cleanupThrown) {
+      console.error("createOwnerListing orphan cleanup threw", cleanupThrown);
     }
-    return { error: offeringBuild.error };
-  }
 
-  const { error: offeringError } = await serviceClient
-    .from("boarding_house_offerings")
-    .insert(offeringBuild.rows);
+    if (!draftDeleted) {
+      revalidatePath("/owner");
+      return {
+        error: `${failureReason} and automatic draft cleanup did not complete. Your draft listing "${parsed.data.name}" (ID: ${listing.id}) was kept in your owner dashboard—open it from /owner to finish uploading photos or delete it before trying again.`,
+      };
+    }
 
-  const rollbackCreatedListing = async (uploadedPaths: string[]) => {
-    if (uploadedPaths.length > 0) {
+    const uniqueUploadedPaths = Array.from(new Set(uploadedPaths));
+    if (uniqueUploadedPaths.length > 0) {
       try {
         const { error: storageCleanupError } = await serviceClient.storage
           .from(PHOTO_BUCKET)
-          .remove(uploadedPaths);
+          .remove(uniqueUploadedPaths);
         if (storageCleanupError) {
           console.error(
             "createOwnerListing storage rollback failed",
@@ -879,19 +891,37 @@ export async function createOwnerListing(formData: FormData): Promise<ActionResu
         );
       }
     }
-    const { error: cleanupError } = await serviceClient
-      .from("boarding_house_listings")
-      .delete()
-      .eq("id", listing.id);
-    if (cleanupError) {
-      console.error("createOwnerListing orphan cleanup failed", cleanupError);
-    }
+
+    return { error: fallbackError };
   };
+
+  // New listing has zero existing offering photos in DB.
+  const offeringBuild = await buildOfferingRowsWithImages(
+    serviceClient,
+    listing.id,
+    parsed.data.offerings,
+    parsed.data.occupancyPolicies[0],
+    formData,
+    new Set<string>(),
+  );
+  if ("error" in offeringBuild) {
+    return rollbackCreatedListing(
+      offeringBuild.uploadedPaths ?? [],
+      offeringBuild.error,
+    );
+  }
+
+  const { error: offeringError } = await serviceClient
+    .from("boarding_house_offerings")
+    .insert(offeringBuild.rows);
 
   if (offeringError) {
     console.error("createOwnerListing offering insert failed", offeringError);
-    await rollbackCreatedListing(offeringBuild.uploadedPaths);
-    return { error: GENERIC_SAVE_ERROR };
+    return rollbackCreatedListing(
+      offeringBuild.uploadedPaths,
+      GENERIC_SAVE_ERROR,
+      "Listing details could not be saved",
+    );
   }
 
   const photoPlan = await prepareListingPhotoSync(
@@ -901,8 +931,10 @@ export async function createOwnerListing(formData: FormData): Promise<ActionResu
   );
   if ("error" in photoPlan) {
     console.error("createOwnerListing photo prepare failed", photoPlan.error);
-    await rollbackCreatedListing(offeringBuild.uploadedPaths);
-    return { error: photoPlan.error };
+    return rollbackCreatedListing(
+      [...offeringBuild.uploadedPaths, ...(photoPlan.uploadedPaths ?? [])],
+      photoPlan.error,
+    );
   }
 
   const commitResult = await commitListingPhotoSync(
@@ -913,8 +945,10 @@ export async function createOwnerListing(formData: FormData): Promise<ActionResu
   );
   if ("error" in commitResult) {
     console.error("createOwnerListing photo commit failed", commitResult.error);
-    await rollbackCreatedListing(offeringBuild.uploadedPaths);
-    return { error: commitResult.error };
+    return rollbackCreatedListing(
+      [...offeringBuild.uploadedPaths, ...photoPlan.uploadedPaths],
+      commitResult.error,
+    );
   }
 
   if (photoPlan.thumbnailPath) {
@@ -924,11 +958,10 @@ export async function createOwnerListing(formData: FormData): Promise<ActionResu
       .eq("id", listing.id);
     if (thumbError) {
       console.error("createOwnerListing thumbnail sync failed", thumbError);
-      await rollbackCreatedListing([
-        ...offeringBuild.uploadedPaths,
-        ...photoPlan.uploadedPaths,
-      ]);
-      return { error: GENERIC_SAVE_ERROR };
+      return rollbackCreatedListing(
+        [...offeringBuild.uploadedPaths, ...photoPlan.uploadedPaths],
+        GENERIC_SAVE_ERROR,
+      );
     }
   }
 
@@ -1821,12 +1854,13 @@ async function planListingPhotoSync(
 
 // Phase 1: validate manifest & files, inspect/normalize new photos via Sharp,
 // and upload new objects to Storage without mutating existing DB photo rows or
-// deleting approved Storage objects. Cleans up partial uploads on failure.
+// deleting approved Storage objects. Returns any partial uploadedPaths on
+// failure so the caller can remove them strictly AFTER confirming draft cleanup.
 async function prepareListingPhotoSync(
   serviceClient: ReturnType<typeof getSupabaseServiceRoleClient>,
   listingId: string,
   formData: FormData,
-): Promise<PreparedListingPhotoSync | { error: string }> {
+): Promise<PreparedListingPhotoSync | { error: string; uploadedPaths?: string[] }> {
   const planned = await planListingPhotoSync(serviceClient, listingId, formData);
   if ("error" in planned) return planned;
 
@@ -1837,10 +1871,10 @@ async function prepareListingPhotoSync(
       .upload(item.path, item.photo.bytes, { contentType: item.photo.contentType, upsert: false });
     if (uploadError) {
       console.error("prepareListingPhotoSync upload failed", uploadError);
-      if (uploadedPaths.length > 0) {
-        await serviceClient.storage.from(PHOTO_BUCKET).remove(uploadedPaths);
-      }
-      return { error: "Could not upload your photos. Please try again." };
+      return {
+        error: "Could not upload your photos. Please try again.",
+        uploadedPaths,
+      };
     }
     uploadedPaths.push(item.path);
   }
@@ -1899,23 +1933,14 @@ function buildAtomicPhotosPayload(
 
 // Phase 2: commit boarding_house_photos deletes/updates/inserts and remove
 // old deleted gallery objects from Storage after listing & offering updates succeed.
+// Leaves new upload cleanup to the caller so Storage objects are removed only
+// after DB rollback/draft deletion is confirmed.
 async function commitListingPhotoSync(
   serviceClient: ReturnType<typeof getSupabaseServiceRoleClient>,
   listingId: string,
   listingName: string,
   plan: PreparedListingPhotoSync,
 ): Promise<{ committed: true } | { error: string }> {
-  const cleanupNewUploads = async () => {
-    if (plan.uploadedPaths.length > 0) {
-      const { error: removeError } = await serviceClient.storage
-        .from(PHOTO_BUCKET)
-        .remove(plan.uploadedPaths);
-      if (removeError) {
-        console.error("commitListingPhotoSync upload rollback failed", removeError);
-      }
-    }
-  };
-
   if (plan.removedPhotos.length > 0) {
     const removedIds = plan.removedPhotos.map((photo) => photo.id);
     const { error: deleteRowError } = await serviceClient
@@ -1924,7 +1949,6 @@ async function commitListingPhotoSync(
       .in("id", removedIds);
     if (deleteRowError) {
       console.error("commitListingPhotoSync delete rows failed", deleteRowError);
-      await cleanupNewUploads();
       return { error: GENERIC_SAVE_ERROR };
     }
   }
@@ -1943,7 +1967,6 @@ async function commitListingPhotoSync(
         .eq("id", entry.id);
       if (reorderError) {
         console.error("commitListingPhotoSync reorder failed", reorderError);
-        await cleanupNewUploads();
         return { error: GENERIC_SAVE_ERROR };
       }
     } else {
@@ -1966,7 +1989,6 @@ async function commitListingPhotoSync(
       .insert(inserts);
     if (insertError) {
       console.error("commitListingPhotoSync insert failed", insertError);
-      await cleanupNewUploads();
       return { error: GENERIC_SAVE_ERROR };
     }
   }
@@ -2121,7 +2143,8 @@ async function planOfferingRowsWithImages(
 // Build the offering rows for a listing, resolving each row's optional room image:
 // "keep" reuses an existing path strictly validated against both the DB set and
 // `<listingId>/rooms/<hex>.webp`, "new" inspects/normalizes via Sharp to WebP,
-// and "none" clears it. Uploaded objects are cleaned up on failure.
+// and "none" clears it. Returns any partial uploadedPaths on failure so the
+// caller can remove them strictly AFTER confirming draft cleanup.
 async function buildOfferingRowsWithImages(
   serviceClient: ReturnType<typeof getSupabaseServiceRoleClient>,
   listingId: string,
@@ -2130,7 +2153,8 @@ async function buildOfferingRowsWithImages(
   formData: FormData,
   allowedExistingImagePaths: ReadonlySet<string>,
 ): Promise<
-  { rows: Array<Record<string, unknown>>; uploadedPaths: string[] } | { error: string }
+  | { rows: Array<Record<string, unknown>>; uploadedPaths: string[] }
+  | { error: string; uploadedPaths?: string[] }
 > {
   const planned = await planOfferingRowsWithImages(
     listingId,
@@ -2151,10 +2175,10 @@ async function buildOfferingRowsWithImages(
       });
     if (uploadError) {
       console.error("buildOfferingRowsWithImages upload failed", uploadError);
-      if (uploadedPaths.length > 0) {
-        await serviceClient.storage.from(PHOTO_BUCKET).remove(uploadedPaths);
-      }
-      return { error: "Could not upload your room photos. Please try again." };
+      return {
+        error: "Could not upload your room photos. Please try again.",
+        uploadedPaths,
+      };
     }
     uploadedPaths.push(item.path);
   }

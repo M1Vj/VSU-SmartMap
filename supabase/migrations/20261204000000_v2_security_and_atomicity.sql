@@ -960,7 +960,7 @@ CREATE TABLE IF NOT EXISTS public.owner_listing_write_operations (
   listing_id UUID NOT NULL REFERENCES public.boarding_house_listings(id) ON DELETE CASCADE,
   actor_id UUID NOT NULL,
   commit_outcome TEXT NOT NULL DEFAULT 'pending'
-    CHECK (commit_outcome IN ('pending', 'committed', 'aborted')),
+    CHECK (commit_outcome IN ('pending', 'committed', 'aborted', 'unknown')),
   cleanup_status TEXT NOT NULL DEFAULT 'pending'
     CHECK (cleanup_status IN ('pending', 'claimed', 'reconciled')),
   cleanup_claim_token UUID,
@@ -983,6 +983,12 @@ ALTER TABLE public.owner_listing_write_operations
   ADD COLUMN IF NOT EXISTS cleanup_claim_token UUID,
   ADD COLUMN IF NOT EXISTS cleanup_claimed_at TIMESTAMPTZ;
 
+ALTER TABLE public.owner_listing_write_operations
+  DROP CONSTRAINT IF EXISTS owner_listing_write_operations_commit_outcome_check,
+  DROP CONSTRAINT IF EXISTS owner_listing_write_operations_cleanup_status_check,
+  DROP CONSTRAINT IF EXISTS owner_listing_write_operations_claim_pair_check,
+  DROP CONSTRAINT IF EXISTS owner_listing_write_operations_claimed_state_check;
+
 DO $$
 BEGIN
   IF EXISTS (
@@ -992,13 +998,15 @@ BEGIN
       AND table_name = 'owner_listing_write_operations'
       AND column_name = 'status'
   ) THEN
+    -- Preserve historical 'reconciled' rows as 'unknown' rather than guessing
+    -- commit success from retired_paths (earlier staging recorded retired_paths
+    -- before commit, and pure additions can commit with empty retired_paths).
     EXECUTE $sql$
       UPDATE public.owner_listing_write_operations
       SET commit_outcome = CASE
             WHEN status = 'committed' THEN 'committed'
             WHEN status = 'aborted' THEN 'aborted'
-            WHEN status = 'reconciled' AND retired_paths <> '{}'::TEXT[] THEN 'committed'
-            WHEN status = 'reconciled' THEN 'aborted'
+            WHEN status = 'reconciled' THEN 'unknown'
             ELSE 'pending'
           END,
           cleanup_status = CASE
@@ -1012,14 +1020,8 @@ BEGIN
 END $$;
 
 ALTER TABLE public.owner_listing_write_operations
-  DROP CONSTRAINT IF EXISTS owner_listing_write_operations_commit_outcome_check,
-  DROP CONSTRAINT IF EXISTS owner_listing_write_operations_cleanup_status_check,
-  DROP CONSTRAINT IF EXISTS owner_listing_write_operations_claim_pair_check,
-  DROP CONSTRAINT IF EXISTS owner_listing_write_operations_claimed_state_check;
-
-ALTER TABLE public.owner_listing_write_operations
   ADD CONSTRAINT owner_listing_write_operations_commit_outcome_check CHECK (
-    commit_outcome IN ('pending', 'committed', 'aborted')
+    commit_outcome IN ('pending', 'committed', 'aborted', 'unknown')
   ),
   ADD CONSTRAINT owner_listing_write_operations_cleanup_status_check CHECK (
     cleanup_status IN ('pending', 'claimed', 'reconciled')
@@ -1513,7 +1515,7 @@ BEGIN
   END IF;
 
   IF COALESCE(p_abort_if_pending, false) THEN
-    IF v_op.commit_outcome = 'committed' THEN
+    IF v_op.commit_outcome NOT IN ('pending', 'aborted') THEN
       RETURN;
     END IF;
     v_next_outcome := 'aborted';

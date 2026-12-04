@@ -200,3 +200,62 @@ test("create, update, and delete revalidate AI knowledge cache, purge chat answe
     "/admin/ai-knowledge",
   ]);
 });
+
+test("createAiKnowledgeAction defaults category to general and accepts explicit valid categories", async () => {
+  const { createAiKnowledgeAction } = await actionsModule;
+
+  const defaultRes = await createAiKnowledgeAction({
+    title: "Campus Wi-Fi",
+    content: "Connect to the campus Wi-Fi network using your student credentials.",
+  });
+  assert.equal(defaultRes.error, undefined);
+  assert.equal((createCalls[0]?.input as Record<string, unknown>)?.category, "general");
+
+  const explicitRes = await createAiKnowledgeAction({
+    title: "Scholarship Renewal",
+    category: "student_services",
+    content: "Submit scholarship renewal requirements to USSO before the semester cutoff.",
+    keywords: ["usso", "scholarship"],
+    priority: 20,
+  });
+  assert.equal(explicitRes.error, undefined);
+  assert.equal((createCalls[1]?.input as Record<string, unknown>)?.category, "student_services");
+});
+
+test("create and update actions reject invalid category values with category guidance", async () => {
+  const { createAiKnowledgeAction, updateAiKnowledgeAction } = await actionsModule;
+
+  const invalidCreate = await createAiKnowledgeAction({
+    title: "Campus Policy",
+    category: "not_a_real_category",
+    content: "Campus policy content with sufficient length to pass content validation.",
+  });
+  assert.ok(invalidCreate.error);
+  assert.match(invalidCreate.error, /category/i);
+
+  const invalidUpdate = await updateAiKnowledgeAction(VALID_UUID, {
+    category: "bogus",
+  });
+  assert.ok(invalidUpdate.error);
+  assert.match(invalidUpdate.error, /category/i);
+
+  assert.equal(createCalls.length, 0);
+  assert.equal(updateCalls.length, 0);
+  assert.equal(revalidateCacheCalls, 0);
+});
+
+test("updateAiKnowledgeAction supports partial recategorization and active toggles without clobbering omitted fields", async () => {
+  const { updateAiKnowledgeAction } = await actionsModule;
+
+  const recategorizeRes = await updateAiKnowledgeAction(VALID_UUID, {
+    category: "registrar",
+  });
+  assert.equal(recategorizeRes.error, undefined);
+  assert.deepEqual(updateCalls[0]?.input, { category: "registrar" });
+
+  const toggleActiveRes = await updateAiKnowledgeAction(VALID_UUID, {
+    isActive: false,
+  });
+  assert.equal(toggleActiveRes.error, undefined);
+  assert.deepEqual(updateCalls[1]?.input, { isActive: false });
+});

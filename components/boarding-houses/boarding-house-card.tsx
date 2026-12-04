@@ -88,6 +88,8 @@ export function BoardingHouseCard({
                 fill
                 unoptimized={isSignedSupabaseUrl(listing.thumbnailUrl)}
                 sizes="64px"
+                loading="lazy"
+                decoding="async"
                 className="object-cover"
               />
             ) : (
@@ -209,7 +211,9 @@ export function BoardingHouseCard({
               alt={listing.name}
               fill
               unoptimized={isSignedSupabaseUrl(listing.thumbnailUrl)}
-              sizes="(min-width: 1280px) 33vw, (min-width: 640px) 50vw, 100vw"
+              sizes="(min-width: 1280px) 380px, (min-width: 1024px) 36vw, (min-width: 640px) 50vw, 100vw"
+              loading="lazy"
+              decoding="async"
               className="object-cover transition duration-300 group-hover:scale-[1.03]"
             />
           ) : (

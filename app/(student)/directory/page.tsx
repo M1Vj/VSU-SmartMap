@@ -36,6 +36,7 @@ export default function DirectoryPage() {
       if (cancelled) return;
       if (cached && cached.length > 0) {
         setFacilities(cached);
+        setIsLoading(false);
       }
 
       try {

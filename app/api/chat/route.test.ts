@@ -47,6 +47,7 @@ let mockCacheHit: {
   question: string;
   content: string;
   facilities?: Array<{ facilityId: string; name: string; factHash?: string }>;
+  promptFacilityDeps?: Array<{ facilityId: string; factHash: string }>;
   events?: Array<{
     eventId: string;
     title: string;
@@ -101,6 +102,11 @@ let mockBoardingData: Array<{
 }> = [];
 let facilityContextReads = 0;
 let facilityCardReads = 0;
+let lastFacilityLookupIds: string[] = [];
+let mockFacilitiesError: { message: string } | null = null;
+let mockFacilitiesThrow: Error | null = null;
+let mockEventsError: { message: string } | null = null;
+let mockEventsThrow: Error | null = null;
 
 mock.module("@/lib/ai/flows/find-location", {
   namedExports: {
@@ -274,7 +280,10 @@ mock.module("@/lib/supabase/queries/facilities", {
   namedExports: {
     async getFacilitiesByIds({ ids }: { ids: string[] }) {
       facilityCardReads += 1;
-      return { data: fallbackFacilities.filter(({ id }) => ids.includes(id)) };
+      lastFacilityLookupIds = ids;
+      if (mockFacilitiesThrow) throw mockFacilitiesThrow;
+      if (mockFacilitiesError) return { data: [], error: mockFacilitiesError };
+      return { data: fallbackFacilities.filter(({ id }) => ids.includes(id)), error: null };
     },
   },
 });
@@ -284,7 +293,13 @@ mock.module("@/lib/supabase/queries/boarding-houses.server", {
 });
 
 mock.module("@/lib/actions/events", {
-  namedExports: { async getEventsCached() { return { data: mockEventsData }; } },
+  namedExports: {
+    async getEventsCached() {
+      if (mockEventsThrow) throw mockEventsThrow;
+      if (mockEventsError) return { data: [], error: mockEventsError };
+      return { data: mockEventsData, error: null };
+    },
+  },
 });
 
 const routeModule = import("./route.ts");
@@ -326,6 +341,11 @@ test.beforeEach(() => {
   mockBoardingData = [];
   facilityContextReads = 0;
   facilityCardReads = 0;
+  lastFacilityLookupIds = [];
+  mockFacilitiesError = null;
+  mockFacilitiesThrow = null;
+  mockEventsError = null;
+  mockEventsThrow = null;
 });
 
 test("an uncached SSE request performs one generation, records live, and populates cache", async () => {
@@ -2006,5 +2026,289 @@ for (const streaming of [false, true]) {
     await readPayload(midTurnAddRes);
     assert.equal(executeCalls, 1);
     assert.equal(cacheWrites.length, 0);
+  });
+
+  test(`Dot4 R7 lookup outages treat events and facilities as unavailable: cache MISS and zero cache writes (${streaming ? "SSE" : "JSON"})`, async () => {
+    const { POST } = await routeModule;
+    const readPayload = async (res: Response) => {
+      if (streaming) {
+        const text = await res.text();
+        const finalLine = text
+          .split("\n")
+          .find((line) => line.startsWith('data: {"type":"final"'));
+        assert.ok(finalLine, text);
+        return JSON.parse(finalLine.slice(6)) as Record<string, unknown>;
+      }
+      return (await res.json()) as Record<string, unknown>;
+    };
+
+    // 1. Warm a "no events" cache entry while lookups are healthy
+    mockEventsData = [];
+    generatedEvents = [];
+    generatedContent = "There are no upcoming campus events this week.";
+
+    const warmRes = await POST(request("Are there any campus events this week?", streaming));
+    assert.equal(warmRes.status, 200);
+    await readPayload(warmRes);
+    assert.equal(executeCalls, 1);
+    assert.equal(cacheWrites.length, 1);
+    const warmedEmptyEventHash = (cacheWrites[0]?.payload as { eventSetHash?: string }).eventSetHash;
+    assert.equal(warmedEmptyEventHash, computeEventSetHash([]));
+
+    // 2. Confirm healthy empty-event lookup hits the warmed cache
+    executeCalls = 0;
+    finalizations = [];
+    cacheWrites = [];
+    mockCacheHit = {
+      questionHash: "question-hash",
+      question: "Are there any campus events this week?",
+      content: "There are no upcoming campus events this week.",
+      eventSetHash: warmedEmptyEventHash,
+      model: "gemini-2.5-flash",
+    };
+
+    const healthyHitRes = await POST(request("Are there any campus events this week?", streaming));
+    assert.equal(healthyHitRes.status, 200);
+    await readPayload(healthyHitRes);
+    assert.equal(executeCalls, 0);
+    assert.equal(finalizations[0]?.outcome, "cached");
+    assert.equal(finalizations[0]?.cacheState, "hit");
+
+    // 3. Simulate getEventsCached returning { data: [], error: { message: "supabase outage" } }
+    // Must MISS warmed "no events" cache AND write ZERO cache entries during outage
+    executeCalls = 0;
+    finalizations = [];
+    cacheWrites = [];
+    mockEventsError = { message: "supabase outage" };
+    generatedContent = "Live response generated during temporary event lookup outage.";
+
+    const eventErrorRes = await POST(request("Are there any campus events this week?", streaming));
+    assert.equal(eventErrorRes.status, 200);
+    const eventErrorBody = await readPayload(eventErrorRes);
+    assert.equal(eventErrorBody.content, "Live response generated during temporary event lookup outage.");
+    assert.equal(executeCalls, 1);
+    assert.equal(finalizations[0]?.outcome, "live");
+    assert.equal(finalizations[0]?.cacheState, "miss");
+    assert.equal(cacheWrites.length, 0);
+
+    // 4. Simulate getEventsCached throwing -> must also MISS cache and skip cache writes
+    executeCalls = 0;
+    finalizations = [];
+    cacheWrites = [];
+    mockEventsError = null;
+    mockEventsThrow = new Error("events connection reset");
+    generatedContent = "Live response when event lookup throws.";
+
+    const eventThrowRes = await POST(request("Are there any campus events this week?", streaming));
+    assert.equal(eventThrowRes.status, 200);
+    const eventThrowBody = await readPayload(eventThrowRes);
+    assert.equal(eventThrowBody.content, "Live response when event lookup throws.");
+    assert.equal(executeCalls, 1);
+    assert.equal(finalizations[0]?.outcome, "live");
+    assert.equal(finalizations[0]?.cacheState, "miss");
+    assert.equal(cacheWrites.length, 0);
+
+    // 5. Facility lookup error/throw must also force cache MISS and skip cache writes
+    mockEventsThrow = null;
+    const library: MockFacilityFixture = {
+      id: "fac-lib-outage",
+      code: "LIB",
+      name: "Main Library",
+      slug: "main-library",
+      category: "library",
+      description: "Near the Upper Oval.",
+      updatedAt: "2026-12-01T08:00:00.000Z",
+    };
+    fallbackFacilities = [library];
+    generatedFacilities = [{ facilityId: library.id, name: library.name }];
+    mockCacheHit = {
+      questionHash: "question-hash",
+      question: "Where is the Main Library?",
+      content: "Cached Main Library directions.",
+      facilities: [
+        {
+          facilityId: library.id,
+          name: library.name,
+          factHash: computeFacilityFactHash(library),
+        },
+      ],
+      promptFacilityDeps: [
+        {
+          facilityId: library.id,
+          factHash: computeFacilityFactHash(library),
+        },
+      ],
+      eventSetHash: computeEventSetHash([]),
+      model: "gemini-2.5-flash",
+    };
+
+    for (const mode of ["error", "throw"] as const) {
+      executeCalls = 0;
+      finalizations = [];
+      cacheWrites = [];
+      mockFacilitiesError = mode === "error" ? { message: "facilities outage" } : null;
+      mockFacilitiesThrow = mode === "throw" ? new Error("facilities timeout") : null;
+      generatedContent = `Live facility prose during ${mode} outage.`;
+
+      const facOutageRes = await POST(request("Where is the Main Library?", streaming));
+      assert.equal(facOutageRes.status, 200);
+      const facOutageBody = await readPayload(facOutageRes);
+      assert.equal(facOutageBody.content, `Live facility prose during ${mode} outage.`);
+      assert.equal(executeCalls, 1);
+      assert.equal(finalizations[0]?.outcome, "live");
+      assert.equal(finalizations[0]?.cacheState, "miss");
+      assert.equal(cacheWrites.length, 0);
+    }
+  });
+
+  test(`Dot4 R7 mixed facility prompt tracks uncarded secondary facility via promptFacilityDeps without leaking cards (${streaming ? "SSE" : "JSON"})`, async () => {
+    const { POST } = await routeModule;
+    const readPayload = async (res: Response) => {
+      if (streaming) {
+        const text = await res.text();
+        const finalLine = text
+          .split("\n")
+          .find((line) => line.startsWith('data: {"type":"final"'));
+        assert.ok(finalLine, text);
+        return JSON.parse(finalLine.slice(6)) as Record<string, unknown>;
+      }
+      return (await res.json()) as Record<string, unknown>;
+    };
+
+    const library: MockFacilityFixture = {
+      id: "fac-library",
+      code: "LIB",
+      name: "Main Library",
+      slug: "main-library",
+      category: "library",
+      description: "Central library near the Upper Oval.",
+      coordinates: { lat: 10.745, lng: 124.795 },
+      updatedAt: "2026-12-01T08:00:00.000Z",
+    };
+    const registrarFacility: MockFacilityFixture = {
+      id: "fac-registrar",
+      code: "REG",
+      name: "Office of the University Registrar",
+      slug: "registrar",
+      category: "office",
+      description: "1st floor of the Administration Building.",
+      coordinates: { lat: 10.7455, lng: 124.7945 },
+      updatedAt: "2026-12-01T08:00:00.000Z",
+    };
+
+    // 1. Prompt supplies [Library, Registrar], model emits card ONLY for [Library]
+    fallbackFacilities = [library, registrarFacility];
+    generatedFacilities = [{ facilityId: library.id, name: library.name }];
+    generatedContent =
+      "From the Registrar (1st floor of Admin Building), walk north to the Main Library.";
+
+    const warmRes = await POST(
+      request("How do I walk from the Registrar to the Main Library?", streaming),
+    );
+    assert.equal(warmRes.status, 200);
+    const warmBody = await readPayload(warmRes);
+    assert.equal(executeCalls, 1);
+    assert.equal(cacheWrites.length, 1);
+    const warmCards = warmBody.facilities as Array<{ facility: { id: string } }>;
+    assert.equal(warmCards.length, 1);
+    assert.equal(warmCards[0]?.facility.id, library.id);
+
+    const warmedPayload = cacheWrites[0]?.payload as {
+      facilities?: Array<{ facilityId: string; name: string; factHash?: string }>;
+      promptFacilityDeps?: Array<{ facilityId: string; factHash: string }>;
+      eventSetHash?: string;
+    };
+    assert.equal(warmedPayload.facilities?.length, 1);
+    assert.equal(warmedPayload.facilities?.[0]?.facilityId, library.id);
+    assert.deepEqual(warmedPayload.promptFacilityDeps, [
+      { facilityId: library.id, factHash: computeFacilityFactHash(library) },
+      { facilityId: registrarFacility.id, factHash: computeFacilityFactHash(registrarFacility) },
+    ]);
+
+    // 2. Unchanged [Library, Registrar] -> cache HIT (0 provider calls, single batched DB read, only Library card returned, no sentinel leaked)
+    executeCalls = 0;
+    finalizations = [];
+    cacheWrites = [];
+    facilityCardReads = 0;
+    lastFacilityLookupIds = [];
+    mockCacheHit = {
+      questionHash: "question-hash",
+      question: "How do I walk from the Registrar to the Main Library?",
+      content: generatedContent,
+      facilities: warmedPayload.facilities,
+      promptFacilityDeps: warmedPayload.promptFacilityDeps,
+      eventSetHash: warmedPayload.eventSetHash,
+      model: "gemini-2.5-flash",
+    };
+
+    const hitRes = await POST(
+      request("How do I walk from the Registrar to the Main Library?", streaming),
+    );
+    assert.equal(hitRes.status, 200);
+    const hitBody = await readPayload(hitRes);
+    assert.equal(hitBody.content, generatedContent);
+    assert.equal(executeCalls, 0);
+    assert.equal(finalizations[0]?.outcome, "cached");
+    assert.equal(finalizations[0]?.cacheState, "hit");
+    assert.equal(cacheWrites.length, 0);
+    assert.equal(facilityCardReads, 1);
+    assert.deepEqual([...lastFacilityLookupIds].sort(), [library.id, registrarFacility.id].sort());
+    const hitCards = hitBody.facilities as Array<Record<string, unknown>>;
+    assert.equal(hitCards.length, 1);
+    assert.equal((hitCards[0]?.facility as { id: string }).id, library.id);
+    assert.equal("__kind" in (hitCards[0] ?? {}), false);
+    assert.equal("promptFacilityDeps" in hitBody, false);
+
+    // 3. Mutate ONLY Registrar (Library 100% unchanged) -> MUST MISS cache and invoke provider
+    const editedRegistrar: MockFacilityFixture = {
+      ...registrarFacility,
+      description: "Relocated to the 2nd floor of the Student Services Annex.",
+      coordinates: { lat: 10.7462, lng: 124.7939 },
+      updatedAt: "2026-12-04T09:45:00.000Z",
+    };
+    fallbackFacilities = [library, editedRegistrar];
+    generatedFacilities = [{ facilityId: library.id, name: library.name }];
+    generatedContent =
+      "From the Registrar (now at Student Services Annex 2nd floor), walk east to the Main Library.";
+    executeCalls = 0;
+    finalizations = [];
+    cacheWrites = [];
+
+    const editedMissRes = await POST(
+      request("How do I walk from the Registrar to the Main Library?", streaming),
+    );
+    assert.equal(editedMissRes.status, 200);
+    const editedMissBody = await readPayload(editedMissRes);
+    assert.equal(editedMissBody.content, generatedContent);
+    assert.equal(executeCalls, 1);
+    assert.equal(finalizations[0]?.outcome, "live");
+    assert.equal(finalizations[0]?.cacheState, "miss");
+    assert.equal(cacheWrites.length, 1);
+    const refreshedDeps = (cacheWrites[0]?.payload as {
+      promptFacilityDeps?: Array<{ facilityId: string; factHash: string }>;
+    }).promptFacilityDeps;
+    assert.deepEqual(refreshedDeps, [
+      { facilityId: library.id, factHash: computeFacilityFactHash(library) },
+      { facilityId: editedRegistrar.id, factHash: computeFacilityFactHash(editedRegistrar) },
+    ]);
+
+    // 4. Delete ONLY Registrar (Library 100% unchanged) -> MUST MISS cache and invoke provider
+    fallbackFacilities = [library];
+    generatedFacilities = [{ facilityId: library.id, name: library.name }];
+    generatedContent = "Main Library is near the Upper Oval.";
+    executeCalls = 0;
+    finalizations = [];
+    cacheWrites = [];
+
+    const deletedMissRes = await POST(
+      request("How do I walk from the Registrar to the Main Library?", streaming),
+    );
+    assert.equal(deletedMissRes.status, 200);
+    const deletedMissBody = await readPayload(deletedMissRes);
+    assert.equal(deletedMissBody.content, generatedContent);
+    assert.equal(executeCalls, 1);
+    assert.equal(finalizations[0]?.outcome, "live");
+    assert.equal(finalizations[0]?.cacheState, "miss");
+    assert.equal(cacheWrites.length, 1);
   });
 }

@@ -28,6 +28,132 @@ import type { NavigationOrigin, NavigationPoint } from "@/lib/map/map-runtime";
 
 const useIsomorphicLayoutEffect = typeof window === "undefined" ? useEffect : useLayoutEffect;
 
+const LOADING_TOAST_DELAY_MS = 250;
+const LOADING_TOAST_DURATION_MS = 25_000;
+const TERMINAL_TOAST_DURATION_MS = 4_000;
+export const ROUTE_RESOLUTION_TIMEOUT_MS = 20_000;
+export const ROUTE_TIMEOUT_ERROR_MESSAGE = "Route calculation timed out. Please try again.";
+
+export class RouteTimeoutError extends Error {
+  constructor(message = ROUTE_TIMEOUT_ERROR_MESSAGE) {
+    super(message);
+    this.name = "RouteTimeoutError";
+  }
+}
+
+export interface NavigationToastApi {
+  loading: (message: string, options?: { id?: string; duration?: number }) => string | number;
+  success: (message: string, options?: { id?: string; duration?: number }) => string | number;
+  error: (message: string, options?: { id?: string; duration?: number }) => string | number;
+  dismiss: (id?: string | number) => string | number | undefined;
+}
+
+export function createNavigationToastAdapter(
+  toastApi: NavigationToastApi,
+  state?: {
+    pendingDismissTimers?: Map<string, ReturnType<typeof setTimeout>>;
+    activeLoadingToastIds?: Set<string>;
+  },
+) {
+  const pendingDismissTimers =
+    state?.pendingDismissTimers ?? new Map<string, ReturnType<typeof setTimeout>>();
+  const activeLoadingToastIds = state?.activeLoadingToastIds ?? new Set<string>();
+
+  const clearPendingDismissTimer = (id: string) => {
+    const existingTimer = pendingDismissTimers.get(id);
+    if (existingTimer !== undefined) {
+      clearTimeout(existingTimer);
+      pendingDismissTimers.delete(id);
+    }
+  };
+
+  return {
+    loading(message: string, id: string) {
+      clearPendingDismissTimer(id);
+      activeLoadingToastIds.add(id);
+      toastApi.loading(message, { id, duration: LOADING_TOAST_DURATION_MS });
+    },
+    success(message: string, id: string) {
+      activeLoadingToastIds.delete(id);
+      clearPendingDismissTimer(id);
+      toastApi.success(message, { id, duration: TERMINAL_TOAST_DURATION_MS });
+    },
+    error(message: string, id: string) {
+      activeLoadingToastIds.delete(id);
+      clearPendingDismissTimer(id);
+      toastApi.error(message, { id, duration: TERMINAL_TOAST_DURATION_MS });
+    },
+    dismiss(id: string) {
+      activeLoadingToastIds.delete(id);
+      clearPendingDismissTimer(id);
+      toastApi.dismiss(id);
+      // Sonner 2.x mounts toasts in setTimeout(0) while dismissing via requestAnimationFrame.
+      // When rAF runs before setTimeout(0), the immediate dismiss misses the not-yet-mounted
+      // loading toast; scheduling a follow-up macrotask guarantees dismissal after mount.
+      const followUpTimer = setTimeout(() => {
+        pendingDismissTimers.delete(id);
+        toastApi.dismiss(id);
+      }, 0);
+      pendingDismissTimers.set(id, followUpTimer);
+    },
+    cleanupOnUnmount() {
+      for (const timer of pendingDismissTimers.values()) {
+        clearTimeout(timer);
+      }
+      pendingDismissTimers.clear();
+      for (const id of activeLoadingToastIds) {
+        toastApi.dismiss(id);
+      }
+      activeLoadingToastIds.clear();
+    },
+  };
+}
+
+export async function runWithRouteTimeout<T>(
+  task: (signal: AbortSignal) => Promise<T>,
+  parentSignal: AbortSignal,
+  timeoutMs = ROUTE_RESOLUTION_TIMEOUT_MS,
+): Promise<T> {
+  if (parentSignal.aborted) {
+    throw new DOMException("Route request was cancelled", "AbortError");
+  }
+
+  const controller = new AbortController();
+  let timedOut = false;
+  let timeoutId: ReturnType<typeof setTimeout> | null = null;
+  let onParentAbort: (() => void) | null = null;
+
+  const raceGuard = new Promise<never>((_resolve, reject) => {
+    onParentAbort = () => {
+      controller.abort();
+      reject(new DOMException("Route request was cancelled", "AbortError"));
+    };
+    parentSignal.addEventListener("abort", onParentAbort, { once: true });
+
+    timeoutId = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+      reject(new RouteTimeoutError());
+    }, timeoutMs);
+  });
+
+  try {
+    return await Promise.race([task(controller.signal), raceGuard]);
+  } catch (error: unknown) {
+    if (timedOut && !parentSignal.aborted) {
+      throw new RouteTimeoutError();
+    }
+    throw error;
+  } finally {
+    if (timeoutId !== null) {
+      clearTimeout(timeoutId);
+    }
+    if (onParentAbort) {
+      parentSignal.removeEventListener("abort", onParentAbort);
+    }
+  }
+}
+
 export interface NavigationRequestMetadata {
   destinationId: string | undefined;
   origin: NavigationOrigin;
@@ -182,7 +308,16 @@ export function NavigationLayer({
     releaseRouteFoundAnnouncement,
   ]);
 
+  const pendingDismissTimersRef = useRef(new Map<string, ReturnType<typeof setTimeout>>());
+  const activeLoadingToastIdsRef = useRef(new Set<string>());
+
   /* eslint-disable react-hooks/refs -- stable coordinator callbacks intentionally read latest refs outside render. */
+  const [toastAdapter] = useState(() =>
+    createNavigationToastAdapter(toast, {
+      pendingDismissTimers: pendingDismissTimersRef.current,
+      activeLoadingToastIds: activeLoadingToastIdsRef.current,
+    }),
+  );
   const [coordinator] = useState(
     () =>
       createRouteRequestCoordinator<PathResult>({
@@ -194,11 +329,11 @@ export function NavigationLayer({
             callbacksRef.current.onRouteCommitted?.(result, requestId, requestMetadataRef.current);
           }
         },
-        loading: (message, id) => toast.loading(message, { id }),
-        success: (message, id) => toast.success(message, { id }),
-        dismiss: (id) => toast.dismiss(id),
+        loading: (message, id) => toastAdapter.loading(message, id),
+        success: (message, id) => toastAdapter.success(message, id),
+        dismiss: (id) => toastAdapter.dismiss(id),
         error: (message, id) => {
-          toast.error(message, { id });
+          toastAdapter.error(message, id);
         },
         reportError: (error, requestId) => {
           const message = error instanceof Error ? error.message : "No route found. External routing may be unavailable.";
@@ -213,6 +348,12 @@ export function NavigationLayer({
       }),
   );
   /* eslint-enable react-hooks/refs */
+
+  useEffect(() => {
+    return () => {
+      toastAdapter.cleanupOnUnmount();
+    };
+  }, [toastAdapter]);
 
   useEffect(() => {
     routeEngine.setGraph(nodes, edges);
@@ -231,6 +372,7 @@ export function NavigationLayer({
     if (waitingForUserLocation) {
       return coordinator.start({
         loadingMessage: "Waiting for user location...",
+        loadingDelayMs: LOADING_TOAST_DELAY_MS,
         sessionId: navigationSessionId,
         requestId: navigationSessionId,
         isSuccessAnnounced,
@@ -434,30 +576,40 @@ export function NavigationLayer({
       latestInsights = EMPTY_INSIGHTS;
       const start = { lat: startLat, lng: startLng };
       const end = { lat: endLat, lng: endLng };
-      const resolved = await resolveNavigationRoute({
-        start,
-        end,
-        destinationId,
-        mode,
+      const resolved = await runWithRouteTimeout(
+        (boundedSignal) =>
+          resolveNavigationRoute({
+            start,
+            end,
+            destinationId,
+            mode,
+            signal: boundedSignal,
+            dependencies: {
+              isInside: isPointInsideRoutingBoundary,
+              findGate: (outside, inside) =>
+                findClosestTransitionGate(outside, inside, nodes, { edges, mode }),
+              findGates: (outside, inside, direction) =>
+                findTransitionGates(outside, inside, nodes, { edges, mode, direction }),
+              buildInternalRoute,
+              externalPath: getExternalPath,
+              mergeAtGate: mergePathsAtTransitionGate,
+              calculateTime,
+            },
+          }),
         signal,
-        dependencies: {
-          isInside: isPointInsideRoutingBoundary,
-          findGate: (outside, inside) =>
-            findClosestTransitionGate(outside, inside, nodes, { edges, mode }),
-          findGates: (outside, inside, direction) =>
-            findTransitionGates(outside, inside, nodes, { edges, mode, direction }),
-          buildInternalRoute,
-          externalPath: getExternalPath,
-          mergeAtGate: mergePathsAtTransitionGate,
-          calculateTime,
-        },
-      });
+        ROUTE_RESOLUTION_TIMEOUT_MS,
+      );
       routeInsightsByResultRef.current.set(resolved, latestInsights);
       return resolved;
     };
 
     return coordinator.start({
       loadingMessage: "Loading route...",
+      loadingDelayMs: LOADING_TOAST_DELAY_MS,
+      errorMessage: (error) =>
+        error instanceof RouteTimeoutError
+          ? error.message
+          : "No route found. External routing may be unavailable.",
       sessionId: navigationSessionId,
       requestId: navigationSessionId,
       isSuccessAnnounced,

@@ -1265,13 +1265,7 @@ export function getGuideForPath(pathname: string | null | undefined): HelpGuide 
 }
 
 /**
- * Route key for once-per-route first-visit tour nudges. Returns null when the
- * matched guide has no interactive tour, so no nudge is shown there.
+ * Route key for once-per-route first-visit tour nudges. Re-exported from the
+ * lightweight tour-route-key module so existing imports stay compatible.
  */
-export function getTourRouteKey(pathname: string | null | undefined): string | null {
-  const best = matchRouteGuide(pathname);
-  if (!best || !best.guide.tourSteps || best.guide.tourSteps.length === 0) {
-    return null;
-  }
-  return best.path;
-}
+export { getTourRouteKey } from "./tour-route-key";

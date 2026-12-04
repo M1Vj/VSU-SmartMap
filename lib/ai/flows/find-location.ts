@@ -15,7 +15,11 @@ import { getBoardingHousesForChatCached } from "@/lib/supabase/queries/boarding-
 import { getEventsCached } from "@/lib/actions/events";
 import type { Event } from "@/lib/types/events";
 import type { EventMatch } from "@/lib/types/chat";
-import type { AiKnowledgeChatContext } from "@/lib/types/ai-knowledge";
+import {
+  getAiKnowledgeCategoryMeta,
+  normalizeAiKnowledgeCategory,
+  type AiKnowledgeChatContext,
+} from "@/lib/types/ai-knowledge";
 import {
   computeEventFactHash,
   computeFacilityPromptFactHash,
@@ -36,16 +40,20 @@ import {
   type GroundingContext,
 } from "../ops/grounding";
 
-function formatKnowledgeContext(entries: AiKnowledgeChatContext[]) {
+export function formatKnowledgeContext(entries: AiKnowledgeChatContext[]) {
   let remainingBudget = 5200;
   return entries.map((entry) => {
+    const category = normalizeAiKnowledgeCategory(entry.category);
+    const categoryLabel = getAiKnowledgeCategoryMeta(category).label;
     const contentBudget = Math.max(240, Math.min(900, remainingBudget));
     const content = entry.content.slice(0, contentBudget);
     remainingBudget -= content.length;
 
     return {
       id: entry.id,
-      title: entry.title,
+      category,
+      categoryLabel,
+      title: `[Category: ${categoryLabel}] ${entry.title}`,
       content,
       keywords: entry.keywords,
       source: entry.source,
