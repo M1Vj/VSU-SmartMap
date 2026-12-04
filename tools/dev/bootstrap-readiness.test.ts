@@ -267,3 +267,63 @@ test("formatBootstrapError preserves diagnostic fields and expands empty JSON me
   assert.equal(formatBootstrapError("{}"), '(empty JSON response "{}")');
   assert.equal(formatBootstrapError(null), "null");
 });
+
+test("isRetryableSupabaseError handles numeric-string statuses and AggregateError causes", () => {
+  assert.equal(isRetryableSupabaseError({ status: "401", message: "{}" }), false);
+  assert.equal(isRetryableSupabaseError({ status: "403", message: "fetch failed" }), false);
+  assert.equal(isRetryableSupabaseError({ statusCode: "422", message: "{}" }), false);
+  assert.equal(isRetryableSupabaseError({ status: "502", message: "Bad Gateway" }), true);
+  assert.equal(isRetryableSupabaseError({ statusCode: "503", message: "Unavailable" }), true);
+
+  const aggCause = new AggregateError(
+    [
+      Object.assign(new Error("connect ECONNREFUSED ::1:57321"), {
+        code: "ECONNREFUSED",
+      }),
+    ],
+    "",
+  );
+  const dualStackErr = Object.assign(new TypeError("network error"), {
+    cause: aggCause,
+  });
+  assert.equal(isRetryableSupabaseError(dualStackErr), true);
+  assert.equal(
+    formatBootstrapError(dualStackErr),
+    "TypeError: network error [cause: ECONNREFUSED: connect ECONNREFUSED ::1:57321]",
+  );
+});
+
+test("formatBootstrapError redacts secrets and never dumps unstructured objects", () => {
+  const jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJyb2xlIjoic2VydmljZV9yb2xlIn0.signature12345";
+  const secretErr = new Error(
+    `Request failed with Authorization: Bearer ${jwt} apikey=sb_secret_supersecretvalue password=LocalSmartMap123!`,
+  );
+  const formatted = formatBootstrapError(secretErr);
+  assert.equal(formatted.includes(jwt), false);
+  assert.equal(formatted.includes("sb_secret_supersecretvalue"), false);
+  assert.equal(formatted.includes("LocalSmartMap123!"), false);
+  assert.match(formatted, /\[REDACTED/);
+
+  const unstructured = {
+    headers: {
+      Authorization: `Bearer ${jwt}`,
+      apikey: "sb_secret_supersecretvalue",
+    },
+    password: "LocalSmartMap123!",
+  };
+  assert.equal(formatBootstrapError(unstructured), "(unstructured error object)");
+});
+
+test("retrySupabaseOperation guards against non-finite maxAttempts", async () => {
+  let calls = 0;
+  const result = await retrySupabaseOperation(
+    "nan-attempts",
+    async () => {
+      calls += 1;
+      return "ok";
+    },
+    { maxAttempts: Number.NaN },
+  );
+  assert.equal(result, "ok");
+  assert.equal(calls, 1);
+});

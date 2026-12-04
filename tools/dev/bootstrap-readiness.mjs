@@ -13,18 +13,47 @@ const RETRYABLE_ERROR_CODES = new Set([
 const RETRYABLE_MESSAGE_PATTERN =
   /^\{\}$|fetch failed|ECONNREFUSED|ECONNRESET|socket hang up/i;
 
+const JWT_PATTERN = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g;
+const AUTH_SCHEME_PATTERN = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi;
+const SUPABASE_KEY_PATTERN = /\bsb_(?:secret|publishable)_[A-Za-z0-9_-]{8,}\b/g;
+const CREDENTIAL_PAIR_PATTERN =
+  /\b(apikey|api_key|authorization|password|passwd|token|secret|service_role_key)\s*([=:])\s*(["']?)([^\s,;&"'}\]]+)\3/gi;
+
+/**
+ * @param {string} text
+ * @returns {string}
+ */
+function redactSecrets(text) {
+  return text
+    .replace(JWT_PATTERN, "[REDACTED_JWT]")
+    .replace(AUTH_SCHEME_PATTERN, "$1 [REDACTED]")
+    .replace(SUPABASE_KEY_PATTERN, "[REDACTED_KEY]")
+    .replace(CREDENTIAL_PAIR_PATTERN, "$1$2$3[REDACTED]$3");
+}
+
+/**
+ * @param {unknown} raw
+ * @returns {number | null}
+ */
+function parseStatusValue(raw) {
+  if (typeof raw === "number" && Number.isFinite(raw)) {
+    return raw;
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (/^\d{1,3}$/.test(trimmed)) {
+      return Number(trimmed);
+    }
+  }
+  return null;
+}
+
 /**
  * @param {Record<string, unknown>} error
  * @returns {number | null}
  */
 function getNumericStatus(error) {
-  if (typeof error.status === "number" && Number.isFinite(error.status)) {
-    return error.status;
-  }
-  if (typeof error.statusCode === "number" && Number.isFinite(error.statusCode)) {
-    return error.statusCode;
-  }
-  return null;
+  return parseStatusValue(error.status) ?? parseStatusValue(error.statusCode);
 }
 
 /**
@@ -36,7 +65,45 @@ function normalizeDiagnosticMessage(message) {
   if (trimmed === "{}") {
     return '(empty JSON response "{}")';
   }
-  return trimmed;
+  return redactSecrets(trimmed);
+}
+
+/**
+ * Extracts code/message from a cause object, including Node 22+ AggregateError.errors.
+ * @param {unknown} cause
+ * @returns {{ code: string; message: string }}
+ */
+function extractCauseInfo(cause) {
+  if (!cause) {
+    return { code: "", message: "" };
+  }
+  if (typeof cause === "string") {
+    return { code: "", message: normalizeDiagnosticMessage(cause) };
+  }
+  if (typeof cause !== "object") {
+    return { code: "", message: "" };
+  }
+
+  const record = /** @type {Record<string, unknown>} */ (cause);
+  const code =
+    typeof record.code === "string" && record.code.trim() ? record.code.trim() : "";
+  const message =
+    typeof record.message === "string" ? normalizeDiagnosticMessage(record.message) : "";
+
+  if (code || message) {
+    return { code, message };
+  }
+
+  if (Array.isArray(record.errors)) {
+    for (const nested of record.errors) {
+      const info = extractCauseInfo(nested);
+      if (info.code || info.message) {
+        return info;
+      }
+    }
+  }
+
+  return { code: "", message: "" };
 }
 
 /**
@@ -63,14 +130,10 @@ export function isRetryableSupabaseError(error) {
     return true;
   }
 
-  const cause =
-    record.cause && typeof record.cause === "object"
-      ? /** @type {Record<string, unknown>} */ (record.cause)
-      : null;
-
+  const causeInfo = extractCauseInfo(record.cause);
   if (
     (typeof record.code === "string" && RETRYABLE_ERROR_CODES.has(record.code)) ||
-    (cause && typeof cause.code === "string" && RETRYABLE_ERROR_CODES.has(cause.code))
+    (causeInfo.code && RETRYABLE_ERROR_CODES.has(causeInfo.code))
   ) {
     return true;
   }
@@ -101,10 +164,14 @@ export function formatBootstrapError(error) {
 
   const record = /** @type {Record<string, unknown>} */ (error);
   const name =
-    typeof record.name === "string" && record.name.trim() ? record.name.trim() : "";
+    typeof record.name === "string" && record.name.trim()
+      ? redactSecrets(record.name.trim())
+      : "";
   const status = getNumericStatus(record);
   const code =
-    typeof record.code === "string" && record.code.trim() ? record.code.trim() : "";
+    typeof record.code === "string" && record.code.trim()
+      ? redactSecrets(record.code.trim())
+      : "";
   const message =
     typeof record.message === "string"
       ? normalizeDiagnosticMessage(record.message)
@@ -127,24 +194,14 @@ export function formatBootstrapError(error) {
     header = `(${meta.join(", ")})`;
   }
 
+  const causeInfo = extractCauseInfo(record.cause);
   let causeText = "";
-  if (record.cause && typeof record.cause === "object") {
-    const cause = /** @type {Record<string, unknown>} */ (record.cause);
-    const causeCode =
-      typeof cause.code === "string" && cause.code.trim() ? cause.code.trim() : "";
-    const causeMessage =
-      typeof cause.message === "string"
-        ? normalizeDiagnosticMessage(cause.message)
-        : "";
-    if (causeCode && causeMessage) {
-      causeText = `${causeCode}: ${causeMessage}`;
-    } else if (causeCode) {
-      causeText = causeCode;
-    } else if (causeMessage) {
-      causeText = causeMessage;
-    }
-  } else if (typeof record.cause === "string" && record.cause.trim()) {
-    causeText = normalizeDiagnosticMessage(record.cause);
+  if (causeInfo.code && causeInfo.message) {
+    causeText = `${causeInfo.code}: ${causeInfo.message}`;
+  } else if (causeInfo.code) {
+    causeText = causeInfo.code;
+  } else if (causeInfo.message) {
+    causeText = causeInfo.message;
   }
 
   let summary = "";
@@ -155,12 +212,7 @@ export function formatBootstrapError(error) {
   } else if (message) {
     summary = message;
   } else {
-    try {
-      const serialized = JSON.stringify(record);
-      summary = serialized === "{}" ? '(empty JSON response "{}")' : serialized;
-    } catch {
-      summary = String(record);
-    }
+    summary = "(unstructured error object)";
   }
 
   return causeText ? `${summary} [cause: ${causeText}]` : summary;
@@ -191,7 +243,9 @@ export async function retrySupabaseOperation(
   operation,
   { maxAttempts = 20, delayMs = 500, sleep = defaultSleep, onRetry = undefined } = {},
 ) {
-  const attempts = Math.max(1, maxAttempts);
+  const attempts = Number.isFinite(maxAttempts)
+    ? Math.max(1, Math.trunc(maxAttempts))
+    : 1;
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
     try {
       return await operation();
