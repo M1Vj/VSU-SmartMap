@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { liveQuery } from "dexie";
 import { useRouter } from "next/navigation";
 import { CalendarDays, Database, Plus, Trash2 } from "lucide-react";
@@ -58,11 +58,13 @@ export function SchedulePageClient() {
   const reconciliationFocusRestore = useRef(
     createReconciliationFocusRestoreController(),
   );
-  if (currentScopeRef.current !== scheduleAccount.scope) {
-    currentScopeRef.current = scheduleAccount.scope;
-    loadedScopeRef.current = undefined;
-    actionGeneration.current += 1;
-  }
+  useLayoutEffect(() => {
+    if (currentScopeRef.current !== scheduleAccount.scope) {
+      currentScopeRef.current = scheduleAccount.scope;
+      loadedScopeRef.current = undefined;
+      actionGeneration.current += 1;
+    }
+  }, [scheduleAccount.scope]);
   const courses = useMemo(
     () =>
       loadedCourses?.scope === scheduleAccount.scope
