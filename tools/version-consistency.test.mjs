@@ -9,7 +9,11 @@ function latestReleaseVersion(changelog) {
   // to pass validation. A malformed new release must not hide drift.
   const firstReleaseHeading = changelog
     .split(/\r?\n/)
-    .find((line) => /^ {0,3}##[ \t]+v/.test(line));
+    .find((line) => {
+      const heading = line.match(/^ {0,3}##[ \t]+(.+)$/)?.[1];
+      return heading !== undefined
+        && /^(?:[vV](?=[ \t]*\d|[ \t#]*$)|\d+\.\d)/.test(heading);
+    });
 
   return firstReleaseHeading?.match(
     /^ {0,3}##[ \t]+v([^\s#]+)(?:[ \t]+#+)?[ \t]*$/,
@@ -22,7 +26,18 @@ test("the latest changelog release still wins with Markdown heading whitespace",
 });
 
 test("a malformed new release heading does not fall back to an older version", () => {
-  assert.equal(latestReleaseVersion("## v2.0.1 published\n## v2.0.0\n"), undefined);
+  for (const heading of [
+    "v2.0.1 published",
+    "2.0.1",
+    "V2.0.1",
+    "v 2.0.1",
+  ]) {
+    assert.equal(latestReleaseVersion(`## ${heading}\n## v2.0.0\n`), undefined);
+  }
+  assert.equal(
+    latestReleaseVersion("## Unreleased\n## version notes\n## v2.0.0\n"),
+    "2.0.0",
+  );
 });
 
 test("package metadata, lockfile, citation, and latest changelog release stay aligned", async () => {
