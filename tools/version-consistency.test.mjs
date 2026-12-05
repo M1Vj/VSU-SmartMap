@@ -5,20 +5,40 @@ import test from "node:test";
 const rootUrl = new URL("../", import.meta.url);
 
 function latestReleaseVersion(changelog) {
-  // Parse the first release heading, not the first heading that happens
-  // to pass validation. A malformed new release must not hide drift.
-  const firstReleaseHeading = changelog
-    .split(/\r?\n/)
-    .find((line) => {
-      const heading = line.match(/^ {0,3}##[ \t]+(.+)$/)?.[1];
-      return heading !== undefined
-        && /^(?:[vV](?=[ \t]*\d|[ \t#]*$)|\d+\.\d)/.test(heading);
-    });
+  // Skip fenced examples, then validate the first version-like heading.
+  // A malformed new release must not hide drift behind an older heading.
+  let fence = null;
 
-  return firstReleaseHeading?.match(
-    /^ {0,3}##[ \t]+v([^\s#]+)(?:[ \t]+#+)?[ \t]*$/,
-  )?.[1];
+  for (const line of changelog.split(/\r?\n/)) {
+    const fenceMatch = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+    if (fence !== null) {
+      if (fenceMatch && fenceMatch[1][0] === fence[0]
+        && fenceMatch[1].length >= fence.length && /^[ \t]*$/.test(fenceMatch[2])) {
+        fence = null;
+      }
+      continue;
+    }
+    if (fenceMatch && (fenceMatch[1][0] === "~" || !fenceMatch[2].includes("`"))) {
+      fence = fenceMatch[1];
+      continue;
+    }
+
+    const heading = line.match(/^ {0,3}##[ \t]+(.+)$/)?.[1];
+    if (heading !== undefined
+      && /^(?:[vV](?=[ \t]*\d|[ \t#]*$)|\d+\.\d)/.test(heading)) {
+      return heading.match(/^v([^\s#]+)(?:[ \t]+#+)?[ \t]*$/)?.[1];
+    }
+  }
+
+  return undefined;
 }
+
+test("version headings inside fenced examples do not become releases", () => {
+  assert.equal(latestReleaseVersion("```md\n## v2.0.0\n```\n## v2.0.1\n"), "2.0.1");
+  assert.equal(latestReleaseVersion("~~~~\n~~~\n## v2.0.0\n~~~~~\n## v2.0.1\n"), "2.0.1");
+  assert.equal(latestReleaseVersion("```md\n## v2.0.0\n"), undefined);
+  assert.equal(latestReleaseVersion("```not`a-fence\n## v2.0.1\n"), "2.0.1");
+});
 
 test("the latest changelog release still wins with Markdown heading whitespace", () => {
   assert.equal(latestReleaseVersion("## v2.0.1 \n## v2.0.0\n"), "2.0.1");
