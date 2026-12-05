@@ -4,6 +4,27 @@ import test from "node:test";
 
 const rootUrl = new URL("../", import.meta.url);
 
+function latestReleaseVersion(changelog) {
+  // Parse the first release heading, not the first heading that happens
+  // to pass validation. A malformed new release must not hide drift.
+  const firstReleaseHeading = changelog
+    .split(/\r?\n/)
+    .find((line) => /^ {0,3}##[ \t]+v/.test(line));
+
+  return firstReleaseHeading?.match(
+    /^ {0,3}##[ \t]+v([^\s#]+)(?:[ \t]+#+)?[ \t]*$/,
+  )?.[1];
+}
+
+test("the latest changelog release still wins with Markdown heading whitespace", () => {
+  assert.equal(latestReleaseVersion("## v2.0.1 \n## v2.0.0\n"), "2.0.1");
+  assert.equal(latestReleaseVersion("  ##\tv2.0.1 ##  \r\n## v2.0.0\r\n"), "2.0.1");
+});
+
+test("a malformed new release heading does not fall back to an older version", () => {
+  assert.equal(latestReleaseVersion("## v2.0.1 published\n## v2.0.0\n"), undefined);
+});
+
 test("package metadata, lockfile, citation, and latest changelog release stay aligned", async () => {
   const [packageText, lockText, citation, changelog] = await Promise.all([
     readFile(new URL("package.json", rootUrl), "utf8"),
@@ -13,7 +34,7 @@ test("package metadata, lockfile, citation, and latest changelog release stay al
   ]);
   const packageJson = JSON.parse(packageText);
   const lockfile = JSON.parse(lockText);
-  const latestChangelogVersion = changelog.match(/^## v([^\s]+)$/m)?.[1];
+  const latestChangelogVersion = latestReleaseVersion(changelog);
 
   assert.equal(lockfile.version, packageJson.version);
   assert.equal(lockfile.packages[""].version, packageJson.version);
