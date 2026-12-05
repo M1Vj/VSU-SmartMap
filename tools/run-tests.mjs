@@ -28,6 +28,7 @@ const child = spawn(
       toNodeTestArgument(filePath, nodeMajorVersion),
     ),
     "tools/map-attribution.test.mjs",
+    "tools/version-consistency.test.mjs",
     ...process.argv.slice(2),
   ],
   { stdio: "inherit" },
