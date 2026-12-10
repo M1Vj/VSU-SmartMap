@@ -1,0 +1,13 @@
+name: Quality Tags
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  quality:
+    # Keep the same-commit call syntax supported by actionlint.
+    uses: ./.github/workflows/quality.yml # zizmor: ignore[self-repository]

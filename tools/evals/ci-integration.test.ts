@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
+import { createRequire } from "node:module";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
+const { load: parseYaml } = createRequire(import.meta.url)("js-yaml");
 const packageJsonUrl = new URL("../../package.json", import.meta.url);
 const evalScriptPath = fileURLToPath(new URL("./run-chat-evals.mjs", import.meta.url));
 const qualityWorkflowUrl = new URL(
@@ -13,22 +15,21 @@ const qualityWorkflowUrl = new URL(
   import.meta.url,
 );
 
-test("quality app job runs the deterministic chat eval after tests and before build", async () => {
+test("quality test lane runs the deterministic chat eval after tests", async () => {
   const packageJson = JSON.parse(await readFile(packageJsonUrl, "utf8"));
-  const workflow = await readFile(qualityWorkflowUrl, "utf8");
+  const { jobs } = parseYaml(await readFile(qualityWorkflowUrl, "utf8"));
 
   assert.equal(
     packageJson.scripts["eval:chat"],
     "node tools/evals/run-chat-evals.mjs",
   );
 
-  const testStep = workflow.indexOf("- run: npm test");
-  const evalStep = workflow.indexOf("- run: npm run eval:chat");
-  const buildStep = workflow.indexOf("- run: npm run build");
-
-  assert.ok(testStep >= 0, "quality workflow must run tests");
-  assert.ok(evalStep > testStep, "chat eval must run after tests");
-  assert.ok(buildStep > evalStep, "chat eval must run before build");
+  assert.ok(jobs.app_tasks, "quality workflow must define the app task matrix");
+  assert.ok(jobs.app_tasks.strategy.matrix.task.includes("test"));
+  assert.ok(jobs.app_tasks.steps.some(
+    (step: { if?: string; run?: string }) =>
+      step.if === "matrix.task == 'test'" && step.run === "npm test && npm run eval:chat",
+  ), "test lane must run the chat eval after tests pass");
 });
 
 test("run-chat-evals executes both Stage 1 golden dataset and Stage 2 production pipeline checks", async () => {
