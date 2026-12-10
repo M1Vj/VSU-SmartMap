@@ -241,7 +241,7 @@ test("synthetic workflow and operator configuration keep secrets and transcripts
     readFile(new URL("app/api/health/chat/route.ts", root), "utf8"),
   ]);
 
-  assert.match(workflow, /cron:\s*['"]17,47 \* \* \* \*['"]/);
+  assert.match(workflow, /cron:\s*['"]17 \*\/2 \* \* \*['"]/);
   assert.match(workflow, /workflow_dispatch:/);
   assert.match(workflow, /vars\.PRODUCTION_URL/);
   assert.match(workflow, /secrets\.CHAT_HEALTH_SECRET/);
@@ -251,7 +251,7 @@ test("synthetic workflow and operator configuration keep secrets and transcripts
   assert.doesNotMatch(workflow, /echo .*CHAT_HEALTH_SECRET|echo .*response/i);
   assert.match(environment, /^CHAT_HEALTH_SECRET=$/m);
   assert.match(runbook, /CHAT_HEALTH_SECRET/);
-  assert.match(runbook, /17 and 47 minutes past each hour/);
+  assert.match(runbook, /at minute 17 of every even-numbered UTC hour/);
   assert.match(routeSource, /timingSafeEqual/);
   assert.match(routeSource, /20_000/);
 });
