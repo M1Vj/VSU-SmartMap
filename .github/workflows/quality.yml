@@ -4,7 +4,7 @@ on:
   pull_request:
   push:
     branches: [main]
-    tags: ["v*"]
+  workflow_call:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -28,9 +28,18 @@ jobs:
         with:
           fail-on-severity: high
 
-  app:
+  app_tasks:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        task: [typecheck, lint, test, build]
+    outputs:
+      typecheck: ${{ steps.completed.outputs.typecheck }}
+      lint: ${{ steps.completed.outputs.lint }}
+      test: ${{ steps.completed.outputs.test }}
+      build: ${{ steps.completed.outputs.build }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -39,14 +48,50 @@ jobs:
         with:
           node-version: 22
           package-manager-cache: false
-      - run: npm ci
-      - run: npm run typecheck
-      - run: npm run lint
-      - run: npm test
-      - run: npm run eval:chat
-      - run: npm run build
+          cache: ${{ github.ref_type != 'tag' && 'npm' || '' }}
+          cache-dependency-path: package-lock.json
+      - run: npm ci --prefer-offline
+      - if: matrix.task == 'typecheck'
+        run: npm run typecheck
+      - if: matrix.task == 'lint'
+        run: npm run lint
+      - if: matrix.task == 'test'
+        run: npm test && npm run eval:chat
+      - if: matrix.task == 'build'
+        run: npm run build
+      - name: Record lane success
+        id: completed
+        env:
+          TASK: ${{ matrix.task }}
+        run: printf '%s=success\n' "$TASK" >> "$GITHUB_OUTPUT"
 
-  database:
+  app:
+    name: app
+    needs: [app_tasks]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Require all app tasks to succeed
+        env:
+          APP_TASKS_RESULT: ${{ needs.app_tasks.result }}
+          TYPECHECK_RESULT: ${{ needs.app_tasks.outputs.typecheck }}
+          LINT_RESULT: ${{ needs.app_tasks.outputs.lint }}
+          TEST_RESULT: ${{ needs.app_tasks.outputs.test }}
+          BUILD_RESULT: ${{ needs.app_tasks.outputs.build }}
+        run: |
+          if [ "$APP_TASKS_RESULT" != success ]; then
+            echo "App tasks ended with result: $APP_TASKS_RESULT" >&2
+            exit 1
+          fi
+          if [ "$TYPECHECK_RESULT" != success ] || [ "$LINT_RESULT" != success ] ||
+             [ "$TEST_RESULT" != success ] || [ "$BUILD_RESULT" != success ]; then
+            echo 'Every app lane must record success' >&2
+            exit 1
+          fi
+
+  database_upgrade:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
@@ -60,49 +105,36 @@ jobs:
         with:
           node-version: 22
           package-manager-cache: false
-      - run: npm ci
+          cache: ${{ github.ref_type != 'tag' && 'npm' || '' }}
+          cache-dependency-path: package-lock.json
+      - run: npm ci --prefer-offline
       - name: Select a PostgreSQL port outside the runner's automatic range
-        run: |
-          python3 - <<'PYTHON'
-          import errno
-          import os
-          import random
-          import socket
-          from pathlib import Path
-
-          kernel = Path("/proc/sys/net/ipv4")
-          low, high = map(int, (kernel / "ip_local_port_range").read_text().split())
-          if not 1 <= low <= high <= 65535:
-              raise SystemExit("Invalid runner local port range")
-
-          reserved = set(range(57320, 57328))
-          for span in (kernel / "ip_local_reserved_ports").read_text().strip().split(","):
-              if span:
-                  start, _, end = span.partition("-")
-                  reserved.update(range(int(start), int(end or start) + 1))
-
-          eligible = [port for port in range(20000, 65536)
-                      if not low <= port <= high and port not in reserved]
-          seed = f"{os.environ['GITHUB_RUN_ID']}:{os.environ['GITHUB_RUN_ATTEMPT']}"
-          for port in random.Random(seed).sample(eligible, min(32, len(eligible))):
-              try:
-                  with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-                      probe.bind(("0.0.0.0", port))
-              except OSError as error:
-                  if error.errno != errno.EADDRINUSE:
-                      raise
-                  continue
-              break
-          else:
-              raise SystemExit("No bindable CI database port found outside the automatic range")
-
-          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env_file:
-              env_file.write(f"SUPABASE_DB_PORT={port}\n")
-          print(f"Selected CI PostgreSQL port {port}; automatic range {low}-{high}")
-          PYTHON
-      - run: npm run db:start
+        run: python3 tools/ci/select-postgresql-port.py
+      - run: npm run db:start -- --exclude studio,postgres-meta,imgproxy,edge-runtime
       - name: Verify populated pre-v2 upgrade migration path
         run: node tools/qa/upgrade-populated-v2.mjs
+      - if: always()
+        run: npx --yes supabase@2.107.0 stop --no-backup
+
+  database_clean:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      SUPABASE_INBUCKET_ENABLED: 'false'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+          package-manager-cache: false
+          cache: ${{ github.ref_type != 'tag' && 'npm' || '' }}
+          cache-dependency-path: package-lock.json
+      - run: npm ci --prefer-offline
+      - name: Select a PostgreSQL port outside the runner's automatic range
+        run: python3 tools/ci/select-postgresql-port.py
+      - run: npm run db:start -- --exclude studio,postgres-meta,imgproxy,edge-runtime
       - run: npm run db:reset
       - name: Verify PostgreSQL retained its CI port after reset
         run: |
@@ -118,4 +150,23 @@ jobs:
       - run: npm run qa:rls:schedules
       - run: node tools/qa/rls-authenticated-student-hardening.mjs
       - if: always()
-        run: npx --yes supabase@2.107.0 stop
+        run: npx --yes supabase@2.107.0 stop --no-backup
+
+  database:
+    name: database
+    needs: [database_upgrade, database_clean]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Require both database jobs to succeed
+        env:
+          DATABASE_UPGRADE_RESULT: ${{ needs.database_upgrade.result }}
+          DATABASE_CLEAN_RESULT: ${{ needs.database_clean.result }}
+        run: |
+          if [ "$DATABASE_UPGRADE_RESULT" != success ] || [ "$DATABASE_CLEAN_RESULT" != success ]; then
+            echo "Database upgrade result: $DATABASE_UPGRADE_RESULT" >&2
+            echo "Database clean result: $DATABASE_CLEAN_RESULT" >&2
+            exit 1
+          fi
