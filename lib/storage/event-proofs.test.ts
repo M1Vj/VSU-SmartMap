@@ -362,7 +362,7 @@ test("forward migration makes event proofs private without destroying legacy row
 function retentionClient(
   rows: Array<{ id: string; proof_object_path: string; claim_token: string }>,
   actions: string[],
-  failStorage: boolean | { statusCode: string } = false,
+  failStorage: boolean | { statusCode: string; status?: number } = false,
   completeResult = true,
 ) {
   return {
@@ -395,15 +395,15 @@ function retentionClient(
   };
 }
 
-for (const [statusCode, reclaimed] of [["404", 1], ["403", 0], ["404x", 0]] as const) {
-  test(`structured storage ${statusCode} completes only confirmed absence`, async () => {
+for (const [statusCode, reclaimed, status] of [["404", 1, undefined], ["403", 0, undefined], ["404x", 0, undefined], ["404", 0, 403]] as const) {
+  test(`structured storage ${status ?? "no-status"}/${statusCode} completes only confirmed absence`, async () => {
     const actions: string[] = [];
     const rows = [{
       id: SUGGESTION_ID,
       proof_object_path: `${TEMP_ID}/${UPLOAD_ID}.webp`,
       claim_token: TEMP_ID,
     }];
-    const client = retentionClient(rows, actions, { statusCode });
+    const client = retentionClient(rows, actions, { statusCode, status });
     const result = await reclaimExpiredEventProofs({ client: client as never });
     assert.deepEqual(result, { scanned: 1, reclaimed, retry: 1 - reclaimed });
     assert.equal(actions.filter((action) => action.startsWith("complete:")).length, reclaimed);

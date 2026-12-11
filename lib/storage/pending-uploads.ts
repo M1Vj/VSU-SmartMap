@@ -31,7 +31,7 @@ function isMissingObjectError(error: StorageRemovalError) {
   return (
     error.status === 404 ||
     error.statusCode === 404 ||
-    error.statusCode === "404" ||
+    (error.status === undefined && error.statusCode === "404") ||
     error.code?.toLowerCase() === "not_found" ||
     error.message?.toLowerCase().includes("not found") === true
   );

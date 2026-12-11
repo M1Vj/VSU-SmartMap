@@ -5,7 +5,7 @@ type PendingRow = { id: string; bucket: string; object_path: string };
 
 let rows: PendingRow[] = [];
 let queryError: { message: string } | null = null;
-let storageErrors = new Map<string, { message: string; statusCode?: number | string }>();
+let storageErrors = new Map<string, { message: string; statusCode?: number | string; status?: number }>();
 let rowDeleteErrors = new Map<string, { message: string }>();
 let selectedFilters: Array<[string, unknown]> = [];
 let selectedLimit = 0;
@@ -152,10 +152,10 @@ test("query failures use a generic cleanup error", async () => {
   await assert.rejects(reclaimExpiredPendingUploads(), PendingUploadCleanupError);
 });
 
-for (const [statusCode, reclaimed] of [["404", 1], ["403", 0], ["404x", 0]] as const) {
-  test(`structured status ${statusCode} settles only confirmed absence`, async () => {
+for (const [statusCode, reclaimed, status] of [["404", 1, undefined], ["403", 0, undefined], ["404x", 0, undefined], ["404", 0, 403]] as const) {
+  test(`structured status ${status ?? "no-status"}/${statusCode} settles only confirmed absence`, async () => {
     rows = [{ id: "synthetic-upload", bucket: "smartmap-bucket", object_path: "event-proofs/fixture.webp" }];
-    storageErrors.set("smartmap-bucket/event-proofs/fixture.webp", { message: "Storage response", statusCode });
+    storageErrors.set("smartmap-bucket/event-proofs/fixture.webp", { message: "Storage response", statusCode, status });
     const { reclaimExpiredPendingUploads } = await cleanupModule;
     assert.deepEqual(await reclaimExpiredPendingUploads(), { scanned: 1, reclaimed, retry: 1 - reclaimed });
     assert.deepEqual(deletedRows, reclaimed ? ["synthetic-upload"] : []);
