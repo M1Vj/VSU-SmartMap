@@ -1,4 +1,4 @@
-name: MapLibre vector fixture current-main control (CI-only)
+name: MapLibre vector fixture same-origin replay (CI-only)
 
 on:
   pull_request:
@@ -17,7 +17,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: 3baeba3e8632e861a7d55ca5ee5b091fc589a080
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -26,13 +25,13 @@ jobs:
       - name: Check the existing vector fallback and recovery fixture in Chrome
         shell: bash
         env:
-          NEXT_PUBLIC_SUPABASE_URL: http://127.0.0.1:4181
+          NEXT_PUBLIC_SUPABASE_URL: http://127.0.0.1:4180
           NEXT_PUBLIC_SUPABASE_ANON_KEY: map-fixture-only
           NEXT_TELEMETRY_DISABLED: '1'
           MAP_E2E_BASE_URL: http://127.0.0.1:4180
         run: |
           set -euo pipefail
-          node -e 'require("node:assert/strict").equal(require("next/package.json").version, "16.4.6")'
+          node -e 'require("node:assert/strict").equal(require("next/package.json").version, "16.5.0")'
           npm ls --depth=0 maplibre-gl @playwright/test
           google-chrome --version
           export NEXT_FONT_GOOGLE_MOCKED_RESPONSES="$PWD/e2e/map-marker-fixture-fonts.cjs"
@@ -47,4 +46,17 @@ jobs:
             sleep 1
           done
           if [ "$ready" -ne 1 ]; then tail -80 "$log"; exit 1; fi
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import fs from 'node:fs';
+          const path = 'e2e/map-vector-style-recovery.spec.ts';
+          const raw = fs.readFileSync(path, 'utf8');
+          const marker = '    if (url.origin === origin) return route.continue();';
+          assert.equal(raw.split(marker).length, 2, 'Expected exact existing same-origin route');
+          const ordinaryFixtureRoute = ['    if (url.origin === origin && url.pathname.startsWith("/rest/v1/")) {',
+            '      console.log("loopback REST fixture hit", url.pathname);',
+            '      return route.fulfill({ json: [] });',
+            '    }', marker].join('\n');
+          fs.writeFileSync(path, raw.replace(marker, ordinaryFixtureRoute));
+          JS
           npm exec -- playwright test e2e/map-vector-style-recovery.spec.ts --reporter=line
