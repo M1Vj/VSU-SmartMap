@@ -1,0 +1,84 @@
+name: SmartMap disposable admin sign-in (CI-only)
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/smartmap-disposable-signin.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  local-auth:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'test/188-disposable-admin-sign-in'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      SUPABASE_INBUCKET_ENABLED: 'false'
+      NEXT_TELEMETRY_DISABLED: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '22'
+      - run: npm ci --prefer-offline
+      - name: Prepare an isolated test stack and exercise the real browser form
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(git hash-object package.json)" = e94baa30c9b7b3b0fa213ca004aad97dd4485ab7
+          test "$(git hash-object package-lock.json)" = edfc5d8d31cd7da5ec74e28d9f7e8485c3dee687
+          test ! -e .env.local
+          test -z "$(docker ps -aq --filter 'name=^/supabase_.*_vsu-smartmap$')"
+          test -z "$(docker volume ls -q --filter 'name=^supabase_.*_vsu-smartmap$')"
+          python3 tools/ci/select-postgresql-port.py
+          npm run db:start -- --exclude studio,postgres-meta,imgproxy,edge-runtime > "$RUNNER_TEMP/smartmap-db-start.log" 2>&1 || { echo "::error::Local database boot failed"; exit 1; }
+          npm run db:reset > "$RUNNER_TEMP/smartmap-db-reset.log" 2>&1 || { echo "::error::Local database reset failed"; exit 1; }
+          node tools/dev/bootstrap-local.mjs > "$RUNNER_TEMP/smartmap-bootstrap.log" 2>&1 || { echo "::error::Synthetic fixture bootstrap failed"; exit 1; }
+          grep -qE '^NEXT_PUBLIC_SUPABASE_URL=http://(127\.0\.0\.1|localhost):[0-9]+$' .env.local
+          export FIXTURE_PASSWORD
+          FIXTURE_PASSWORD="$(sed -nE 's/^Fixture password: (.*) \(loopback development only\)$/\1/p' "$RUNNER_TEMP/smartmap-bootstrap.log")"
+          test -n "$FIXTURE_PASSWORD"
+          printf '::add-mask::%s\n' "$FIXTURE_PASSWORD"
+          export NEXT_FONT_GOOGLE_MOCKED_RESPONSES="$PWD/e2e/map-marker-fixture-fonts.cjs"
+          node node_modules/next/dist/bin/next dev --turbopack --hostname 127.0.0.1 --port 4180 > "$RUNNER_TEMP/smartmap-app-signin.log" 2>&1 &
+          app_pid=$!
+          trap 'kill "$app_pid" 2>/dev/null || true' EXIT
+          ready=0
+          for attempt in $(seq 1 60); do
+            if curl -fsS --max-time 2 http://127.0.0.1:4180/admin/login >/dev/null; then ready=1; break; fi
+            if ! kill -0 "$app_pid" 2>/dev/null; then break; fi
+            sleep 1
+          done
+          if [ "$ready" -ne 1 ]; then echo "::error::Local app did not serve the admin sign-in page"; exit 1; fi
+          google-chrome --version
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import { chromium, expect } from '@playwright/test';
+          const origin = 'http://127.0.0.1:4180';
+          const browser = await chromium.launch({channel: 'chrome'});
+          try {
+            const context = await browser.newContext({ serviceWorkers: 'block' });
+            await context.route('**/*', route => {
+              return new URL(route.request().url()).origin === origin ? route.continue() : route.abort();
+            });
+            const page = await context.newPage();
+            await page.goto(origin + '/admin/login');
+            await page.getByLabel('Email', {exact: true}).fill('admin@smartmap.example');
+            await page.getByLabel('Password', {exact: true}).fill(process.env.FIXTURE_PASSWORD);
+            await page.getByRole('button', {name: 'Sign In', exact: true}).click();
+            await page.waitForURL(origin + '/admin', {timeout: 20000});
+            await expect(page.getByRole('heading', {name: 'Dashboard', exact: true})).toBeVisible({timeout: 15000});
+            console.log('PASS: ordinary synthetic admin sign-in reached Dashboard');
+            await page.reload();
+            assert.equal(page.url(), origin + '/admin');
+            await expect(page.getByRole('heading', {name: 'Dashboard', exact: true})).toBeVisible({timeout: 15000});
+            console.log('PASS: authenticated Dashboard remained after full browser reload');
+          } finally {
+            await browser.close();
+          }
+          JS
