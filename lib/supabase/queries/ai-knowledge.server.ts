@@ -1,7 +1,8 @@
 import "server-only";
 
 import { revalidateTag, unstable_cache, updateTag } from "next/cache";
-import type { PostgrestError, SupabaseClient } from "@supabase/supabase-js";
+import type { SupabaseClient } from "@supabase/supabase-js";
+import type { QueryError } from "./query-error";
 import type { AiKnowledgeChatContext } from "@/lib/types/ai-knowledge";
 import { getSupabaseServiceRoleClient } from "@/lib/supabase/server-client";
 import {
@@ -10,7 +11,7 @@ import {
   normalizeError,
 } from "./ai-knowledge";
 
-type BaseResult<T> = { data: T | null; error: PostgrestError | null };
+type BaseResult<T> = { data: T | null; error: QueryError | null };
 
 const getCachedAiKnowledgeForChat = unstable_cache(
   async (query: string, limit = 5): Promise<AiKnowledgeChatContext[]> => {
@@ -37,9 +38,9 @@ const getCachedAiKnowledgeForChat = unstable_cache(
   }
 );
 
-function toPostgrestError(error: unknown): PostgrestError {
+function toPostgrestError(error: unknown): QueryError {
   if (error && typeof error === "object" && "message" in error) {
-    const candidate = error as Partial<PostgrestError>;
+    const candidate = error as Partial<QueryError>;
     const normalized = normalizeError({
       name: candidate.name ?? "PostgrestError",
       message: String(candidate.message ?? "Unable to load AI knowledge"),
