@@ -17,9 +17,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - candidate: previous
-            revision: e42303f91bbf0b60960409c911f5de93d85865a8
-            lock: edfc5d8d31cd7da5ec74e28d9f7e8485c3dee687
+          - candidate: current-main
+            revision: 215a24b0b6b83e8d0b7a6b0ef5620a64af464c91
+            lock: 38535d513d3ee6ca20880b7a9bfca95b1eec539d
           - candidate: refreshed
             revision: 3f38824252595e8f982a6f5ccadd73ad2b49d7b3
             lock: b6ab76860446a5c9b34bb4ffdbf2bdedf530a8b7
@@ -123,7 +123,18 @@ jobs:
             await expect(detailError).toHaveCount(0);
             await dialog.getByRole('button', {name: 'Cancel', exact: true}).press('Enter');
             await expect(dialog).toHaveCount(0);
-            const resetFocus = await settings.evaluate(element => document.activeElement === element);
+            let resetFocus = false;
+            try {
+              await expect(settings).toBeFocused({timeout:2000});
+              resetFocus = true;
+            } catch {
+              const active = await page.evaluate(() => ({
+                tag: document.activeElement?.tagName,
+                role: document.activeElement?.getAttribute('role'),
+                label: document.activeElement?.getAttribute('aria-label'),
+              }));
+              console.log('Focus after waiting 2 seconds:', JSON.stringify(active));
+            }
             if (!resetFocus) focusRestoreMisses.push('Cancel did not restore Settings focus');
             if (resetFocus) {
               await page.keyboard.press('Enter');
