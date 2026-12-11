@@ -15,6 +15,15 @@ updates:
     labels:
       - dependencies
     groups:
+      supabase-runtime:
+        applies-to: version-updates
+        dependency-type: production
+        patterns:
+          - "@supabase/ssr"
+          - "@supabase/supabase-js"
+        update-types:
+          - minor
+          - patch
       production-dependencies:
         dependency-type: production
         update-types:
