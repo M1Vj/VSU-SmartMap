@@ -1,0 +1,139 @@
+name: SmartMap keyboard modal comparison (CI-only)
+
+on:
+  push:
+    branches: ['test/214-modal-keyboard-focus']
+    paths: ['.github/workflows/smartmap-keyboard-modal.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  form-journey:
+    if: github.repository == 'M1Vj/VSU-SmartMap' && github.ref == 'refs/heads/test/214-modal-keyboard-focus'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - candidate: previous
+            revision: e42303f91bbf0b60960409c911f5de93d85865a8
+            lock: edfc5d8d31cd7da5ec74e28d9f7e8485c3dee687
+          - candidate: refreshed
+            revision: 3f38824252595e8f982a6f5ccadd73ad2b49d7b3
+            lock: b6ab76860446a5c9b34bb4ffdbf2bdedf530a8b7
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ matrix.revision }}
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '22'
+      - run: npm ci --prefer-offline
+      - name: Check the report dialog without sending a report
+        shell: bash
+        env:
+          EXPECTED_REVISION: ${{ matrix.revision }}
+          EXPECTED_LOCK: ${{ matrix.lock }}
+          NEXT_PUBLIC_SUPABASE_URL: http://127.0.0.1:4180
+          NEXT_PUBLIC_SUPABASE_ANON_KEY: dialog-fixture-only
+          NEXT_TELEMETRY_DISABLED: '1'
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_REVISION"
+          test "$(git hash-object package-lock.json)" = "$EXPECTED_LOCK"
+          export NEXT_FONT_GOOGLE_MOCKED_RESPONSES="$PWD/e2e/map-marker-fixture-fonts.cjs"
+          log="$RUNNER_TEMP/dialog-fixture-app.log"
+          node node_modules/next/dist/bin/next dev --turbopack --hostname 127.0.0.1 --port 4180 > "$log" 2>&1 &
+          app_pid=$!
+          trap 'kill "$app_pid" 2>/dev/null || true' EXIT
+          ready=0
+          for attempt in $(seq 1 60); do
+            if curl -fsS --max-time 2 http://127.0.0.1:4180/robots.txt > /dev/null; then ready=1; break; fi
+            if ! kill -0 "$app_pid" 2>/dev/null; then break; fi
+            sleep 1
+          done
+          if [ "$ready" -ne 1 ]; then tail -60 "$log"; exit 1; fi
+          google-chrome --version
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import { chromium, expect } from '@playwright/test';
+          const origin = 'http://127.0.0.1:4180';
+          const browser = await chromium.launch({channel: 'chrome'});
+          try {
+            const context = await browser.newContext({viewport: {width: 1440, height: 900}, serviceWorkers: 'block'});
+            let attemptedServerActions = 0;
+            await context.route('**/*', route => {
+              const request = route.request();
+              const url = new URL(request.url());
+              if (url.origin !== origin) return route.abort();
+              if (!['GET', 'HEAD', 'OPTIONS'].includes(request.method())) {
+                if (request.headers()['next-action']) attemptedServerActions++;
+                return route.abort();
+              }
+              if (url.pathname.startsWith('/rest/v1/')) return route.fulfill({json: []});
+              return route.continue();
+            });
+            const page = await context.newPage();
+            await page.goto(origin + '/', {waitUntil: 'commit'});
+            await expect(page.locator('.leaflet-container')).toBeVisible({timeout: 20000});
+            const settings = page.getByRole('button', {name: 'Settings', exact: true});
+            await settings.press('Enter');
+            const bugItem = page.getByRole('menuitem', {name: 'Report a Bug', exact: true});
+            await expect(bugItem).toBeVisible();
+            await bugItem.press('Enter');
+            const dialog = page.getByRole('dialog', {name: 'Report a Bug'});
+            await expect(dialog).toBeVisible({timeout: 15000});
+            await expect(dialog).toHaveAccessibleDescription('Found an issue? Let us know so we can fix it.');
+            await expect(settings).toHaveCount(0);
+            for (const key of [...Array(16).fill('Tab'), ...Array(16).fill('Shift+Tab')]) {
+              await page.keyboard.press(key);
+              assert.equal(await dialog.evaluate(element => element.contains(document.activeElement)), true, 'Active keyboard focus must stay inside the modal');
+            }
+            console.log('PASS: named dialog has description, background is hidden, and Tab stays inside');
+            const focusRestoreMisses = [];
+            const severity = dialog.getByRole('combobox', {name: 'Severity'});
+            await severity.press('Enter');
+            let list = page.getByRole('listbox');
+            if (await list.count() === 0) list = page.locator('[role=listbox]').filter({visible:true});
+            await expect(list).toBeVisible();
+            await page.keyboard.press('Escape');
+            await expect(list).toHaveCount(0);
+            await expect(dialog).toBeVisible();
+            if (!(await severity.evaluate(e => document.activeElement === e))) focusRestoreMisses.push('Escape did not restore Severity focus');
+            await severity.press('Enter');
+            const medium = page.getByRole('option', {name: 'Medium - Feature not working as expected', exact: true});
+            await expect(medium).toBeVisible();
+            await page.keyboard.press('Home');
+            await page.keyboard.press('ArrowDown');
+            await expect(medium).toBeFocused();
+            await page.keyboard.press('Enter');
+            await dialog.getByRole('button', {name: 'Submit Report', exact: true}).click();
+            const titleError = dialog.getByText('Title must be at least 5 characters', {exact: true});
+            const detailError = dialog.getByText('Description must be at least 10 characters', {exact: true});
+            await expect(titleError).toBeVisible();
+            await expect(detailError).toBeVisible();
+            await expect(severity).toHaveText('Medium - Feature not working as expected');
+            console.log('PASS: changed severity survived both invalid-submit messages');
+            await dialog.getByLabel('Title', {exact: true}).fill('Fictional report for local test');
+            await dialog.getByLabel('Description', {exact: true}).fill('Fictional details, never sent.');
+            await expect(titleError).toHaveCount(0);
+            await expect(detailError).toHaveCount(0);
+            await dialog.getByRole('button', {name: 'Cancel', exact: true}).press('Enter');
+            await expect(dialog).toHaveCount(0);
+            const resetFocus = await settings.evaluate(element => document.activeElement === element);
+            if (!resetFocus) focusRestoreMisses.push('Cancel did not restore Settings focus');
+            if (resetFocus) {
+              await page.keyboard.press('Enter');
+              await expect(bugItem).toBeVisible();
+              console.log('PASS: Settings focus restored naturally and Enter reopened its menu');
+            }
+            assert.equal(attemptedServerActions, 0);
+            console.log('PASS: validation corrected without a server action');
+            assert.deepEqual(focusRestoreMisses, []);
+          } finally {
+            await browser.close();
+          }
+          JS
