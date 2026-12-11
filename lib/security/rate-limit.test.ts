@@ -20,9 +20,14 @@ let rpcResult: RpcResult = {
   error: null,
 };
 let clientCreations = 0;
+let unexpectedFetches = 0;
+const fetchGuard = mock.method(globalThis, "fetch", async () => {
+  unexpectedFetches += 1;
+  throw new Error("Offline rate-limit fixture blocked fetch");
+});
 let rpcCalls: Array<{ name: string; params: Record<string, unknown> }> = [];
 
-let expectedSupabaseUrl = "https://project.supabase.co";
+let expectedSupabaseUrl = "https://fixture.invalid";
 let expectedServiceRoleKey = "service-role-test-key";
 
 mock.module("@supabase/supabase-js", {
@@ -50,7 +55,7 @@ const rateLimitModule = import("./rate-limit.ts");
 function configureEnvironment() {
   (process.env as Record<string, string | undefined>).NODE_ENV = "production";
   process.env.ABUSE_RATE_LIMIT_PEPPER = "test-only-pepper";
-  expectedSupabaseUrl = "https://project.supabase.co";
+  expectedSupabaseUrl = "https://fixture.invalid";
   expectedServiceRoleKey = "service-role-test-key";
   process.env.NEXT_PUBLIC_SUPABASE_URL = expectedSupabaseUrl;
   process.env.SUPABASE_SERVICE_ROLE_KEY = expectedServiceRoleKey;
@@ -73,7 +78,10 @@ function restoreEnvironment() {
   }
 }
 
-test.after(restoreEnvironment);
+test.after(() => {
+  fetchGuard.mock.restore();
+  restoreEnvironment();
+});
 
 test("consumeRateLimit HMACs a normalized subject and calls only the atomic RPC", async () => {
   resetState();
@@ -88,6 +96,24 @@ test("consumeRateLimit HMACs a normalized subject and calls only the atomic RPC"
     costBytes: 128,
   });
 
+  if (!result.allowed) {
+    const moduleMock = await import("@supabase/supabase-js");
+    const { getSupabaseServiceRoleClient } = await import("../supabase/server-client");
+    let initialization = "returned-client";
+    const creationsBeforeProbe = clientCreations;
+    try {
+      getSupabaseServiceRoleClient();
+    } catch (cause) {
+      initialization = cause instanceof TypeError ? "type-error" : "threw";
+    }
+    console.info("Offline rate-limit diagnostic", {
+      clientCreations: creationsBeforeProbe,
+      rpcCalls: rpcCalls.length,
+      strayFetches: unexpectedFetches,
+      sdkExport: typeof moduleMock.createClient,
+      initialization,
+    });
+  }
   assert.deepEqual(result, { allowed: true, retryAfterSeconds: 0 });
   assert.equal(clientCreations, 1);
   assert.equal(rpcCalls.length, 1);
@@ -285,7 +311,7 @@ test("the migration keeps rate-limit storage private and exposes service-role-on
 
 test("consumeRateLimit reuses the cached Supabase service-role client across calls with the same credentials", async () => {
   resetState();
-  expectedSupabaseUrl = "https://reuse-project.supabase.co";
+  expectedSupabaseUrl = "https://reuse-fixture.invalid";
   expectedServiceRoleKey = "reuse-service-role-key";
   process.env.NEXT_PUBLIC_SUPABASE_URL = expectedSupabaseUrl;
   process.env.SUPABASE_SERVICE_ROLE_KEY = expectedServiceRoleKey;
