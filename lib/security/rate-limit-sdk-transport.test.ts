@@ -53,7 +53,7 @@ test.after(() => {
 });
 
 const input = {
-  scope: "test:sdk", subject: "fictional-subject", requestLimit: 3, windowSeconds: 300,
+  scope: "test:sdk", subject: "192.0.2.42", requestLimit: 3, windowSeconds: 300,
 };
 
 test("installed SDK reaches the fake RPC and parses its decision", async () => {
