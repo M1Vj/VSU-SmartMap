@@ -1,4 +1,5 @@
-import type { PostgrestError, SupabaseClient } from "@supabase/supabase-js";
+import type { SupabaseClient } from "@supabase/supabase-js";
+import type { QueryError } from "./query-error";
 import type {
   Facility,
   FacilityCategory,
@@ -12,13 +13,13 @@ import type {
 import { FACILITY_CATEGORIES } from "@/lib/types/facility";
 import { getSupabaseBrowserClient } from "../browser-client";
 
-type BaseResult<T> = { data: T | null; error: PostgrestError | null };
+type BaseResult<T> = { data: T | null; error: QueryError | null };
 type MaybeClient = SupabaseClient | Promise<SupabaseClient>;
 
 const selectBase = () =>
   "id, code, name, slug, description, category, has_rooms, latitude, longitude, image_url, image_credit, website, facebook, phone, created_at, updated_at";
 
-export const normalizeError = (error: PostgrestError | null) =>
+export const normalizeError = (error: QueryError | null) =>
   error ? { ...error, message: `Unable to request: ${error.message}` } : null;
 
 const resolveClient = async (client?: MaybeClient) =>

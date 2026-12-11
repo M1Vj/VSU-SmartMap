@@ -1,4 +1,5 @@
-import type { PostgrestError, SupabaseClient } from "@supabase/supabase-js";
+import type { SupabaseClient } from "@supabase/supabase-js";
+import type { QueryError } from "./query-error";
 
 import { getSupabaseBrowserClient } from "@/lib/supabase/browser-client";
 import { normalizeError } from "@/lib/supabase/queries/facilities";
@@ -10,7 +11,7 @@ import type {
   BoardingHouseSummary,
 } from "@/lib/boarding-houses/types";
 
-type BaseResult<T> = { data: T | null; error: PostgrestError | null };
+type BaseResult<T> = { data: T | null; error: QueryError | null };
 type MaybeClient = SupabaseClient | Promise<SupabaseClient>;
 
 export type BoardingHouseRow = {

@@ -4,9 +4,9 @@ import { unstable_cache, revalidateTag } from "next/cache";
 import { getSupabaseServiceRoleClient } from "@/lib/supabase/server-client";
 import type { FacilityChatContext } from "./facilities";
 import { getFacilitiesForChat, normalizeError } from "./facilities";
-import type { PostgrestError } from "@supabase/supabase-js";
+import type { QueryError } from "./query-error";
 
-type BaseResult<T> = { data: T | null; error: PostgrestError | null };
+type BaseResult<T> = { data: T | null; error: QueryError | null };
 
 const getCachedFacilitiesForChat = unstable_cache(
   async (): Promise<FacilityChatContext[]> => {
@@ -29,9 +29,9 @@ const getCachedFacilitiesForChat = unstable_cache(
   }
 );
 
-function toPostgrestError(error: unknown): PostgrestError {
+function toPostgrestError(error: unknown): QueryError {
   if (error && typeof error === "object" && "message" in error) {
-    const candidate = error as Partial<PostgrestError>;
+    const candidate = error as Partial<QueryError>;
     const normalized = normalizeError({
       name: candidate.name ?? "PostgrestError",
       message: String(candidate.message ?? "Unable to load facilities"),
