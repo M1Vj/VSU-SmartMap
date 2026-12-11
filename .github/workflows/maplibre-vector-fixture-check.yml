@@ -1,0 +1,49 @@
+name: Refreshed MapLibre vector fixture (CI-only)
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/maplibre-vector-fixture-check.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  vector-fixture:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'test/188-vector-renderer-fixture'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+      - run: npm ci --prefer-offline
+      - name: Check the existing vector fallback and recovery fixture in Chrome
+        shell: bash
+        env:
+          NEXT_PUBLIC_SUPABASE_URL: http://127.0.0.1:4181
+          NEXT_PUBLIC_SUPABASE_ANON_KEY: map-fixture-only
+          NEXT_TELEMETRY_DISABLED: '1'
+          MAP_E2E_BASE_URL: http://127.0.0.1:4180
+        run: |
+          set -euo pipefail
+          node -e 'require("node:assert/strict").equal(require("next/package.json").version, "16.5.0")'
+          npm ls --depth=0 maplibre-gl @playwright/test
+          google-chrome --version
+          export NEXT_FONT_GOOGLE_MOCKED_RESPONSES="$PWD/e2e/map-marker-fixture-fonts.cjs"
+          log="$RUNNER_TEMP/map-vector-fixture.log"
+          node node_modules/next/dist/bin/next dev --turbopack --hostname 127.0.0.1 --port 4180 > "$log" 2>&1 &
+          app_pid=$!
+          trap 'kill "$app_pid" 2>/dev/null || true' EXIT
+          ready=0
+          for attempt in $(seq 1 60); do
+            if curl -fsS --max-time 2 "$MAP_E2E_BASE_URL/robots.txt" > /dev/null; then ready=1; break; fi
+            if ! kill -0 "$app_pid" 2>/dev/null; then break; fi
+            sleep 1
+          done
+          if [ "$ready" -ne 1 ]; then tail -80 "$log"; exit 1; fi
+          npm exec -- playwright test e2e/map-vector-style-recovery.spec.ts --reporter=line
