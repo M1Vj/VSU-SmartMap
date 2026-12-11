@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, useTransition, useRef, useCallback } from "react";
+import { useEffect, useState, useTransition, useRef, useCallback, type ComponentPropsWithoutRef } from "react";
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import * as z from "zod";
@@ -45,15 +45,17 @@ type BugReportFormValues = z.infer<typeof bugReportSchema>;
 interface ReportBugDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  onCloseAutoFocus?: ComponentPropsWithoutRef<typeof DialogScaffoldContent>["onCloseAutoFocus"];
 }
 
-export function ReportBugDialog({ open, onOpenChange }: ReportBugDialogProps) {
+export function ReportBugDialog({ open, onOpenChange, onCloseAutoFocus }: ReportBugDialogProps) {
   const [isPending, startTransition] = useTransition();
   const [selectedImage, setSelectedImage] = useState<File | null>(null);
   const [imagePreview, setImagePreview] = useState<string | null>(null);
   const [captchaError, setCaptchaError] = useState<string | null>(null);
   const [turnstileResetKey, setTurnstileResetKey] = useState(0);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const dismissedRef = useRef(false);
   const imagePreviewRef = useRef<string | null>(null);
   const turnstileTokenRef = useRef<TurnstileToken | null>(null);
 
@@ -172,6 +174,7 @@ export function ReportBugDialog({ open, onOpenChange }: ReportBugDialogProps) {
       toast.info("Please wait for the submission to complete");
       return;
     }
+    dismissedRef.current = !newOpen;
     onOpenChange(newOpen);
   };
 
@@ -230,7 +233,12 @@ export function ReportBugDialog({ open, onOpenChange }: ReportBugDialogProps) {
 
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
-      <DialogScaffoldContent className="sm:max-w-[500px]">
+      <DialogScaffoldContent
+        className="sm:max-w-[500px]"
+        onCloseAutoFocus={(event) => {
+          if (dismissedRef.current) onCloseAutoFocus?.(event);
+        }}
+      >
         <DialogScaffoldHeader>
           <DialogTitle className="flex items-center gap-2">
             <Bug className="h-5 w-5" />
@@ -372,7 +380,7 @@ export function ReportBugDialog({ open, onOpenChange }: ReportBugDialogProps) {
           </DialogScaffoldBody>
 
           <DialogScaffoldFooter>
-            <Button type="button" variant="outline" onClick={() => onOpenChange(false)} disabled={isPending}>
+            <Button type="button" variant="outline" onClick={() => handleOpenChange(false)} disabled={isPending}>
               Cancel
             </Button>
             <Button type="submit" disabled={isPending}>
