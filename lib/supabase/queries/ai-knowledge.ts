@@ -1,4 +1,5 @@
-import type { PostgrestError, SupabaseClient } from "@supabase/supabase-js";
+import type { SupabaseClient } from "@supabase/supabase-js";
+import type { QueryError } from "./query-error";
 import { getSupabaseBrowserClient } from "../browser-client";
 import {
   getAiKnowledgeCategoryMeta,
@@ -11,7 +12,7 @@ import {
   type AiKnowledgeEntryUpdate,
 } from "@/lib/types/ai-knowledge";
 
-type BaseResult<T> = { data: T | null; error: PostgrestError | null };
+type BaseResult<T> = { data: T | null; error: QueryError | null };
 type MaybeClient = SupabaseClient | Promise<SupabaseClient>;
 
 const selectBase =
@@ -62,7 +63,7 @@ const QUERY_ALIASES: Record<string, string[]> = {
   usso: ["student", "services", "guidance", "scholarship"],
 };
 
-export const normalizeError = (error: PostgrestError | null) =>
+export const normalizeError = (error: QueryError | null) =>
   error ? { ...error, message: `Unable to request: ${error.message}` } : null;
 
 export function clampAiKnowledgeLimit(limit?: number): number {

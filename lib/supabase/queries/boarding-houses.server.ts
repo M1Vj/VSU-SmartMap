@@ -1,7 +1,7 @@
 import "server-only";
 
 import { unstable_cache, revalidateTag } from "next/cache";
-import type { PostgrestError } from "@supabase/supabase-js";
+import type { QueryError } from "./query-error";
 
 import { getSupabaseServiceRoleClient } from "@/lib/supabase/server-client";
 import { normalizeError } from "@/lib/supabase/queries/facilities";
@@ -10,7 +10,7 @@ import type {
   BoardingHouseRoomType,
 } from "@/lib/boarding-houses/types";
 
-type BaseResult<T> = { data: T | null; error: PostgrestError | null };
+type BaseResult<T> = { data: T | null; error: QueryError | null };
 
 export type BoardingHouseChatContext = {
   id: string;
@@ -153,9 +153,9 @@ function toBoardingHouseChatContext(row: BoardingHouseChatRow): BoardingHouseCha
   };
 }
 
-function toPostgrestError(error: unknown): PostgrestError {
+function toPostgrestError(error: unknown): QueryError {
   if (error && typeof error === "object" && "message" in error) {
-    const candidate = error as Partial<PostgrestError>;
+    const candidate = error as Partial<QueryError>;
     const normalized = normalizeError({
       name: candidate.name ?? "PostgrestError",
       message: String(candidate.message ?? "Unable to load boarding houses"),

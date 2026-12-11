@@ -15,7 +15,7 @@ type ServiceClient = ReturnType<typeof getSupabaseServiceRoleClient>;
 type RemovalError = {
   message?: string;
   status?: number;
-  statusCode?: number;
+  statusCode?: number | string;
   code?: string;
 };
 
