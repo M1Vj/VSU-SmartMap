@@ -103,7 +103,11 @@ jobs:
             await page.keyboard.press('Escape');
             await expect(list).toHaveCount(0);
             await expect(dialog).toBeVisible();
-            if (!(await severity.evaluate(e => document.activeElement === e))) focusRestoreMisses.push('Escape did not restore Severity focus');
+            try {
+              await expect(severity).toBeFocused({timeout:2000});
+            } catch {
+              focusRestoreMisses.push('Escape did not restore Severity focus after waiting 2 seconds');
+            }
             await severity.press('Enter');
             const medium = page.getByRole('option', {name: 'Medium - Feature not working as expected', exact: true});
             await expect(medium).toBeVisible();
