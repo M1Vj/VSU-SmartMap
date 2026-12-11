@@ -20,11 +20,14 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          ref: e42303f91bbf0b60960409c911f5de93d85865a8
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
           node-version: '22'
       - run: npm ci --prefer-offline
+      - name: Select the local database port before boot
+        run: python3 tools/ci/select-postgresql-port.py
       - name: Prepare an isolated test stack and exercise the real browser form
         shell: bash
         run: |
@@ -35,9 +38,10 @@ jobs:
           test ! -e .env.local
           test -z "$(docker ps -aq --filter 'name=^/supabase_.*_vsu-smartmap$')"
           test -z "$(docker volume ls -q --filter 'name=^supabase_.*_vsu-smartmap$')"
-          python3 tools/ci/select-postgresql-port.py
+          test "$(git rev-parse HEAD)" = e42303f91bbf0b60960409c911f5de93d85865a8
           npm run db:start -- --exclude studio,postgres-meta,imgproxy,edge-runtime > "$RUNNER_TEMP/smartmap-db-start.log" 2>&1 || { echo "::error::Local database boot failed"; exit 1; }
           npm run db:reset > "$RUNNER_TEMP/smartmap-db-reset.log" 2>&1 || { echo "::error::Local database reset failed"; exit 1; }
+          test "$(docker port supabase_db_vsu-smartmap 5432/tcp | sed 's/.*://' | sort -u)" = "$SUPABASE_DB_PORT"
           node tools/dev/bootstrap-local.mjs > "$RUNNER_TEMP/smartmap-bootstrap.log" 2>&1 || { echo "::error::Synthetic fixture bootstrap failed"; exit 1; }
           grep -qE '^NEXT_PUBLIC_SUPABASE_URL=http://(127\.0\.0\.1|localhost):[0-9]+$' .env.local
           export FIXTURE_PASSWORD
