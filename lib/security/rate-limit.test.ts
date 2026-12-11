@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
+import { createRequire } from "node:module";
+import { resolve } from "node:path";
 import { readFile } from "node:fs/promises";
 import test, { mock } from "node:test";
 
@@ -25,7 +27,9 @@ let rpcCalls: Array<{ name: string; params: Record<string, unknown> }> = [];
 let expectedSupabaseUrl = "https://project.supabase.co";
 let expectedServiceRoleKey = "service-role-test-key";
 
-mock.module("@supabase/supabase-js", {
+// Mock the same resolved entry used by the test runner’s CommonJS imports.
+const sdkModule = createRequire(resolve("package.json")).resolve("@supabase/supabase-js");
+mock.module(sdkModule, {
   namedExports: {
     createClient(url: string, key: string) {
       clientCreations += 1;
