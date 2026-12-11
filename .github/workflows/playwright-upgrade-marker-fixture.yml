@@ -1,0 +1,34 @@
+name: Playwright upgrade marker fixture (CI-only)
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/playwright-upgrade-marker-fixture.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  marker-fixture:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'test/205-playwright-map-fixture'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+      - run: npm ci --prefer-offline
+      - name: Run the local fictional map marker fixture in Chrome
+        shell: bash
+        run: |
+          set -euo pipefail
+          node -e 'require("node:assert/strict").equal(require("@playwright/test/package.json").version, "1.65.2")'
+          npm exec -- playwright --version
+          export MAP_FIXTURE_CHROMIUM="$(command -v google-chrome)"
+          test -x "$MAP_FIXTURE_CHROMIUM"
+          "$MAP_FIXTURE_CHROMIUM" --version
+          npm exec -- playwright test --config=playwright.map-marker-overlap.config.ts --reporter=line
