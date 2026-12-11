@@ -11,7 +11,7 @@ type PendingUploadRow = {
 type StorageRemovalError = {
   message?: string;
   status?: number;
-  statusCode?: number;
+  statusCode?: number | string;
   code?: string;
 };
 
