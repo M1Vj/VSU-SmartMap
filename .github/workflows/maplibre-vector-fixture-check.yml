@@ -1,8 +1,8 @@
 name: SmartMap isolated MapLibre renderer recovery (CI-only)
 
 on:
-  pull_request:
-    branches: [main]
+  push:
+    branches: ['test/188-maplibre-only-browser']
     paths:
       - '.github/workflows/maplibre-vector-fixture-check.yml'
 
@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   vector-fixture:
-    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'test/188-maplibre-only-browser'
+    if: github.repository == 'M1Vj/VSU-SmartMap' && github.ref == 'refs/heads/test/188-maplibre-only-browser'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
