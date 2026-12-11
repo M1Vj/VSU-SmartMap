@@ -5,7 +5,7 @@ type PendingRow = { id: string; bucket: string; object_path: string };
 
 let rows: PendingRow[] = [];
 let queryError: { message: string } | null = null;
-let storageErrors = new Map<string, { message: string; statusCode?: number }>();
+let storageErrors = new Map<string, { message: string; statusCode?: number | string }>();
 let rowDeleteErrors = new Map<string, { message: string }>();
 let selectedFilters: Array<[string, unknown]> = [];
 let selectedLimit = 0;
@@ -151,3 +151,13 @@ test("query failures use a generic cleanup error", async () => {
   const { reclaimExpiredPendingUploads, PendingUploadCleanupError } = await cleanupModule;
   await assert.rejects(reclaimExpiredPendingUploads(), PendingUploadCleanupError);
 });
+
+for (const [statusCode, reclaimed] of [["404", 1], ["403", 0], ["404x", 0]] as const) {
+  test(`structured status ${statusCode} settles only confirmed absence`, async () => {
+    rows = [{ id: "synthetic-upload", bucket: "smartmap-bucket", object_path: "event-proofs/fixture.webp" }];
+    storageErrors.set("smartmap-bucket/event-proofs/fixture.webp", { message: "Storage response", statusCode });
+    const { reclaimExpiredPendingUploads } = await cleanupModule;
+    assert.deepEqual(await reclaimExpiredPendingUploads(), { scanned: 1, reclaimed, retry: 1 - reclaimed });
+    assert.deepEqual(deletedRows, reclaimed ? ["synthetic-upload"] : []);
+  });
+}

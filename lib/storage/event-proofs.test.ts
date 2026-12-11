@@ -362,7 +362,7 @@ test("forward migration makes event proofs private without destroying legacy row
 function retentionClient(
   rows: Array<{ id: string; proof_object_path: string; claim_token: string }>,
   actions: string[],
-  failStorage = false,
+  failStorage: boolean | { statusCode: string } = false,
   completeResult = true,
 ) {
   return {
@@ -386,10 +386,27 @@ function retentionClient(
         return {
           async remove(paths: string[]) {
             actions.push(`remove:${bucket}/${paths[0]}`);
+            if (typeof failStorage === "object") return { error: failStorage };
             return { error: failStorage ? { message: "unavailable" } : null };
           },
         };
       },
     },
   };
+}
+
+for (const [statusCode, reclaimed] of [["404", 1], ["403", 0], ["404x", 0]] as const) {
+  test(`structured storage ${statusCode} completes only confirmed absence`, async () => {
+    const actions: string[] = [];
+    const rows = [{
+      id: SUGGESTION_ID,
+      proof_object_path: `${TEMP_ID}/${UPLOAD_ID}.webp`,
+      claim_token: TEMP_ID,
+    }];
+    const client = retentionClient(rows, actions, { statusCode });
+    const result = await reclaimExpiredEventProofs({ client: client as never });
+    assert.deepEqual(result, { scanned: 1, reclaimed, retry: 1 - reclaimed });
+    assert.equal(actions.filter((action) => action.startsWith("complete:")).length, reclaimed);
+    assert.equal(actions.filter((action) => action.startsWith("release:")).length, 1 - reclaimed);
+  });
 }
