@@ -66,10 +66,10 @@ export function safeOauthNext(value: string | null): OAuthNext | "/" {
   }
 }
 
-export function oauthFailurePath(next: OAuthNext | "/"): string {
+export function oauthFailurePath(next: OAuthNext | null): string {
   if (next === "/") return "/?auth_error=oauth";
   if (next === "/schedule") return "/schedule?auth_error=oauth";
-  if (next.startsWith(BOARDING_HOUSE_PREFIX)) {
+  if (next?.startsWith(BOARDING_HOUSE_PREFIX)) {
     return `${next}?auth_error=oauth`;
   }
   return "/owner/login?error=oauth";
