@@ -2,12 +2,13 @@
 
 import dynamic from "next/dynamic";
 import type { Facility } from "@/lib/types/facility";
-import { DomEvent, divIcon, marker } from "leaflet";
-import { Gamepad2, Loader2 } from "lucide-react";
+import { divIcon, marker } from "leaflet";
+import { Loader2 } from "lucide-react";
 import { useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { toast } from "sonner";
 import { useMap } from "@/components/map/leaflet-react";
+import { usePlayerPin } from "./player-pin";
 import { registerPinLaunch } from "./play-from-pin";
 import { Button } from "@/components/ui/button";
 
@@ -111,7 +112,7 @@ function PinGallery({ target, facilities, close }: {
 export function ViscaPlayControl({ facilities }: { facilities: readonly Facility[] }) {
   const [target, setTarget] = useState<PhotoTarget | null>(null);
   const map = useMap();
-  const buttonRef = useRef<HTMLButtonElement>(null);
+  const showPin = usePlayerPin();
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [playing, setPlaying] = useState(false);
   const launchPin = useRef<Facility | null>(null);
@@ -119,7 +120,7 @@ export function ViscaPlayControl({ facilities }: { facilities: readonly Facility
   const resumeAt = useRef<ReturnPoint | null>(null);
 
   useLayoutEffect(() => registerPinLaunch(facility => {
-    launchPin.current = facility;
+    launchPin.current = facility ?? null;
     resumeAt.current = null;
     setTarget(null);
     setPlaying(true);
@@ -128,7 +129,7 @@ export function ViscaPlayControl({ facilities }: { facilities: readonly Facility
   // Session-only, opt-in game position. Keep it separate from GPS, search
   // results and directions, and remove it whenever navigation takes over.
   useLayoutEffect(() => {
-    if (playing || !lastWalk?.portrait?.startsWith("data:image/png;base64,")) return;
+    if (!showPin || playing || !lastWalk?.portrait?.startsWith("data:image/png;base64,")) return;
     const portrait = document.createElement("img");
     portrait.src = lastWalk.portrait;
     portrait.alt = "";
@@ -145,16 +146,7 @@ export function ViscaPlayControl({ facilities }: { facilities: readonly Facility
     }).addTo(map);
     avatar.getElement()?.setAttribute("aria-label", "Resume your campus walk");
     return () => { avatar.remove(); };
-  }, [lastWalk, map, playing]);
-
-  useLayoutEffect(() => {
-    const button = buttonRef.current!;
-    DomEvent.disableClickPropagation(button);
-    DomEvent.disableScrollPropagation(button);
-    return () => {
-      DomEvent.off(button);
-    };
-  }, []);
+  }, [lastWalk, map, playing, showPin]);
 
   useLayoutEffect(() => {
     const dialog = dialogRef.current;
@@ -231,18 +223,6 @@ export function ViscaPlayControl({ facilities }: { facilities: readonly Facility
 
   return (
     <>
-      <Button
-        ref={buttonRef}
-        type="button"
-        aria-haspopup="dialog"
-        aria-expanded={playing}
-        data-map-control="visca-play"
-        className="pointer-events-auto absolute bottom-0 left-full z-[1000] ml-2 h-11 gap-2 rounded-full px-4 font-semibold shadow-lg ring-1 ring-black/5"
-        onClick={() => { launchPin.current = null; resumeAt.current = null; setTarget(null); setPlaying(true); }}
-      >
-        <Gamepad2 aria-hidden="true" />
-        Play mode
-      </Button>
       {playing && createPortal(
         <dialog
           ref={dialogRef}

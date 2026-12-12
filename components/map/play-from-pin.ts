@@ -5,7 +5,7 @@ import type { Facility } from "@/lib/types/facility";
 
 // The map only registers while it owns the viewport. The facility sheet can
 // live outside Leaflet's tree and never imports the 3D renderer.
-type Start = (facility: Facility) => void;
+type Start = (facility?: Facility) => void;
 let current: Start | null = null;
 const listeners = new Set<() => void>();
 function subscribe(listener: () => void) {

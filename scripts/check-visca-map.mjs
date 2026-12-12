@@ -11,6 +11,8 @@ const bundle = await build({
       import { useState } from "react";
       import { MapContainer, useMap } from "./components/map/leaflet-react";
       import { ViscaPlayControl } from "./components/map/visca-play-control";
+      import { PlayButton } from "./components/map/play-button";
+      import { SettingsDropdown } from "./components/layout/settings-dropdown";
       import { usePinLaunch } from "./components/map/play-from-pin";
       const pin={id:"lib",name:"University Library",code:"LIB",coordinates:{lat:10.74377,lng:124.79468}};
       function Controls(){
@@ -22,8 +24,10 @@ const bundle = await build({
           {!nav && <ViscaPlayControl facilities={[pin]}/>}
         </div>
       }
-      createRoot(document.getElementById("mount")).render(<MapContainer center={[10.744,124.792]} zoom={18}
-        style={{width:"100vw",height:"100dvh"}}><Controls/></MapContainer>);
+      createRoot(document.getElementById("mount")).render(<>
+        <header style={{position:"fixed",top:5,right:5,zIndex:2500}}><PlayButton/><SettingsDropdown/></header>
+        <MapContainer center={[10.744,124.792]} zoom={18}
+        style={{width:"100vw",height:"100dvh"}}><Controls/></MapContainer></>);
     `,
     loader: "tsx", resolveDir: process.cwd(),
   },
@@ -31,6 +35,11 @@ const bundle = await build({
   bundle: true, write: false, jsx: "automatic",
   // Authentication and uploads have separate fixtures. Probe the exact selected pin here.
   plugins: [{ name: "gallery-fixture", setup(plugin){
+    plugin.onResolve({filter:/^@\/components\/(bugs|navigation|help)\/.+-dialog$/},args=>({path:args.path,namespace:"shell"}));
+    plugin.onResolve({filter:/^(next\/(navigation|link)|@\/lib\/context\/app-context)$/},args=>({path:args.path,namespace:"shell"}));
+    plugin.onLoad({filter:/.*/,namespace:"shell"},()=>({
+      contents:'export const usePathname=()=>"/",useSearchParams=()=>new URLSearchParams(),useApp=()=>({visibleStudentDestinations:[]});export default "a";',
+    }));
     plugin.onResolve({filter:/^next\/dynamic$/},()=>({path:"dynamic",namespace:"fixture"}));
     plugin.onLoad({filter:/.*/,namespace:"fixture"},()=>({
       contents:'export default () => ({facility,source}) => <output>{source+"-"+facility.id}</output>', loader:"jsx", resolveDir:process.cwd(),
@@ -48,7 +57,7 @@ try{
     await page.route("**/*",route=>{
       const url=route.request().url();
       if(url==="http://127.0.0.1/")return route.fulfill({contentType:"text/html",
-        body:'<!DOCTYPE html><style>body{margin:0}dialog[aria-label="Visca Play mode"]{margin:0;border:0;padding:0;max-width:none;max-height:none;width:100vw;height:100dvh}visca-game{display:block;height:100%}.visca-player img{width:40px;height:40px}</style><div id="mount"></div>'});
+        body:'<!DOCTYPE html><style>body{margin:0}[data-radix-popper-content-wrapper]{z-index:3000!important;background:white}@media(max-width:767px){[data-visca-launch=header]{display:none}}dialog[aria-label="Visca Play mode"]{margin:0;border:0;padding:0;max-width:none;max-height:none;width:100vw;height:100dvh}visca-game{display:block;height:100%}.visca-player img{width:40px;height:40px}</style><div id="mount"></div>'});
       if(url==="http://127.0.0.1/visca-play/game.js"){
         loads++;
         return route.fulfill({path:resolve("public/visca-play/game.js"),contentType:"text/javascript"});
@@ -59,10 +68,15 @@ try{
       await page.goto("http://127.0.0.1/");
       await page.addStyleTag({path:resolve("node_modules/leaflet/dist/leaflet.css")});
       await page.addScriptTag({content:bundle.outputFiles[0].text});
-      const play=page.locator('[data-map-control="visca-play"]');
+      const mobile=viewport.width<768;
+      const play=page.locator('[data-visca-launch="header"]');
+      const menuPlay=page.locator('[data-visca-launch="settings"]');
+      const settings=page.getByRole("button",{name:"Settings",exact:true});
+      const pinSetting=page.getByRole("menuitemcheckbox",{name:"Show player pin"});
       const game=page.locator("visca-game");
       const state=()=>game.evaluate(el=>JSON.parse(el.render_game_to_text()));
-      await play.waitFor();
+      await play.waitFor({state:"attached"});
+      assert.equal(await play.isVisible(),!mobile);
       assert.equal(loads,0);
       await page.click("#pin");
       const entry=await state();
@@ -80,6 +94,17 @@ try{
       const [center,zoom,keys]=await page.evaluate(()=>window.position());
       assert.equal(zoom,18);assert.equal(keys,true);
       assert.ok(Math.abs(center.lng-124.792)>.0001);
+      await settings.click();
+      await pinSetting.waitFor();
+      assert.equal(await menuPlay.count(),Number(mobile));
+      assert.equal(await pinSetting.getAttribute("aria-checked"),"true");
+      await pinSetting.click();
+      await marker.waitFor({state:"detached"});
+      assert.equal(await pinSetting.getAttribute("aria-checked"),"false");
+      assert.equal(await page.evaluate(()=>localStorage.getItem("smartmap.show-player-pin.v1")),"false");
+      await pinSetting.click();
+      await marker.waitFor();
+      await page.keyboard.press("Escape");
       await marker.click();
       const resumed=await state();
       assert.equal(resumed.mode,"explore");
@@ -99,7 +124,10 @@ try{
       assert.equal(await play.count(),0);
       assert.equal(await page.isDisabled("#pin"),true);
       await page.click("#nav");
-      await play.click();
+      if(mobile){
+        await settings.click();
+        await menuPlay.click();
+      }else await play.click();
       assert.equal((await state()).mode,"explore");
       await page.click("#map");
       await page.getByText("Gate tour",{exact:true}).click();
