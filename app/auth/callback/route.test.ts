@@ -153,6 +153,26 @@ test("forwards cookies when a synthetic Supabase adapter emits them with an erro
   );
 });
 
+test("explicit map sign-in returns to the map on success or failure", async () => {
+  const success = await callback("code=map-code&next=%2F");
+  assert.equal(success.headers.get("location"), "/");
+
+  const missing = await callback("next=%2F");
+  assert.equal(missing.headers.get("location"), "/?auth_error=oauth");
+
+  exchangeError = new Error("exchange failed");
+  const failed = await callback("code=bad-code&next=%2F");
+  assert.equal(failed.headers.get("location"), "/?auth_error=oauth");
+});
+
+test("missing or invalid return paths keep the default sign-in failure destination", async () => {
+  exchangeError = new Error("exchange failed");
+  for (const query of ["", "next=", "next=%2Funknown", "code=bad-code&next=%2Funknown"]) {
+    const response = await callback(query);
+    assert.equal(response.headers.get("location"), "/owner/login?error=oauth");
+  }
+});
+
 test("owner OAuth remains compatible for success and failure", async () => {
   let response = await callback("code=owner-code&next=%2Fowner");
   assert.equal(response.headers.get("location"), "/owner");

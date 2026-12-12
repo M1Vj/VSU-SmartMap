@@ -132,6 +132,11 @@ const UserLocationControl = dynamic(
   { ssr: false },
 );
 
+const ViscaPlayControl = dynamic(
+  () => import("@/components/map/visca-play-control").then((m) => m.ViscaPlayControl),
+  { ssr: false },
+);
+
 const NavigationLayer = dynamic(
   () => loadNavigationLayer().then((m) => m.NavigationLayer),
   { ssr: false },
@@ -187,6 +192,13 @@ function isOfflineCacheSession() {
 
 function MapTab() {
   const searchParams = useSearchParams();
+  useEffect(() => {
+    if (searchParams.get("auth_error") !== "oauth") return;
+    toast.error("Sign-in didn’t finish. Open a pin to try again.", { id: "map-sign-in" });
+    const url = new URL(window.location.href);
+    url.searchParams.delete("auth_error");
+    window.history.replaceState(window.history.state, "", url);
+  }, [searchParams]);
   const {
     selectedFacility,
     selectFacility,
@@ -596,6 +608,7 @@ function MapTab() {
         </div>
 
         <MapView
+          facilities={items}
           filtered={filtered}
           isLoading={isLoading}
           error={error}
@@ -651,6 +664,7 @@ import {
 import { canReuseCommittedRoute } from "@/lib/navigation/route-reuse";
 
 function MapView({
+  facilities,
   filtered,
   isLoading,
   error,
@@ -665,6 +679,7 @@ function MapView({
   pendingNavigationFacility,
   onPendingNavigationConsumed,
 }: {
+  facilities: readonly Facility[];
   filtered: readonly MapItem[];
   isLoading: boolean;
   error: string | null;
@@ -749,6 +764,11 @@ function MapView({
   const routeFacingEnd = getRouteFacingEndpoint(runtimeState, navEnd ? { lat: navEnd.lat, lng: navEnd.lng } : null);
   const navigationOrigin = pendingNavigation?.origin ?? committedNavigation?.origin ?? runtimeState.navigation.origin;
   const isManualStartPending = runtimeState.navigation.phase === "acquiring";
+  const navigationOwnsViewport = doesNavigationOwnViewport({
+    hasDestination: Boolean(routeFacingEnd),
+    manualStartPending: isManualStartPending,
+    pendingNavigation: Boolean(pendingNavigationFacility),
+  });
   const committedRoute = committedNavigation?.route;
   const displayedRoute =
     activeRouteOverride && activeRouteOverride.baseRoute === committedRoute
@@ -1340,11 +1360,7 @@ function MapView({
           <MapSelectionLayer
             items={filtered}
             selectedId={runtimeState.selectedItemId}
-            navigationOwnsViewport={doesNavigationOwnViewport({
-              hasDestination: Boolean(routeFacingEnd),
-              manualStartPending: isManualStartPending,
-              pendingNavigation: Boolean(pendingNavigationFacility),
-            })}
+            navigationOwnsViewport={navigationOwnsViewport}
             routeDestinationId={runtimeState.presentation.markerMode === "destination-focused" ? routeDestinationId : null}
             minimizeNonDestinationMarkers={hasCommittedOverlay || runtimeState.presentation.markerMode === "destination-focused"}
             onSelect={(item) => {
@@ -1376,7 +1392,6 @@ function MapView({
               onChange={(point) => setNavStart({ lat: point.lat, lng: point.lng } as LatLng)}
             />
           )}
-          {/* ... */}
           <UserLocationControl 
               destination={routeFacingEnd}
               selectedFacility={
@@ -1387,11 +1402,12 @@ function MapView({
               geo={geo}
           />
           <div
-            aria-hidden="true"
             data-map-popup-obstacle="bottom"
             data-map-location-obstacle="true"
             className="pointer-events-none absolute left-[12px] bottom-[calc(5rem+112px+env(safe-area-inset-bottom))] h-11 w-11 min-[769px]:bottom-[80px]"
-          />
+          >
+            {!navigationOwnsViewport && <ViscaPlayControl facilities={facilities} />}
+          </div>
           
           {hasHydrated && graphData.nodes.length > 0 && graphData.edges.length > 0 && (
           <NavigationLayer

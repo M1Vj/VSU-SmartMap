@@ -24,8 +24,11 @@ function redirectWithCookies(path: string, pendingCookies: PendingCookie[]) {
 export async function GET(request: Request) {
   const { searchParams } = new URL(request.url);
   const code = searchParams.get("code");
-  const next = safeOauthNext(searchParams.get("next"));
-  const failurePath = oauthFailurePath(next);
+  const requested = searchParams.get("next");
+  const next = safeOauthNext(requested);
+  // Rejected destinations also resolve to "/" on success. Only an explicit
+  // map return should show the map's sign-in error.
+  const failurePath = oauthFailurePath(requested === next ? next : null);
 
   if (!code) return redirectWithCookies(failurePath, []);
 

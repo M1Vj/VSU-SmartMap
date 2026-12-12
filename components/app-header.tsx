@@ -14,6 +14,7 @@ import {
 } from "@/components/ui/dialog";
 import { useApp } from "@/lib/context/app-context";
 import { cn } from "@/lib/utils";
+import { PlayButton } from "@/components/map/play-button";
 import { Search, X } from "lucide-react";
 import {
   useCallback,
@@ -269,7 +270,7 @@ export function AppHeader({ tabsSlot }: AppHeaderProps) {
           {/* Search Bar - Centered/Leftish */}
           <div
             className={cn(
-              hideSearch ? "flex-1" : "flex-1 max-w-md",
+              hideSearch ? "flex-1" : "min-w-0 flex-1 max-w-md",
               !hideSearch && (isMapPage ? "ml-0" : "ml-2 md:ml-8"),
             )}
           >
@@ -339,6 +340,7 @@ export function AppHeader({ tabsSlot }: AppHeaderProps) {
               <div className="h-4 w-[1px] bg-border mx-1 hidden md:block" />
             )}
 
+            {isMapPage && <PlayButton />}
             <div className={cn(isMapPage && `${mapFloatingSurface} rounded-full`)}>
               <SettingsDropdown />
             </div>
