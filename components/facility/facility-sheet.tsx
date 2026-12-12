@@ -12,7 +12,8 @@ import {
 } from "@/components/ui/dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { CalendarDays, MapPinned, Pencil } from "lucide-react";
+import { CalendarDays, Camera, Gamepad2, MapPinned, Pencil } from "lucide-react";
+import { usePinLaunch } from "@/components/map/play-from-pin";
 import { FacilityHeader } from "./facility-header";
 import { ContactInfo } from "./contact-info";
 import { RoomList } from "./room-list";
@@ -26,6 +27,11 @@ import { formatManilaEventRange, getEventLiveStatus } from "@/lib/events/time";
 import type { Event } from "@/lib/types/events";
 import type { Facility } from "@/lib/types/facility";
 import { needsFullFacilityDetails } from "./facility-helpers";
+
+const CampusPhotos = dynamic(
+  () => import("./campus-photos").then((module) => module.CampusPhotos),
+  { ssr: false }
+);
 
 const SuggestEditModal = dynamic(
   () => import("@/components/suggestions/suggest-edit-modal").then((module) => module.SuggestEditModal),
@@ -47,6 +53,7 @@ export function FacilitySheet() {
     setFacilitySheetOpen,
   } = useApp();
   const isMapPage = pathname === "/";
+  const launch = usePinLaunch();
   const open = !!selectedFacility && (!isMapPage || facilitySheetOpen);
   const [suggestOpen, setSuggestOpen] = useState(false);
 
@@ -57,6 +64,11 @@ export function FacilitySheet() {
   const [eventDialogOpen, setEventDialogOpen] = useState(false);
 
   const selectedFacilityId = selectedFacility?.id ?? null;
+  const [uploadRequest, setUploadRequest] = useState(0);
+  const requestUpload = () => setUploadRequest(n => n + 1);
+  useEffect(() => {
+    setUploadRequest(0);
+  }, [open, selectedFacilityId]);
   const requiresFullDetails = needsFullFacilityDetails(selectedFacility);
 
   useEffect(() => {
@@ -187,12 +199,16 @@ export function FacilitySheet() {
                   <Pencil className="h-4 w-4" aria-hidden />
                   Suggest Edit
                 </Button>
+                <Button type="button" className="min-h-11 w-full gap-2 bg-emerald-900 font-bold text-white hover:bg-emerald-800"
+                  aria-label={`Upload photo for ${displayFacility.name}`} onClick={requestUpload}>
+                  <Camera aria-hidden="true" /> Upload photo
+                </Button>
               </div>
               <div className="min-h-0 flex-1 overflow-y-auto px-6 pb-6">
                 <div className="space-y-6 pb-6 pt-4">
                   <FacilityHeader
                     facility={displayFacility}
-                    onAddPhoto={() => setSuggestOpen(true)}
+                    onAddPhoto={requestUpload}
                     parentOpen={open}
                   />
                   {loadingDetails && !displayFacility.description && (
@@ -202,6 +218,18 @@ export function FacilitySheet() {
                     </div>
                   )}
                   <ActionButtons facility={displayFacility} />
+                  {isMapPage && launch && (
+                    <Button type="button" variant="outline" className="w-full gap-2"
+                      onClick={() => {
+                        setFacilitySheetOpen(false);
+                        launch(displayFacility);
+                      }}>
+                      <Gamepad2 aria-hidden="true" /> Explore here in Play mode
+                    </Button>
+                  )}
+                  <div id="pin-photos" tabIndex={-1} className="scroll-m-4 rounded-xl">
+                    <CampusPhotos facility={displayFacility} source="map" uploadRequest={uploadRequest} />
+                  </div>
                   <ContactInfo
                     address="Visayas State University, Baybay City, Leyte"
                     contact={{
