@@ -54,13 +54,19 @@ function PinGallery({ target, facilities, close }: {
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   const [pin, setPin] = useState("");
+  const normalize = (value?: string | null) => value?.trim().toLowerCase().replace(/\s+/g, " ");
+  const targetCode = normalize(target.code);
+  const targetName = normalize(target.name);
   const ranked = facilities.map(({ id, name, code, coordinates }) => {
-    const metres = Math.round(Math.hypot((coordinates.lat - target.lat) * 110574,
-      (coordinates.lng - target.lng) * 109368));
-    const exact = metres < 85 && ((!!code && code === target.code) || name.trim() === target.name);
-    return { id, name, metres, exact };
+    const distance = Math.hypot((coordinates.lat - target.lat) * 110574,
+      (coordinates.lng - target.lng) * 109368);
+    const exact = distance < 85 && (targetCode ? normalize(code) === targetCode
+      : !!targetName && normalize(name) === targetName);
+    return { id, name, metres: Math.round(distance), exact };
   }).sort((a, b) => Number(b.exact) - Number(a.exact) || a.metres - b.metres);
-  const current = ranked.find(p => p.id === pin) ?? (target.unmatched ? undefined : ranked[0]);
+  // Distance orders suggestions. Only a unique local match can open an upload automatically.
+  const needsConfirmation = target.unmatched || !ranked[0]?.exact || ranked[1]?.exact;
+  const current = pin ? ranked.find(p => p.id === pin) : needsConfirmation ? undefined : ranked[0];
   useLayoutEffect(() => {
     const dialog = ref.current!;
     dialog.showModal();
@@ -94,16 +100,16 @@ function PinGallery({ target, facilities, close }: {
           Confirm the SmartMap pin
           <select className="block w-full rounded-lg border bg-background p-2" value={current?.id ?? ""}
             onChange={event => setPin(event.target.value)}>
-            {target.unmatched && <option value="">Choose a confirmed pin</option>}
+            {needsConfirmation && <option value="">Choose a confirmed pin</option>}
             {ranked.map(p => <option key={p.id} value={p.id}>{p.name} · {p.metres} m</option>)}
           </select>
         </label>
         <p className="text-xs text-muted-foreground">{target.name ? "Distances are from the tour landmark." : "Distances are from your game location."} Choose the pin that matches your real photo.</p>
-        {target.unmatched && <p className="text-sm">
+        {needsConfirmation && <p className="text-sm">
           {target.name?.startsWith("Blue Hall") ? "Blue Hall and the DPBG office are separate buildings. " : ""}
           This view has no confirmed SmartMap pin. Only submit a photo if the selected pin matches.
         </p>}
-        {current && <CampusPhotos facility={current} source="game" uploadRequest={1} />}
+        {current && <CampusPhotos key={current.id} facility={current} source="game" uploadRequest={1} />}
       </> : <p>SmartMap pins haven’t loaded. Check the map connection and try again.</p>}
     </dialog>
   );

@@ -15,13 +15,14 @@ const bundle = await build({
       import { SettingsDropdown } from "./components/layout/settings-dropdown";
       import { usePinLaunch } from "./components/map/play-from-pin";
       const pin={id:"lib",name:"University Library",code:"LIB",coordinates:{lat:10.74377,lng:124.79468}};
+      const annex={...pin,id:"annex",code:"ANNEX"};
       function Controls(){
         const map=useMap(), launch=usePinLaunch(), [nav,setNav]=useState(false);
         window.position=()=>[map.getCenter(),map.getZoom(),map.keyboard.enabled()];
         return <div style={{position:"absolute",zIndex:2000,left:4,top:80}}>
           <button id="pin" disabled={!launch} onClick={()=>launch(pin)}>Explore this pin</button>
           <button id="nav" onClick={()=>setNav(!nav)}>Directions</button>
-          {!nav && <ViscaPlayControl facilities={[pin]}/>}
+          {!nav && <ViscaPlayControl facilities={[pin,annex]}/>}
         </div>
       }
       createRoot(document.getElementById("mount")).render(<>
@@ -131,6 +132,25 @@ try{
       assert.equal((await state()).mode,"explore");
       await page.click("#map");
       await page.getByText("Gate tour",{exact:true}).click();
+      // Neither Library pin should be chosen for the Gate.
+      await page.click("#photos");
+      await picker.waitFor();
+      assert.equal(await picker.inputValue(),"","a missing tour pin must not fall back to the nearest facility");
+      assert.equal(await page.locator('dialog[aria-label="SmartMap photo missions"] output').count(),0);
+      await picker.selectOption("lib");
+      await page.getByText("game-lib",{exact:true}).waitFor();
+      await page.keyboard.press("Escape");
+      await picker.waitFor({state:"detached"});
+      // Same name twice, a conflicting code, and the correct code at a distant location.
+      for(const [code,lat] of [[null,10.74377],["OTHER",10.74377],["LIB",10.75]]){
+        await game.evaluate((el,detail)=>el.dispatchEvent(new CustomEvent("visca-photos",{detail})),
+          {code,lat,lng:124.79468,name:"University Library"});
+        await picker.waitFor();
+        assert.equal(await picker.inputValue(),"");
+        assert.equal(await page.locator('dialog[aria-label="SmartMap photo missions"] output').count(),0);
+        await page.keyboard.press("Escape");
+        await picker.waitFor({state:"detached"});
+      }
       await page.click("#tourName");
       await page.locator("#content input").fill("Annals");
       await page.locator(".directory button").first().click();
