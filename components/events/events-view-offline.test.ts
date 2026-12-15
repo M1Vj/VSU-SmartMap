@@ -7,9 +7,11 @@ import type { Event } from "@/lib/types/events";
 const renderChildren = ({ children }: { children?: ReactNode }) =>
   createElement("div", null, children);
 const empty = () => null;
+let serverFixture: Event[] = [];
 
 for (const [moduleName, namedExports] of Object.entries({
   "lucide-react": { LayoutList: empty, Calendar: empty },
+  "@/lib/actions/events": { getEventsCached: async () => ({ data: serverFixture, error: null }) },
   "@/components/events/suggest-event-dialog": { SuggestEventDialog: empty },
   "@/components/events/event-filters": { EventFilters: empty },
   "@/components/events/event-card": {
@@ -34,6 +36,20 @@ const req = createRequire(__filename);
 const { JSDOM } = req("jsdom") as {
   JSDOM: new (html: string) => { window: Window & typeof globalThis };
 };
+
+const makeEvent = (id: string, endTime: string): Event => ({
+  id,
+  title: id,
+  description: null,
+  startTime: "2030-01-02T01:00:00Z",
+  endTime,
+  locationText: null,
+  locationId: null,
+  category: "academic",
+  imageUrl: null,
+  createdAt: "2030-01-01T01:00:00Z",
+  updatedAt: "2030-01-01T01:00:00Z",
+});
 
 test("Upcoming events expire without new props and stop watching outside Upcoming", async (t) => {
   const dom = new JSDOM("<main id='app'></main>");
@@ -77,19 +93,6 @@ test("Upcoming events expire without new props and stop watching outside Upcomin
   ]);
   const container = document.getElementById("app")!;
   const root = createRoot(container);
-  const makeEvent = (id: string, endTime: string): Event => ({
-    id,
-    title: id,
-    description: null,
-    startTime: "2030-01-02T01:00:00Z",
-    endTime,
-    locationText: null,
-    locationId: null,
-    category: "academic",
-    imageUrl: null,
-    createdAt: "2030-01-01T01:00:00Z",
-    updatedAt: "2030-01-01T01:00:00Z",
-  });
   const events = [
     makeEvent("ends-soon", "2030-01-02T02:01:00Z"),
     makeEvent("still-upcoming", "2030-01-02T03:00:00Z"),
@@ -128,4 +131,21 @@ test("Upcoming events expire without new props and stop watching outside Upcomin
     await act(async () => { root.unmount(); });
   }
   assert.equal(ticks.size, 0);
+});
+
+test("the server excludes an ended cached event before rendering Upcoming", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2030-01-02T02:02:00Z") });
+  serverFixture = [
+    makeEvent("expires-in-cache", "2030-01-02T02:01:00Z"),
+    makeEvent("still-upcoming", "2030-01-02T03:00:00Z"),
+  ];
+  t.after(() => { serverFixture = []; });
+  const [{ default: EventsPage }, { renderToString }] = await Promise.all([
+    import("../../app/(student)/events/page"),
+    import("react-dom/server"),
+  ]);
+  const markup = renderToString(await EventsPage({ searchParams: Promise.resolve({}) }));
+  assert.match(markup.replaceAll("<!-- -->", ""), /1 Event Found/);
+  assert.doesNotMatch(markup, /expires-in-cache/);
+  assert.match(markup, /still-upcoming/);
 });

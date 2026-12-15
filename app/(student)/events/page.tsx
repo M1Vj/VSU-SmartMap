@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import { EventsView } from "@/components/events/events-view";
 import { getEventsCached } from "@/lib/actions/events";
+import { getUpcomingEvents } from "@/lib/events/upcoming";
 import {
   buildEventFiltersForTimeframe,
   parseEventsPageSearchParams,
@@ -26,6 +27,7 @@ export default async function EventsPage(props: {
   }));
 
   const events = result.data || [];
+  const visibleEvents = parsedParams.timeframe === "upcoming" ? getUpcomingEvents(events) : events;
   const error = result.error;
 
   if (error) {
@@ -51,7 +53,7 @@ export default async function EventsPage(props: {
           </div>
         )}
 
-        <EventsView events={events || []} timeframe={parsedParams.timeframe} />
+        <EventsView events={visibleEvents} timeframe={parsedParams.timeframe} />
       </div>
     </div>
   );
