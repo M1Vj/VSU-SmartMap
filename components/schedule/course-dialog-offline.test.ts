@@ -5,6 +5,7 @@ import { act, createContext, createElement, useContext, type ReactNode } from "r
 import type { ScheduleCourse } from "@/lib/schedule/types";
 
 const Open = createContext(false);
+let onDialogEscape: ((event: KeyboardEvent) => void) | undefined;
 const html = (tag: string) =>
   function StubElement({ variant, size, ...props }: Record<string, unknown>) {
     void variant;
@@ -27,15 +28,24 @@ for (const [name, namedExports] of Object.entries({
     DialogDescription: html("p"),
   },
   "@/components/ui/dialog-scaffold": {
-    DialogScaffoldContent: ({ children }: { children: ReactNode }) =>
-      useContext(Open) ? createElement("section", null, children) : null,
+    DialogScaffoldContent: ({
+      children,
+      onEscapeKeyDown,
+    }: {
+      children: ReactNode;
+      onEscapeKeyDown?: (event: KeyboardEvent) => void;
+    }) => {
+      const open = useContext(Open);
+      onDialogEscape = open ? onEscapeKeyDown : undefined;
+      return open ? createElement("section", null, children) : null;
+    },
     DialogScaffoldBody: html("div"),
     DialogScaffoldFooter: html("div"),
     DialogScaffoldHeader: html("div"),
   },
   "@/components/facility/facility-search-combobox": {
     FacilitySearchCombobox: ({ id, query }: { id: string; query: string }) =>
-      createElement("input", { id, readOnly: true, value: query }),
+      createElement("input", { id, role: "combobox", "aria-expanded": false, readOnly: true, value: query }),
   },
 })) {
   const target = name.startsWith(".") || name.startsWith("@/")
@@ -135,6 +145,48 @@ test("CourseDialog preserves facilityId and facilityName offline when facilities
     assert.equal(facilityInput?.value, "Main Library");
     assert.match(document.body.textContent ?? "", /Schedule overlap detected/);
     assert.match(document.body.textContent ?? "", /MATH101/);
+
+    await t.test("only an expanded Facility input in this form keeps Escape in the combobox", () => {
+      assert(facilityInput && onDialogEscape);
+      const escape = (input: HTMLInputElement) => {
+        const handleEscape = (event: Event) => onDialogEscape?.(event as KeyboardEvent);
+        document.addEventListener("keydown", handleEscape, { capture: true, once: true });
+        const key = new dom.window.KeyboardEvent("keydown", {
+          key: "Escape", bubbles: true, cancelable: true,
+        });
+        let reachedInput = false;
+        input.addEventListener("keydown", () => { reachedInput = true; }, { once: true });
+        input.dispatchEvent(key);
+        assert.equal(reachedInput, true, "Escape must still reach the input");
+        return key.defaultPrevented;
+      };
+
+      facilityInput.setAttribute("aria-expanded", "true");
+      assert.equal(escape(facilityInput), true);
+      facilityInput.setAttribute("aria-expanded", "false");
+      assert.equal(escape(facilityInput), false);
+
+      facilityInput.setAttribute("aria-expanded", "true");
+      facilityInput.setAttribute("role", "textbox");
+      assert.equal(escape(facilityInput), false);
+      facilityInput.setAttribute("role", "combobox");
+
+      const courseCode = document.getElementById("course-code") as HTMLInputElement;
+      assert(courseCode);
+      courseCode.setAttribute("role", "combobox");
+      courseCode.setAttribute("aria-expanded", "true");
+      assert.equal(escape(courseCode), false);
+      courseCode.removeAttribute("role");
+      courseCode.removeAttribute("aria-expanded");
+
+      const unrelated = document.createElement("input");
+      unrelated.id = "facility-9";
+      unrelated.setAttribute("role", "combobox");
+      unrelated.setAttribute("aria-expanded", "true");
+      document.body.append(unrelated);
+      try { assert.equal(escape(unrelated), false); }
+      finally { unrelated.remove(); }
+    });
 
     const saveBtn = [...document.querySelectorAll("button")].find(
       (btn) => btn.textContent === "Save course",
