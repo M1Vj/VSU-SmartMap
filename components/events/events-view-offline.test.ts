@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import test, { mock } from "node:test";
-import { act, createElement, type ReactNode } from "react";
+import { act, createContext, createElement, useContext, type ReactNode } from "react";
 import type { Event } from "@/lib/types/events";
 
 const renderChildren = ({ children }: { children?: ReactNode }) =>
   createElement("div", null, children);
 const empty = () => null;
 let serverFixture: Event[] = [];
+const ActiveTab = createContext("calendar");
 
 for (const [moduleName, namedExports] of Object.entries({
   "lucide-react": { LayoutList: empty, Calendar: empty },
@@ -16,17 +17,35 @@ for (const [moduleName, namedExports] of Object.entries({
   "@/components/events/event-filters": { EventFilters: empty },
   "@/components/events/event-card": {
     EventCard: ({ event }: { event: Event }) =>
-      createElement("span", { "data-list-event": event.id }),
+      createElement("button", { "data-list-event": event.id }, event.title),
   },
   "@/components/events/event-calendar": {
     EventCalendar: ({ events }: { events: Event[] }) =>
-      createElement("span", { "data-calendar-events": events.map((event) => event.id).join(",") }),
+      createElement(
+        "div",
+        { "data-calendar-events": events.map((event) => event.id).join(",") },
+        events.map((event) =>
+          createElement("button", { key: event.id, "data-calendar-event": event.id }, event.title),
+        ),
+      ),
   },
   "@/components/ui/tabs": {
-    Tabs: renderChildren,
-    TabsContent: renderChildren,
+    Tabs: ({ value, children }: { value: string; children: ReactNode }) =>
+      createElement(ActiveTab.Provider, { value }, children),
+    TabsContent: ({ value, children, ...rest }: {
+      value: string;
+      children: ReactNode;
+      "data-events-results"?: boolean;
+    }) => createElement("div", { ...rest, "data-test-panel": value }, children),
     TabsList: renderChildren,
-    TabsTrigger: renderChildren,
+    TabsTrigger: ({ value, children, ...rest }: {
+      value: string;
+      children: ReactNode;
+      "data-events-view-tab"?: boolean;
+    }) => {
+      const active = useContext(ActiveTab);
+      return createElement("button", { ...rest, role: "tab", "aria-selected": active === value }, children);
+    },
   },
 })) {
   mock.module(moduleName, { namedExports });
@@ -109,12 +128,17 @@ test("Upcoming events expire without new props and stop watching outside Upcomin
     const initialHtml = renderToString(createElement(EventsView, { events }));
     await render("upcoming");
     assert.equal(count(), "2 Events Found");
+    const expiring = container.querySelector<HTMLButtonElement>('[data-calendar-event="ends-soon"]')!;
+    expiring.focus();
+    assert.ok(document.activeElement === expiring);
     t.mock.timers.setTime(Date.parse("2030-01-02T02:02:00Z"));
     await act(async () => { for (const tick of ticks.values()) tick(); });
     assert.equal(count(), "1 Event Found");
     assert.equal(renderToString(createElement(EventsView, { events })), initialHtml);
     assert.deepEqual(listItems(), ["still-upcoming"]);
     assert.equal(calendarItems(), "still-upcoming");
+    assert.ok(!expiring.isConnected);
+    assert.ok(document.activeElement === container.querySelector('[role="tab"][aria-selected="true"]'));
     assert.equal(ticks.size, 1);
 
     for (const timeframe of ["today", "week", "past"] as const) {
