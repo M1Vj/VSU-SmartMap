@@ -61,7 +61,7 @@ test("keyboard actions wrap, select the first option, and close on Escape", () =
     2,
   );
   assert.equal(
-    getFacilityComboboxKeyAction("Enter", -1, 3).selectIndex,
+    getFacilityComboboxKeyAction("Enter", -1, 3, true).selectIndex,
     0,
   );
   assert.deepEqual(getFacilityComboboxKeyAction("Escape", 1, 3, true), {
@@ -136,3 +136,53 @@ test("settled options and loading or unavailable states render the matching bran
     );
   }
 });
+
+for (const fixture of [
+  { label: "settled facilities", query: "library", optionCount: 2, recentCount: 0 },
+  { label: "recent searches", query: "", optionCount: 0, recentCount: 2 },
+]) {
+  test(`Escape prevents Enter from selecting hidden ${fixture.label}`, () => {
+    const input = {
+      query: fixture.query,
+      optionsQuery: fixture.query,
+      optionCount: fixture.optionCount,
+      recentCount: fixture.recentCount,
+      focused: true,
+      loading: false,
+      unavailable: false,
+      suppressResults: false,
+    };
+    const visible = getFacilityComboboxRenderState({ ...input, open: true });
+    assert.equal(visible.shouldRenderListbox, true);
+    const closed = getFacilityComboboxKeyAction("Escape", 0, visible.renderedCount, true);
+    const hidden = getFacilityComboboxRenderState({ ...input, open: closed.open === true });
+    assert.equal(hidden.renderedCount, 2);
+    assert.equal(hidden.shouldRenderListbox, false);
+    assert.deepEqual(
+      getFacilityComboboxKeyAction(
+        "Enter",
+        closed.highlightedIndex,
+        hidden.renderedCount,
+        hidden.shouldRenderListbox,
+      ),
+      {
+        preventDefault: true,
+        stopPropagation: false,
+        open: null,
+        highlightedIndex: -1,
+        selectIndex: null,
+      },
+    );
+    const reopened = getFacilityComboboxKeyAction(
+      "ArrowDown",
+      closed.highlightedIndex,
+      hidden.renderedCount,
+      false,
+    );
+    assert.equal(reopened.open, true);
+    assert.equal(
+      getFacilityComboboxKeyAction("Enter", reopened.highlightedIndex, 2, true).selectIndex,
+      0,
+    );
+  });
+}

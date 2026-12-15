@@ -110,10 +110,13 @@ export function getFacilityComboboxKeyAction(
       stopPropagation: false,
       open: null,
       highlightedIndex,
-      selectIndex:
-        highlightedIndex >= 0 && highlightedIndex < renderedCount
+      // Keep Enter consumed with cached options (including inside forms),
+      // but never choose one when Escape has hidden the listbox.
+      selectIndex: listboxOpen
+        ? highlightedIndex >= 0 && highlightedIndex < renderedCount
           ? highlightedIndex
-          : 0,
+          : 0
+        : null,
     };
   }
 
