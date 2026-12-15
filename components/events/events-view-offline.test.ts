@@ -1,0 +1,131 @@
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import test, { mock } from "node:test";
+import { act, createElement, type ReactNode } from "react";
+import type { Event } from "@/lib/types/events";
+
+const renderChildren = ({ children }: { children?: ReactNode }) =>
+  createElement("div", null, children);
+const empty = () => null;
+
+for (const [moduleName, namedExports] of Object.entries({
+  "lucide-react": { LayoutList: empty, Calendar: empty },
+  "@/components/events/suggest-event-dialog": { SuggestEventDialog: empty },
+  "@/components/events/event-filters": { EventFilters: empty },
+  "@/components/events/event-card": {
+    EventCard: ({ event }: { event: Event }) =>
+      createElement("span", { "data-list-event": event.id }),
+  },
+  "@/components/events/event-calendar": {
+    EventCalendar: ({ events }: { events: Event[] }) =>
+      createElement("span", { "data-calendar-events": events.map((event) => event.id).join(",") }),
+  },
+  "@/components/ui/tabs": {
+    Tabs: renderChildren,
+    TabsContent: renderChildren,
+    TabsList: renderChildren,
+    TabsTrigger: renderChildren,
+  },
+})) {
+  mock.module(moduleName, { namedExports });
+}
+
+const req = createRequire(__filename);
+const { JSDOM } = req("jsdom") as {
+  JSDOM: new (html: string) => { window: Window & typeof globalThis };
+};
+
+test("Upcoming events expire without new props and stop watching outside Upcoming", async (t) => {
+  const dom = new JSDOM("<main id='app'></main>");
+  const globals = {
+    window: dom.window,
+    document: dom.window.document,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  };
+  const descriptors = Object.keys(globals).map((key) =>
+    Object.getOwnPropertyDescriptor(globalThis, key),
+  );
+  Object.entries(globals).forEach(([key, value]) => {
+    Object.defineProperty(globalThis, key, { configurable: true, value });
+  });
+  t.after(() => {
+    Object.keys(globals).forEach((key, index) => {
+      const descriptor = descriptors[index];
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else Reflect.deleteProperty(globalThis, key);
+    });
+    dom.window.close();
+  });
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2030-01-02T02:00:00Z") });
+  const ticks = new Map<number, () => void>();
+  let nextTimer = 0;
+  t.mock.method(dom.window, "setInterval", (callback: TimerHandler, delay?: number) => {
+    assert.equal(typeof callback, "function");
+    assert.equal(delay, 60_000);
+    const id = ++nextTimer;
+    ticks.set(id, () => { if (typeof callback === "function") callback(); });
+    return id;
+  });
+  t.mock.method(dom.window, "clearInterval", (id?: number) => {
+    if (id !== undefined) ticks.delete(id);
+  });
+
+  const [{ createRoot }, { renderToString }, { EventsView }] = await Promise.all([
+    import("react-dom/client"),
+    import("react-dom/server"),
+    import("./events-view"),
+  ]);
+  const container = document.getElementById("app")!;
+  const root = createRoot(container);
+  const makeEvent = (id: string, endTime: string): Event => ({
+    id,
+    title: id,
+    description: null,
+    startTime: "2030-01-02T01:00:00Z",
+    endTime,
+    locationText: null,
+    locationId: null,
+    category: "academic",
+    imageUrl: null,
+    createdAt: "2030-01-01T01:00:00Z",
+    updatedAt: "2030-01-01T01:00:00Z",
+  });
+  const events = [
+    makeEvent("ends-soon", "2030-01-02T02:01:00Z"),
+    makeEvent("still-upcoming", "2030-01-02T03:00:00Z"),
+  ];
+  const render = (timeframe: "upcoming" | "today" | "week" | "past") =>
+    act(async () => { root.render(createElement(EventsView, { events, timeframe })); });
+  const count = () => container.querySelector("h2")?.textContent?.trim();
+  const calendarItems = () => container.querySelector("[data-calendar-events]")
+    ?.getAttribute("data-calendar-events");
+  const listItems = () => [...container.querySelectorAll("[data-list-event]")]
+    .map((element) => element.getAttribute("data-list-event"));
+
+  try {
+    const initialHtml = renderToString(createElement(EventsView, { events }));
+    await render("upcoming");
+    assert.equal(count(), "2 Events Found");
+    t.mock.timers.setTime(Date.parse("2030-01-02T02:02:00Z"));
+    await act(async () => { for (const tick of ticks.values()) tick(); });
+    assert.equal(count(), "1 Event Found");
+    assert.equal(renderToString(createElement(EventsView, { events })), initialHtml);
+    assert.deepEqual(listItems(), ["still-upcoming"]);
+    assert.equal(calendarItems(), "still-upcoming");
+    assert.equal(ticks.size, 1);
+
+    for (const timeframe of ["today", "week", "past"] as const) {
+      await render(timeframe);
+      assert.equal(ticks.size, 0);
+      assert.equal(count(), "2 Events Found");
+      assert.deepEqual(listItems(), ["ends-soon", "still-upcoming"]);
+      assert.equal(calendarItems(), "ends-soon,still-upcoming");
+    }
+    await render("upcoming");
+    assert.equal(count(), "1 Event Found");
+    assert.equal(ticks.size, 1);
+  } finally {
+    await act(async () => { root.unmount(); });
+  }
+  assert.equal(ticks.size, 0);
+});

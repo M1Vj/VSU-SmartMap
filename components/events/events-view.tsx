@@ -27,9 +27,19 @@ const EMPTY_CALENDAR_MESSAGES: Record<EventTimeframeTab, string> = {
 export function EventsView({ events, timeframe = "upcoming" }: EventsViewProps) {
   const [activeTab, setActiveTab] = React.useState<"calendar" | "list">("calendar");
 
+  const [upcomingNow, setUpcomingNow] = React.useState<Date | null>(null);
+  React.useEffect(() => {
+    if (timeframe !== "upcoming") return;
+
+    const refresh = () => setUpcomingNow(new Date());
+    refresh();
+    const timer = window.setInterval(refresh, 60_000);
+    return () => window.clearInterval(timer);
+  }, [timeframe]);
+
   const visibleEvents = React.useMemo(
-    () => (timeframe === "upcoming" ? getUpcomingEvents(events) : events),
-    [events, timeframe],
+    () => (timeframe === "upcoming" && upcomingNow ? getUpcomingEvents(events, upcomingNow) : events),
+    [events, timeframe, upcomingNow],
   );
   const visibleCount = visibleEvents.length;
 
