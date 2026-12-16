@@ -91,3 +91,21 @@ test("floating route action buttons keep WCAG-safe foreground/background pairs a
     assert.match(buttonBlock, /\bhover:text-foreground\b/);
   }
 });
+
+test("student map archives Play mode hooks while preserving direct 3D campus map control", async () => {
+  const source = await readFile(new URL("./page.tsx", import.meta.url), "utf8");
+
+  assert.doesNotMatch(source, /ViscaPlayControl/);
+  assert.doesNotMatch(source, /visca-play-control/);
+  assert.doesNotMatch(source, /playModeActive/);
+  assert.doesNotMatch(source, /onPlayingChange/);
+
+  assert.match(source, /const Campus3dControl = dynamic/);
+  assert.match(
+    source,
+    /<Campus3dControl[\s\S]*disabled=\{navigationOwnsViewport \|\| isLoading \|\| Boolean\(error\)\}/,
+  );
+  assert.match(source, /data-map-control="submit-location"/);
+  assert.doesNotMatch(source, /is3dVisible && "hidden"/);
+  assert.match(source, /data-map-location-obstacle="true"/);
+});

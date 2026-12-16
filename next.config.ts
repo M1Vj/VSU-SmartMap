@@ -27,6 +27,8 @@ if (supabaseUrl && typeof supabaseUrl === "string") {
 }
 
 const nextConfig: NextConfig = {
+  // Keep the development badge off the mobile tab bar. Errors still surface in the overlay.
+  devIndicators: false,
   poweredByHeader: false,
   turbopack: {
     root: __dirname,

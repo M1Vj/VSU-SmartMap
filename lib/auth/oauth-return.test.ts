@@ -60,7 +60,7 @@ test("oauthFailurePath returns failures to the safe initiating surface", () => {
     oauthFailurePath(boardingHouseOAuthNext("green-gate-abc123")),
     "/boarding-houses/green-gate-abc123?auth_error=oauth",
   );
-  assert.equal(oauthFailurePath("/"), "/owner/login?error=oauth");
+  assert.equal(oauthFailurePath("/"), "/?auth_error=oauth");
 });
 
 test("boardingHouseOAuthNext constructs only canonical bounded listing paths", () => {

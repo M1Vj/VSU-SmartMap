@@ -59,6 +59,25 @@ test("proxy applies browser security headers to dynamic responses", async () => 
   assert.match(response.headers.get("permissions-policy") ?? "", /geolocation=\(self\)/);
 });
 
+test("React stack reconstruction is allowed only in local development", async () => {
+  const { proxy } = await proxyModule;
+  const env = process.env as Record<string, string | undefined>;
+  const before = env.NODE_ENV;
+  try {
+    for (const mode of ["production", "development", "test"]) {
+      env.NODE_ENV = mode;
+      const response = await proxy(new NextRequest("http://localhost:3000/"));
+      const csp = response.headers.get("content-security-policy") ?? "";
+      assert.equal(csp.includes("'unsafe-eval'"), mode === "development");
+      assert.match(csp, /script-src 'self' 'nonce-[a-f0-9]{32}'/);
+      assert.equal(receivedRequests.at(-1)?.headers.get("content-security-policy"), csp);
+    }
+  } finally {
+    if (before === undefined) delete env.NODE_ENV;
+    else env.NODE_ENV = before;
+  }
+});
+
 test("proxy CSP permits the map style, imagery, raster, and fallback tile hosts", async () => {
   const { proxy } = await proxyModule;
   const response = await proxy(new NextRequest("https://example.test/map"));

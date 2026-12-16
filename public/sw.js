@@ -4,6 +4,11 @@ const RSC_CACHE_NAME = 'vsu-smartmap-rsc-v18';
 const PREVIOUS_TILE_CACHE_NAME = 'map-tiles-v1';
 const TILE_CACHE_NAME = 'map-tiles-v2';
 const MAP_ASSET_CACHE_NAME = 'map-assets-v1';
+const VISCA_BUNDLE_PATH = '/visca-play/game.js';
+const VISCA_BUNDLE_SHA256 = 'b316809471ab280585576544c1163cedfed60102c2fd114a185c3eae219aa321';
+const VISCA_BUNDLE_CACHE_NAME = `vsu-smartmap-visca-${VISCA_BUNDLE_SHA256}`;
+const VISCA_BUNDLE_CACHE_STATUS_REQUEST_TYPE = 'INSPECT_VISCA_BUNDLE_CACHE';
+const VISCA_BUNDLE_CACHE_STATUS_RESPONSE_TYPE = 'VISCA_BUNDLE_CACHE_STATUS';
 const TILE_CACHE_MAX_ENTRIES = 400;
 const MAP_ASSET_CACHE_MAX_ENTRIES = 128;
 const RSC_CACHE_MAX_ENTRIES = 40;
@@ -377,7 +382,284 @@ async function precacheStaticAsset(asset, htmlCache, staticCache, optionalAssetT
   await putForPrecache(staticCache, request, response);
 }
 
+const JAVASCRIPT_MIME_TYPES = new Set([
+  'application/javascript',
+  'text/javascript',
+  'application/ecmascript',
+  'text/ecmascript',
+  'application/x-javascript',
+  'text/x-javascript',
+]);
+
+function isJavaScriptResponse(response) {
+  if (!response || !response.headers) return false;
+  const contentType = (response.headers.get('Content-Type') || '').split(';', 1)[0].trim().toLowerCase();
+  return JAVASCRIPT_MIME_TYPES.has(contentType);
+}
+
+function hasSensitiveCacheHeaders(response) {
+  if (!response || !response.headers) return true;
+  if (response.headers.has('Set-Cookie')) return true;
+  const cacheControl = response.headers.get('Cache-Control') || '';
+  if (/\b(?:no-store|private)\b/i.test(cacheControl)) return true;
+  const vary = response.headers.get('Vary') || '';
+  if (/\b(?:cookie|authorization)\b/i.test(vary) || vary.trim() === '*') return true;
+  return false;
+}
+
+function hasValidViscaBundleHeaders(response) {
+  if (!response || response.status !== 200) return false;
+  if (response.redirected) return false;
+  if (response.type === 'opaque' || response.type === 'opaqueredirect' || response.type === 'error') {
+    return false;
+  }
+  if (!isJavaScriptResponse(response)) return false;
+  if (hasSensitiveCacheHeaders(response)) return false;
+  return true;
+}
+
+function isViscaBundleRequest(url, request) {
+  if (!isSameOriginGet(url, request)) return false;
+  if (url.pathname !== VISCA_BUNDLE_PATH || url.search !== '') return false;
+  if (request.mode === 'navigate') return false;
+  const destination = request.destination || '';
+  if (destination && destination !== 'script' && destination !== 'worker') return false;
+  return true;
+}
+
+function getCanonicalViscaBundleCacheKey() {
+  return new Request(new URL(VISCA_BUNDLE_PATH, self.location.origin).toString(), {
+    method: 'GET',
+  });
+}
+
+function createOfflineViscaBundleResponse() {
+  return new Response(
+    'throw new Error("VSU SmartMap cannot load the 3D map bundle while offline.");',
+    {
+      status: 503,
+      statusText: 'Service Unavailable',
+      headers: {
+        'Content-Type': 'application/javascript; charset=utf-8',
+        'Cache-Control': 'no-store',
+      },
+    }
+  );
+}
+
+function isExecutableJsBuffer(buffer) {
+  const bytes = new Uint8Array(buffer);
+  let index = 0;
+  if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+    index = 3;
+  }
+  while (
+    index < bytes.length &&
+    (bytes[index] === 0x20 || bytes[index] === 0x09 || bytes[index] === 0x0a || bytes[index] === 0x0d)
+  ) {
+    index += 1;
+  }
+  if (index >= bytes.length) return false;
+  // Reject HTML/XML error or fallback payloads masquerading with a JS Content-Type.
+  if (bytes[index] === 0x3c) return false;
+  return true;
+}
+
+async function computeSha256Hex(buffer) {
+  if (typeof crypto === 'undefined' || !crypto.subtle || typeof crypto.subtle.digest !== 'function') {
+    return null;
+  }
+  const digest = await crypto.subtle.digest('SHA-256', buffer);
+  const bytes = new Uint8Array(digest);
+  let hex = '';
+  for (let index = 0; index < bytes.length; index += 1) {
+    hex += bytes[index].toString(16).padStart(2, '0');
+  }
+  return hex;
+}
+
+async function validateViscaBundleResponse(response, options = {}) {
+  if (!hasValidViscaBundleHeaders(response)) {
+    return { cacheable: false, reason: 'invalid-headers' };
+  }
+  const readBuffer = () => response.arrayBuffer();
+  const buffer = options.bounded
+    ? await runBoundedPrecacheOperation(`read ${VISCA_BUNDLE_PATH} response body`, readBuffer)
+    : await readBuffer();
+  if (!isExecutableJsBuffer(buffer)) {
+    return { cacheable: false, reason: 'non-js-body' };
+  }
+  const digest = await computeSha256Hex(buffer);
+  if (!digest || digest !== VISCA_BUNDLE_SHA256) {
+    return { cacheable: false, reason: 'digest-mismatch' };
+  }
+  return { cacheable: true, reason: 'ok' };
+}
+
+async function precacheViscaBundle() {
+  const viscaCache = await runBoundedPrecacheOperation(
+    `open ${VISCA_BUNDLE_CACHE_NAME}`,
+    () => caches.open(VISCA_BUNDLE_CACHE_NAME)
+  );
+  const cacheKey = getCanonicalViscaBundleCacheKey();
+  const cached = await runBoundedPrecacheOperation(
+    `read ${cacheKey.url} from the precache`,
+    () => viscaCache.match(cacheKey, { ignoreVary: true })
+  );
+  if (cached) {
+    const cachedValidation = await validateViscaBundleResponse(cached.clone(), { bounded: true });
+    if (cachedValidation.cacheable) {
+      return;
+    }
+    if (typeof viscaCache.delete === 'function') {
+      await viscaCache.delete(cacheKey).catch(() => undefined);
+    }
+  }
+
+  const networkRequest = new Request(cacheKey.url, {
+    method: 'GET',
+    cache: 'no-cache',
+  });
+  const response = await fetchForPrecache(networkRequest);
+  const validation = await validateViscaBundleResponse(response.clone(), { bounded: true });
+  if (!validation.cacheable) {
+    throw new Error(`Rejected ${VISCA_BUNDLE_PATH} precache response (${validation.reason})`);
+  }
+  await putForPrecache(viscaCache, cacheKey, response);
+}
+
+async function handleViscaBundleRequest(request, url) {
+  if (request.headers && (request.headers.has('Authorization') || request.headers.has('Range'))) {
+    return fetch(request);
+  }
+
+  const cacheKey = getCanonicalViscaBundleCacheKey();
+  let viscaCache = null;
+
+  try {
+    viscaCache = await caches.open(VISCA_BUNDLE_CACHE_NAME);
+    const cachedResponse = await viscaCache.match(cacheKey, { ignoreVary: true });
+    if (cachedResponse) {
+      const cachedValidation = await validateViscaBundleResponse(cachedResponse.clone());
+      if (cachedValidation.cacheable) {
+        return cachedResponse;
+      }
+      if (typeof viscaCache.delete === 'function') {
+        await viscaCache.delete(cacheKey).catch(() => undefined);
+      }
+    }
+  } catch {
+    viscaCache = null;
+  }
+
+  let networkResponse;
+  try {
+    const networkRequest = new Request(url.toString(), {
+      method: 'GET',
+      cache: 'no-cache',
+    });
+    networkResponse = await fetch(networkRequest);
+  } catch {
+    return createOfflineViscaBundleResponse();
+  }
+
+  if (viscaCache && hasValidViscaBundleHeaders(networkResponse)) {
+    try {
+      const validation = await validateViscaBundleResponse(networkResponse.clone());
+      if (validation.cacheable) {
+        await viscaCache.put(cacheKey, networkResponse.clone());
+      } else if (validation.reason === 'digest-mismatch') {
+        console.warn('[service-worker] Skipping 3D map bundle cache write due to digest mismatch.');
+      }
+    } catch {
+      // Cache verification/write failures must not discard a live network response.
+    }
+  }
+
+  return networkResponse;
+}
+
+async function inspectViscaBundleCacheStatus() {
+  if (IS_LOCAL_DEVELOPMENT) {
+    return {
+      type: VISCA_BUNDLE_CACHE_STATUS_RESPONSE_TYPE,
+      ok: true,
+      hasCachedViscaBundle: false,
+      viscaBundleCacheEntries: 0,
+      reason: 'local-development',
+    };
+  }
+
+  try {
+    const cacheNames = await runBoundedPrecacheOperation(
+      'list caches for 3D map bundle inspection',
+      () => caches.keys()
+    );
+    if (!Array.isArray(cacheNames) || !cacheNames.includes(VISCA_BUNDLE_CACHE_NAME)) {
+      return {
+        type: VISCA_BUNDLE_CACHE_STATUS_RESPONSE_TYPE,
+        ok: true,
+        hasCachedViscaBundle: false,
+        viscaBundleCacheEntries: 0,
+        reason: 'cache-missing',
+      };
+    }
+
+    const viscaCache = await runBoundedPrecacheOperation(
+      `open ${VISCA_BUNDLE_CACHE_NAME} for inspection`,
+      () => caches.open(VISCA_BUNDLE_CACHE_NAME)
+    );
+    const cacheKey = getCanonicalViscaBundleCacheKey();
+    const cachedResponse = await runBoundedPrecacheOperation(
+      `read ${cacheKey.url} for inspection`,
+      () => viscaCache.match(cacheKey, { ignoreVary: true })
+    );
+    if (!cachedResponse) {
+      return {
+        type: VISCA_BUNDLE_CACHE_STATUS_RESPONSE_TYPE,
+        ok: true,
+        hasCachedViscaBundle: false,
+        viscaBundleCacheEntries: 0,
+        reason: 'entry-missing',
+      };
+    }
+
+    const responseToValidate = typeof cachedResponse.clone === 'function'
+      ? cachedResponse.clone()
+      : cachedResponse;
+    const validation = await validateViscaBundleResponse(responseToValidate, { bounded: true });
+    if (!validation.cacheable) {
+      return {
+        type: VISCA_BUNDLE_CACHE_STATUS_RESPONSE_TYPE,
+        ok: true,
+        hasCachedViscaBundle: false,
+        viscaBundleCacheEntries: 0,
+        reason: validation.reason,
+      };
+    }
+
+    return {
+      type: VISCA_BUNDLE_CACHE_STATUS_RESPONSE_TYPE,
+      ok: true,
+      hasCachedViscaBundle: true,
+      viscaBundleCacheEntries: 1,
+      reason: 'ok',
+    };
+  } catch {
+    return {
+      type: VISCA_BUNDLE_CACHE_STATUS_RESPONSE_TYPE,
+      ok: false,
+      hasCachedViscaBundle: false,
+      viscaBundleCacheEntries: 0,
+      reason: 'inspection-error',
+    };
+  }
+}
+
 async function precacheStaticAssets() {
+  const viscaBundleTask = precacheViscaBundle().catch((error) => {
+    console.warn(`[service-worker] Optional 3D map bundle skipped: ${VISCA_BUNDLE_PATH}`, error);
+  });
   const [staticCache, htmlCache] = await Promise.all([
     runBoundedPrecacheOperation(`open ${CACHE_NAME}`, () => caches.open(CACHE_NAME)),
     runBoundedPrecacheOperation(`open ${HTML_CACHE_NAME}`, () => caches.open(HTML_CACHE_NAME)),
@@ -388,6 +670,7 @@ async function precacheStaticAssets() {
       precacheStaticAsset(asset, htmlCache, staticCache, optionalAssetTasks)
     )
   );
+  await viscaBundleTask;
   const failures = results
     .map((result, index) => ({ result, asset: STATIC_ASSETS[index] }))
     .filter(({ result }) => result.status === 'rejected');
@@ -412,8 +695,39 @@ self.addEventListener('install', (event) => {
 });
 
 self.addEventListener('message', (event) => {
-  if (event.data && event.data.type === 'SKIP_WAITING') {
+  if (!event || !event.data) return;
+  if (event.data.type === 'SKIP_WAITING') {
     self.skipWaiting();
+    return;
+  }
+  if (event.data.type !== VISCA_BUNDLE_CACHE_STATUS_REQUEST_TYPE) {
+    return;
+  }
+  if (event.origin && event.origin !== self.location.origin) {
+    return;
+  }
+  const replyPort = event.ports && event.ports[0];
+  if (!replyPort || typeof replyPort.postMessage !== 'function') {
+    return;
+  }
+
+  const respond = inspectViscaBundleCacheStatus().then((status) => {
+    try {
+      replyPort.postMessage(status);
+    } catch {
+      // Ignore closed or detached MessageChannel ports.
+    } finally {
+      try {
+        if (typeof replyPort.close === 'function') {
+          replyPort.close();
+        }
+      } catch {
+        // Ignore port close failures.
+      }
+    }
+  });
+  if (typeof event.waitUntil === 'function') {
+    event.waitUntil(respond);
   }
 });
 
@@ -424,6 +738,7 @@ self.addEventListener('activate', (event) => {
     RSC_CACHE_NAME,
     TILE_CACHE_NAME,
     MAP_ASSET_CACHE_NAME,
+    VISCA_BUNDLE_CACHE_NAME,
   ];
   event.waitUntil(
     caches.keys().then((cacheNames) => {
@@ -462,6 +777,12 @@ self.addEventListener('fetch', (event) => {
 
   if (isNetworkOnlyRequest(url, request)) {
     event.respondWith(fetch(request));
+    return;
+  }
+
+  // Dedicated hash-keyed cache-first offline support for the 3D campus bundle (main + Worker).
+  if (isViscaBundleRequest(url, request)) {
+    event.respondWith(handleViscaBundleRequest(request, url));
     return;
   }
 

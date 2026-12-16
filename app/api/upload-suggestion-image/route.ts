@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 
 import { NextResponse } from "next/server";
 
+import { sameSite } from "@/lib/campus-photos";
 import { STORAGE_LIMITS } from "@/lib/constants/storage";
 import {
   consumeRateLimit,
@@ -44,6 +45,7 @@ async function parseBoundedForm(request: Request) {
 
 export async function POST(request: Request) {
   try {
+    if (!sameSite(request)) return jsonError("Submit from SmartMap.", 403);
     const formData = await parseBoundedForm(request);
     if (
       formData.has("bucket") ||
@@ -73,9 +75,6 @@ export async function POST(request: Request) {
       return jsonError("Invalid upload payload.", 400);
     }
 
-    const verification = await verifyTurnstileToken(turnstileToken);
-    if (!verification.success) return jsonError("Upload verification failed.", 403);
-
     const ip = getTrustedClientIp(request.headers);
     if (!ip) return jsonError("Unable to accept upload.", 400);
     const ownerHash = hashRateLimitSubject(ip);
@@ -94,6 +93,9 @@ export async function POST(request: Request) {
         "retry-after": String(quota.retryAfterSeconds),
       });
     }
+
+    const verification = await verifyTurnstileToken(turnstileToken);
+    if (!verification.success) return jsonError("Upload verification failed.", 403);
 
     const inspected = await inspectSuggestionImage(file);
 

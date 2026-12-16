@@ -163,6 +163,32 @@ test("map suggestion with an upload skips CAPTCHA reuse and claims via the narro
   assert.match(String(rpcCalls[0]?.params.p_public_storage_base_url), /^https:\/\/project\.supabase\.co/);
 });
 
+test("guest facility edits with an upload require permission even with other fields", async () => {
+  const { createSuggestionAction } = await suggestionsModule;
+  const photo = validInput({
+    type: "EDIT_FACILITY",
+    targetId: "6ba7b810-9dad-11d1-80b4-00c04fd430c8",
+    payload: { imageCredit: "", photoPermission: "forged" },
+    uploadId: UPLOAD_ID,
+  });
+  for (const photoPermission of [undefined, false, "true"]) {
+    assert.ok((await createSuggestionAction({ ...photo, photoPermission })).error);
+    assert.ok((await createSuggestionAction({
+      ...photo, photoPermission, payload: { name: "Library", imageCredit: "" },
+    })).error);
+  }
+  assert.equal(serviceClientCreations, 0);
+  assert.equal((await createSuggestionAction({ ...photo, photoPermission: true })).error, undefined);
+  assert.equal(rpcCalls[0]?.params.p_upload_id, UPLOAD_ID);
+  assert.deepEqual(rpcCalls[0]?.params.p_payload, {
+    imageCredit: "",
+    photoPermission: "campus-map-v1",
+  });
+  const edit = { ...photo, photoPermission: true, payload: { name: "Library", imageCredit: "" } };
+  assert.equal((await createSuggestionAction(edit)).error, undefined);
+  assert.deepEqual(rpcCalls[1]?.params.p_payload, { ...edit.payload, photoPermission: "campus-map-v1" });
+});
+
 test("explicit image removal is allowed without accepting an attacker URL", async () => {
   const { createSuggestionAction } = await suggestionsModule;
   const result = await createSuggestionAction(validInput({

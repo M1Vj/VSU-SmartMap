@@ -57,6 +57,10 @@ type InteractionCallbacks = Pick<
   | "onDirections"
 >;
 
+function markerZoom(zoom: number) {
+  return zoom < 16 ? 15 : zoom < 18.5 ? 16 : 18.5;
+}
+
 export function MapSelectionLayer({
   items,
   selectedId,
@@ -91,7 +95,9 @@ export function MapSelectionLayer({
   const choiceTriggerRef = useRef<string | null>(null);
   const lastChoiceActivationRef = useRef<string | null>(null);
   const choiceOpenRef = useRef(false);
-  const [zoom, setZoom] = useState(() => map.getZoom());
+  // Markers change only between dots, icons and labelled icons. Fractional
+  // wheel zoom and camera handoff should not rebuild every marker.
+  const [zoom, setZoom] = useState(() => markerZoom(map.getZoom()));
   const interactionCallbacksRef = useRef<InteractionCallbacks>({
     items,
     onSelect,
@@ -185,7 +191,7 @@ export function MapSelectionLayer({
         // Measure the pin and the label separately, not the transparent area.
         const parts = element.matches(".vsu-pin-container")
           ? Array.from(element.querySelectorAll(".vsu-pin-with-label > svg, .vsu-pin-label"))
-          : [element];
+          : [element.firstElementChild ?? element];
         return parts.map((part) => {
           const { left, top, right, bottom } = part.getBoundingClientRect();
           return { id, left, top, right, bottom };
@@ -251,10 +257,11 @@ export function MapSelectionLayer({
     const container = map.getContainer();
 
     const handleZoomEnd = () => {
-      setZoom(map.getZoom());
+      setZoom(markerZoom(map.getZoom()));
     };
 
     const closeOpenTooltip = () => {
+      if (!container.querySelector(".leaflet-tooltip")) return;
       map.eachLayer((layer) => {
         const tooltipLayer = layer as {
           closeTooltip?: () => void;
@@ -424,6 +431,11 @@ export function MapSelectionLayer({
   }, [map]);
 
   useEffect(() => {
+    if (map.getContainer().dataset.campus3dActive === "true") {
+      prevSelectedId.current = selectedId ?? null;
+      previousViewRef.current = null;
+      return;
+    }
     const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     const cameraPolicy = getMapCameraPolicy({
       owner: "selection",
