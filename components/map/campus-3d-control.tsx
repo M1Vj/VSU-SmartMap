@@ -68,6 +68,7 @@ import {
   dragDeltaToTilt,
   isFlatTilt,
   resolveTiltGripKeyAction,
+  resolveTiltSettleTarget,
   shouldHandleCampusTiltShortcut,
   tiltToDegrees,
   wheelEventToTiltDelta,
@@ -90,6 +91,9 @@ export interface Campus3dControlProps {
 }
 
 const EXIT_FADE_MS = 180;
+const READY_FADE_MS = 180;
+const TILT_SETTLE_IDLE_MS = 140;
+const TILT_SETTLE_EASE_MS = 180;
 
 const CAMPUS_3D_ACTIVE_STYLE = `
         /* Keep Leaflet's positioning transform intact. Only the artwork
@@ -516,6 +520,10 @@ export function Campus3dControl({
   const gripThumbRef = useRef<HTMLSpanElement | null>(null);
   const mapElementRef = useRef<ViscaMapElementWithFollow | null>(null);
   const exitTimerRef = useRef<number | null>(null);
+  const settleTimerRef = useRef<number | null>(null);
+  const settleFrameRef = useRef<number | null>(null);
+  const settleWritingRef = useRef(false);
+  const hostPointerIdsRef = useRef<Set<number>>(new Set());
   const syncWindowGestureListenersRef = useRef<(() => void) | null>(null);
 
   const entryViewRef = useRef<{
@@ -583,14 +591,19 @@ export function Campus3dControl({
     selectedFacility,
   ]);
 
-  const syncDomOpacity = useCallback((ready: boolean, nextPhase: Campus3dPhase) => {
-    const host = hostRef.current;
-    if (!host) return;
-    const nextValue = String(computeCampus3dOpacity({ ready, phase: nextPhase }));
-    if (host.style.opacity !== nextValue) {
+  const syncDomOpacity = useCallback(
+    (ready: boolean, nextPhase: Campus3dPhase, fadeMs = 0) => {
+      const host = hostRef.current;
+      if (!host) return;
+      const nextValue = String(
+        computeCampus3dOpacity({ ready, phase: nextPhase, tilt: tiltRef.current }),
+      );
+      if (host.style.opacity === nextValue) return;
+      host.style.transitionDuration = `${reducedMotionRef.current ? 0 : fadeMs}ms`;
       host.style.opacity = nextValue;
-    }
-  }, []);
+    },
+    [],
+  );
 
   const syncGripDom = useCallback((nextTilt: number) => {
     const grip = gripRef.current;
@@ -619,6 +632,14 @@ export function Campus3dControl({
       window.clearTimeout(exitTimerRef.current);
     }
     exitTimerRef.current = null;
+  }, []);
+
+  const cancelTiltSettle = useCallback(() => {
+    if (typeof window === "undefined") return;
+    if (settleTimerRef.current !== null) window.clearTimeout(settleTimerRef.current);
+    if (settleFrameRef.current !== null) window.cancelAnimationFrame(settleFrameRef.current);
+    settleTimerRef.current = null;
+    settleFrameRef.current = null;
   }, []);
 
   const clearGpsExpiryTimer = useCallback(() => {
@@ -866,6 +887,8 @@ export function Campus3dControl({
 
   const teardownImmediate = useCallback(() => {
     clearExitTimer();
+    cancelTiltSettle();
+    hostPointerIdsRef.current.clear();
     gpsDisplaySuppressedRef.current = false;
     stopGpsFollow({ notifyElement: false, clearMarker: true });
     restoreLeafletInteractions();
@@ -888,7 +911,14 @@ export function Campus3dControl({
     onVisibilityChangeRef.current?.(false);
     phaseRef.current = "idle";
     setPhase("idle");
-  }, [clearExitTimer, resetHostGestures, restoreLeafletInteractions, stopGpsFollow, syncGripDom]);
+  }, [
+    cancelTiltSettle,
+    clearExitTimer,
+    resetHostGestures,
+    restoreLeafletInteractions,
+    stopGpsFollow,
+    syncGripDom,
+  ]);
 
   const exitIntentionalTo2d = useCallback(() => {
     restoreOnVisibleRef.current = false;
@@ -899,7 +929,8 @@ export function Campus3dControl({
     saveCurrentFlat2dCamera(snap, wasGpsDriven);
   }, [saveCurrentFlat2dCamera, syncLeafletToCamera, teardownImmediate]);
 
-  const requestGracefulExit = useCallback(() => {
+  const requestGracefulExit = useCallback((preserveBearing = isFlatTilt(tiltRef.current)) => {
+    cancelTiltSettle();
     const currentPhase = phaseRef.current;
     if (currentPhase === "idle") return;
     if (currentPhase === "loading" || !isReadyRef.current) {
@@ -920,18 +951,20 @@ export function Campus3dControl({
     }
     try {
       exitTimerRef.current = window.setTimeout(exitIntentionalTo2d, 750);
-      element.exit({ preserveBearing: isFlatTilt(tiltRef.current) });
+      element.exit({ preserveBearing });
     } catch {
       exitIntentionalTo2d();
     }
-  }, [exitIntentionalTo2d]);
+  }, [cancelTiltSettle, exitIntentionalTo2d]);
 
   const applyTiltValue = useCallback(
     (radians: number) => {
+      if (!settleWritingRef.current) cancelTiltSettle();
       const nextTilt = clampTilt(radians);
       const tiltChanged = tiltRef.current !== nextTilt;
       tiltRef.current = nextTilt;
       syncGripDom(nextTilt);
+      syncDomOpacity(isReadyRef.current, phaseRef.current);
       if (tiltChanged && isStartedRef.current && mapElementRef.current) {
         try {
           mapElementRef.current.setTilt?.(nextTilt);
@@ -941,7 +974,77 @@ export function Campus3dControl({
       }
       return nextTilt;
     },
-    [syncGripDom],
+    [cancelTiltSettle, syncDomOpacity, syncGripDom],
+  );
+
+  // A tilt paused inside the crossfade band eases to the nearest endpoint so
+  // the 3D view and Leaflet never stay half-visible on top of each other.
+  const runTiltSettle = useCallback(() => {
+    cancelTiltSettle();
+    const element = mapElementRef.current;
+    if (
+      !element ||
+      phaseRef.current !== "active" ||
+      !isReadyRef.current ||
+      hostGestureRef.current ||
+      hostPointerIdsRef.current.size > 0 ||
+      exitTimerRef.current !== null
+    ) {
+      return;
+    }
+    const target = resolveTiltSettleTarget(tiltRef.current);
+    if (target === null) return;
+    if (target <= MIN_TILT_RADIANS) {
+      requestGracefulExit(true);
+      return;
+    }
+
+    const write = (radians: number) => {
+      settleWritingRef.current = true;
+      try {
+        applyTiltValue(radians);
+      } finally {
+        settleWritingRef.current = false;
+      }
+    };
+    if (reducedMotionRef.current) {
+      write(target);
+      return;
+    }
+
+    const from = tiltRef.current;
+    const startedAt = window.performance.now();
+    const step = () => {
+      settleFrameRef.current = null;
+      if (mapElementRef.current !== element || phaseRef.current !== "active") return;
+      const progress = Math.min(1, (window.performance.now() - startedAt) / TILT_SETTLE_EASE_MS);
+      const eased = 1 - (1 - progress) ** 3;
+      write(progress >= 1 ? target : from + (target - from) * eased);
+      if (progress < 1) settleFrameRef.current = window.requestAnimationFrame(step);
+    };
+    settleFrameRef.current = window.requestAnimationFrame(step);
+  }, [applyTiltValue, cancelTiltSettle, requestGracefulExit]);
+
+  const scheduleTiltSettle = useCallback(
+    (delayMs: number) => {
+      cancelTiltSettle();
+      if (
+        phaseRef.current !== "active" ||
+        !isReadyRef.current ||
+        hostGestureRef.current ||
+        hostPointerIdsRef.current.size > 0 ||
+        exitTimerRef.current !== null ||
+        resolveTiltSettleTarget(tiltRef.current) === null
+      ) {
+        return;
+      }
+      if (delayMs <= 0) {
+        runTiltSettle();
+        return;
+      }
+      settleTimerRef.current = window.setTimeout(runTiltSettle, delayMs);
+    },
+    [cancelTiltSettle, runTiltSettle],
   );
 
   const beginCameraRestore3d = useCallback(
@@ -1070,11 +1173,13 @@ export function Campus3dControl({
       if (wasGrip && isReadyRef.current && mapElementRef.current) {
         focusViscaElementIfAppropriate(mapElementRef.current);
       }
+      scheduleTiltSettle(0);
     },
     [
       exitIntentionalTo2d,
       focusViscaElementIfAppropriate,
       requestGracefulExit,
+      scheduleTiltSettle,
       teardownImmediate,
     ],
   );
@@ -2406,6 +2511,7 @@ export function Campus3dControl({
 
     const controller = new AbortController();
     const { signal } = controller;
+    const pointerIds = hostPointerIdsRef.current;
     let element: ViscaMapElement | undefined;
 
     const fail = () => {
@@ -2467,7 +2573,7 @@ export function Campus3dControl({
             onVisibilityChangeRef.current?.(true);
             phaseRef.current = "active";
             setPhase("active");
-            syncDomOpacity(true, "active");
+            syncDomOpacity(true, "active", READY_FADE_MS);
 
             if (
               latest3dCameraRef.current &&
@@ -2493,6 +2599,7 @@ export function Campus3dControl({
             if (!holdingGrip) {
               focusViscaElementIfAppropriate(element ?? null);
             }
+            scheduleTiltSettle(0);
           },
           { signal },
         );
@@ -2517,6 +2624,11 @@ export function Campus3dControl({
             if (entryViewRef.current) entryViewRef.current.bearing = sanitized.bearing;
             if (isReadyRef.current) {
               (cameraPersistence.scheduleSanitized ?? cameraPersistence.schedule)(sanitized);
+              // Leaflet shows through the crossfade band, so it mirrors every
+              // pan, zoom and turn there instead of lagging as a ghost map.
+              if (resolveTiltSettleTarget(tiltRef.current) !== null) {
+                syncLeafletToCamera(sanitized);
+              }
             }
           },
           { signal },
@@ -2534,6 +2646,8 @@ export function Campus3dControl({
             if (tiltRef.current === nextTilt) return;
             tiltRef.current = nextTilt;
             syncGripDom(nextTilt);
+            syncDomOpacity(isReadyRef.current, phaseRef.current);
+            if (!settleWritingRef.current) scheduleTiltSettle(TILT_SETTLE_IDLE_MS);
           },
           { signal },
         );
@@ -2581,6 +2695,7 @@ export function Campus3dControl({
             const detail = (event as CustomEvent<ViscaMapViewDetail>).detail;
             const wasGpsDriven = followEnabledRef.current || gpsMovedCameraRef.current;
             restoreOnVisibleRef.current = false;
+            cancelTiltSettle();
             syncLeafletToCamera(detail);
             saveCurrentFlat2dCamera(detail, wasGpsDriven);
             gpsDisplaySuppressedRef.current = false;
@@ -2595,7 +2710,7 @@ export function Campus3dControl({
 
             phaseRef.current = "exiting";
             setPhase("exiting");
-            syncDomOpacity(false, "exiting");
+            syncDomOpacity(false, "exiting", EXIT_FADE_MS);
             clearExitTimer();
             exitTimerRef.current = window.setTimeout(() => {
               exitTimerRef.current = null;
@@ -2603,6 +2718,34 @@ export function Campus3dControl({
                 teardownImmediate();
               }
             }, EXIT_FADE_MS);
+          },
+          { signal },
+        );
+
+        // Pointers held on the 3D view mean the user is still steering it;
+        // settle only once the last one lifts.
+        pointerIds.clear();
+        host.addEventListener(
+          "pointerdown",
+          (event) => {
+            pointerIds.add(event.pointerId);
+            cancelTiltSettle();
+          },
+          { capture: true, signal },
+        );
+        const releasePointer = (event: PointerEvent) => {
+          if (pointerIds.delete(event.pointerId) && pointerIds.size === 0) {
+            scheduleTiltSettle(0);
+          }
+        };
+        window.addEventListener("pointerup", releasePointer, { capture: true, signal });
+        window.addEventListener("pointercancel", releasePointer, { capture: true, signal });
+        window.addEventListener(
+          "blur",
+          () => {
+            if (pointerIds.size === 0) return;
+            pointerIds.clear();
+            scheduleTiltSettle(0);
           },
           { signal },
         );
@@ -2640,6 +2783,8 @@ export function Campus3dControl({
     return () => {
       controller.abort();
       clearExitTimer();
+      cancelTiltSettle();
+      pointerIds.clear();
       gpsDisplaySuppressedRef.current = false;
       stopGpsFollow({ notifyElement: false, clearMarker: true });
       restoreLeafletInteractions();
@@ -2658,6 +2803,7 @@ export function Campus3dControl({
     };
   }, [
     cameraPersistence,
+    cancelTiltSettle,
     clearExitTimer,
     disableLeafletInteractions,
     focusViscaElementIfAppropriate,
@@ -2666,6 +2812,7 @@ export function Campus3dControl({
     map,
     restoreLeafletInteractions,
     saveCurrentFlat2dCamera,
+    scheduleTiltSettle,
     sessionId,
     stopGpsFollow,
     syncDomOpacity,
@@ -2806,9 +2953,10 @@ export function Campus3dControl({
         beginTiltEntry(action.nextTilt, null);
       } else {
         applyTiltValue(action.nextTilt);
+        scheduleTiltSettle(TILT_SETTLE_IDLE_MS);
       }
     },
-    [applyTiltValue, beginTiltEntry, exitIntentionalTo2d, requestGracefulExit],
+    [applyTiltValue, beginTiltEntry, exitIntentionalTo2d, requestGracefulExit, scheduleTiltSettle],
   );
 
   const handleCancelLoad = useCallback(
@@ -2907,8 +3055,7 @@ export function Campus3dControl({
             <div
               ref={hostRef}
               className={cn(
-                "relative h-full w-full transition-opacity motion-reduce:transition-none",
-                reducedMotion || isDraggingGrip || isHostDragging ? "duration-0" : "duration-150",
+                "relative h-full w-full transition-opacity duration-0 ease-out motion-reduce:transition-none",
                 isOverlayVisible ? "pointer-events-auto" : "pointer-events-none",
               )}
             />
