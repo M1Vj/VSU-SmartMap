@@ -418,17 +418,34 @@ async function setup3dFixture(
     value: () => {},
     configurable: true,
   });
+  let reducedMotion = Boolean(options.reducedMotion);
+  const motionListeners = new Set<() => void>();
   Object.defineProperty(dom.window, "matchMedia", {
-    value: (query: string) => ({
-      matches: Boolean(options.reducedMotion) && query.includes("prefers-reduced-motion"),
-      media: query,
-      addEventListener: () => {},
-      removeEventListener: () => {},
-      addListener: () => {},
-      removeListener: () => {},
-    }),
+    value: (query: string) => {
+      const isMotion = query.includes("prefers-reduced-motion");
+      const add = (_type: string, listener: () => void) => {
+        if (isMotion) motionListeners.add(listener);
+      };
+      const remove = (_type: string, listener: () => void) => motionListeners.delete(listener);
+      return {
+        get matches() {
+          return isMotion && reducedMotion;
+        },
+        media: query,
+        addEventListener: add,
+        removeEventListener: remove,
+        addListener: (listener: () => void) => add("change", listener),
+        removeListener: (listener: () => void) => remove("change", listener),
+      };
+    },
     configurable: true,
   });
+  const setReducedMotion = async (value: boolean) => {
+    reducedMotion = value;
+    await act(async () => {
+      for (const listener of motionListeners) listener();
+    });
+  };
   Object.defineProperty(dom.window.SVGSVGElement.prototype, "createSVGRect", {
     value: () => ({}),
     configurable: true,
@@ -604,6 +621,7 @@ async function setup3dFixture(
     gpsCalls,
     setFollowCalls,
     getExitCalls: () => exitCalls,
+    setReducedMotion,
     getControlRenderCount: () => controlRenderCount,
     selectedIds,
     visibilityChanges,
@@ -1118,6 +1136,126 @@ test("reduced motion settles without easing; first load and restore settle out o
   }
 });
 
+test("reduced motion turned on inside 3D settles a low tilt flat at once and keeps the heading", async (t) => {
+  const { dom, container, viscaMap, rightDrag, tilt, camera, setReducedMotion, getExitCalls, startCalls } =
+    await enterActive3d(t, false);
+  assert.equal(startCalls[0].options.reducedMotion, false);
+  await act(async () => {
+    viscaMap.dispatchEvent(new dom.window.CustomEvent("visca-map-ready"));
+    dom.window.dispatchEvent(rightDrag("mouseup", 140, 220));
+  });
+  await setReducedMotion(true);
+  await act(async () => {
+    camera({ lat: 10.7443, lng: 124.7932, mpp: 0.4, bearing: 0.6, tilt: 0.08 });
+    tilt(0.08);
+  });
+  await settleWait(220);
+  assert.equal(getExitCalls(), 0, "no animated renderer exit");
+  assert.equal(container.querySelector("visca-map"), null, "flat Leaflet takes over at once");
+  assert.equal(container.dataset.campus3dActive, undefined);
+  assert.ok(Math.abs(Number(container.dataset.campusBearing) - 0.6) < 1e-6, "heading kept");
+});
+
+async function enterGpsFollowing3d(t: TestContext) {
+  const fixture = await enterActive3d(t, false);
+  const { dom, getMap, viscaMap, rightDrag, camera, watchCallbacks } = fixture;
+  await act(async () => {
+    viscaMap.dispatchEvent(new dom.window.CustomEvent("visca-map-ready"));
+    dom.window.dispatchEvent(rightDrag("mouseup", 140, 220));
+  });
+  const safePose = { lat: 10.7443, lng: 124.7932, mpp: 0.4, bearing: 0.6, tilt: 0.6 };
+  await act(async () => camera(safePose));
+  const views: Array<[number, number]> = [];
+  const map = getMap();
+  const originalSetView = map.setView.bind(map);
+  map.setView = ((...args: Parameters<typeof map.setView>) => {
+    const [lat, lng] = args[0] as [number, number];
+    views.push([lat, lng]);
+    return originalSetView(...args);
+  }) as typeof map.setView;
+  const gps = { lat: 10.7464, lng: 124.7962 };
+  const startFollow = async () => {
+    await act(async () => {
+      viscaMap.dispatchEvent(new dom.window.CustomEvent("visca-map-follow", { detail: { enabled: true } }));
+    });
+    const [, watch] = [...watchCallbacks.entries()].at(-1)!;
+    await act(async () => watch.success(makePosition(gps.lat, gps.lng, 8, Date.now(), 90)));
+  };
+  const leakedGps = () =>
+    views.some(([lat, lng]) => Math.abs(lat - gps.lat) < 1e-6 && Math.abs(lng - gps.lng) < 1e-6);
+  const storedGps = () => {
+    const stored = readCampusCamera(dom.window.localStorage);
+    return Boolean(stored && Math.abs(stored.lat - gps.lat) < 1e-6 && Math.abs(stored.lng - gps.lng) < 1e-6);
+  };
+  return { ...fixture, safePose, gps, views, startFollow, leakedGps, storedGps };
+}
+
+test("GPS follow keeps a partial tilt opaque and a low release returns flat to the last safe camera", async (t) => {
+  const { dom, container, getMap, viscaMap, hostWrapper, tilt, getExitCalls, safePose, views, startFollow, leakedGps, storedGps } =
+    await enterGpsFollowing3d(t);
+  await startFollow();
+  await act(async () => {
+    viscaMap.dispatchEvent(pointerEvent(dom.window, "pointerdown", 7));
+    tilt(0.11);
+  });
+  assert.equal(hostWrapper.style.opacity, "1", "stale Leaflet never shows under GPS-followed 3D");
+  await act(async () => tilt(0.08));
+  assert.equal(hostWrapper.style.opacity, "1");
+  dom.window.dispatchEvent(pointerEvent(dom.window, "pointerup", 7));
+  await settleWait(260);
+  assert.equal(getExitCalls(), 0, "no renderer GPS align/exit on automatic flat return");
+  assert.equal(container.querySelector("visca-map"), null, "auto flat return hands off to Leaflet");
+  assert.equal(leakedGps(), false, "Leaflet never centers on GPS");
+  assert.equal(storedGps(), false, "GPS center never persisted");
+  assert.ok(views.length > 0);
+  assert.ok(Math.abs(getMap().getCenter().lat - safePose.lat) < 1e-6, "flat Leaflet uses the safe camera");
+  assert.ok(Math.abs(getMap().getCenter().lng - safePose.lng) < 1e-6);
+});
+
+test("GPS follow high release settles up opaque; follow starting mid-blend turns opaque; user input restores the fade", async (t) => {
+  const { dom, viscaMap, hostWrapper, tilt, camera, setTiltCalls, getExitCalls, startFollow, leakedGps, storedGps } =
+    await enterGpsFollowing3d(t);
+  await act(async () => {
+    viscaMap.dispatchEvent(pointerEvent(dom.window, "pointerdown", 7));
+    tilt(0.11);
+  });
+  assert.equal(hostWrapper.style.opacity, "0.5", "normal angle fade before GPS");
+  await startFollow();
+  assert.equal(hostWrapper.style.opacity, "1", "follow starting mid-blend hides stale Leaflet");
+  await act(async () => tilt(0.15));
+  dom.window.dispatchEvent(pointerEvent(dom.window, "pointerup", 7));
+  await settleWait(320);
+  assert.equal(setTiltCalls.at(-1), TILT_BLEND_RADIANS, "high release still settles up");
+  assert.equal(hostWrapper.style.opacity, "1");
+  assert.equal(getExitCalls(), 0);
+  assert.equal(leakedGps(), false);
+
+  await act(async () => {
+    viscaMap.dispatchEvent(
+      new dom.window.CustomEvent("visca-map-follow", { detail: { enabled: false, reason: "gesture" } }),
+    );
+    viscaMap.dispatchEvent(pointerEvent(dom.window, "pointerdown", 8));
+    tilt(0.11);
+  });
+  assert.equal(hostWrapper.style.opacity, "1", "still GPS-placed after follow stops");
+  await act(async () => camera({ lat: 10.7445, lng: 124.7934, mpp: 0.4, bearing: 0.6, tilt: 0.11 }));
+  assert.equal(hostWrapper.style.opacity, "0.5", "user camera input restores the normal fade");
+
+  await act(async () => {
+    viscaMap.dispatchEvent(pointerEvent(dom.window, "pointerup", 8));
+  });
+  await startFollow();
+  await act(async () => {
+    viscaMap.dispatchEvent(pointerEvent(dom.window, "pointerdown", 9));
+    tilt(0.08);
+    dom.window.dispatchEvent(new dom.window.Event("pagehide"));
+  });
+  await settleWait(260);
+  assert.equal(getExitCalls(), 0, "hidden page never runs a GPS exit");
+  assert.equal(leakedGps(), false);
+  assert.equal(storedGps(), false, "pagehide never persists the GPS pose");
+});
+
 test("Shift+drag up isolates Leaflet BoxZoom, streams setTilt, and calls el.exit() on release at flat", async (t) => {
   const fixture = await setup3dFixture(t, {
     registerElementUpfront: true,
@@ -1274,6 +1412,36 @@ test("a flat touch twist releases Leaflet's pinch before consuming touchend", as
   });
   assert.ok(Math.abs(Number(target.dataset.campusBearing)) > 0.1);
   assert.equal(zoom._zooming, false);
+  assert.equal(map.dragging.enabled(), true);
+  assert.equal(startCalls.length, 0);
+});
+
+test("a slow wide touch twist still rotates after the tilt classifier rejects it", async (t) => {
+  const { dom, getMap, startCalls } = await setup3dFixture(t, {
+    registerElementUpfront: true, reducedMotion: true,
+  });
+  const map = getMap();
+  const target = map.getContainer();
+  const pair = (delta: number) => [
+    { identifier: 1, clientX: 90, clientY: 250 - delta, target },
+    { identifier: 2, clientX: 270, clientY: 250 + delta, target },
+  ];
+  const point = (touch: { clientX: number; clientY: number }) => ({ x: touch.clientX, y: touch.clientY });
+  const [startA, startB] = pair(0).map(point);
+  const [rejectA, rejectB] = pair(8).map(point);
+  assert.equal(classifyTwoFingerGesture(startA, startB, rejectA, rejectB), "reject");
+  assert.ok(Math.atan2(rejectB.y - rejectA.y, rejectB.x - rejectA.x) < 0.11, "tilt rejects before the twist threshold");
+  const zoom = map.getZoom();
+  await act(async () => {
+    dispatchTouch(dom.window, target, "touchstart", pair(0));
+    for (let delta = 2; delta <= 24; delta += 2) {
+      dispatchTouch(dom.window, target, "touchmove", pair(delta));
+    }
+    dispatchTouch(dom.window, target, "touchend", []);
+  });
+  await settleWait(40);
+  assert.ok(Math.abs(Number(target.dataset.campusBearing)) > 0.1);
+  assert.equal(map.getZoom(), zoom, "a pinch frame queued before the twist never lands");
   assert.equal(map.dragging.enabled(), true);
   assert.equal(startCalls.length, 0);
 });

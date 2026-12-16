@@ -698,10 +698,58 @@ test('short landscape pills clear measured cutouts, the rail and the raised Walk
     layoutMapLabels(places, { ...base, leftInset: undefined, rightInset: 0 }).map(l => [l.id, l.box]),
   );
   const css = await readFile(new URL('./map-mode.css', import.meta.url), 'utf8');
-  const landscape = css.slice(css.indexOf('@media (min-width: 768px) and (max-height: 500px)'));
-  assert.match(landscape, /padding-left: calc\(var\(--campus-stack-left, var\(--vm-safe-left\)\) \+ 52px\)/);
-  assert.match(landscape, /padding-right: var\(--vm-safe-right\)/);
-  assert.match(landscape, /padding-bottom: var\(--vm-pad-bottom\)/);
+  const wideStart = css.indexOf('@media (min-width: 768px) and (max-height: 500px)');
+  const sharedStart = css.indexOf('@media (max-height: 500px) and (orientation: landscape)');
+  const blurStart = css.indexOf('@media (max-width: 767px), (max-height: 500px)');
+  assert.ok(wideStart > 0 && sharedStart > wideStart && blurStart > sharedStart,
+    'wide pad, shared short-landscape insets and blur override must stay in order');
+  const wideShort = css.slice(wideStart, sharedStart);
+  const sharedLandscape = css.slice(sharedStart, blurStart);
+  // The wide-only raised pad keeps its bottom inset; horizontal insets are shared.
+  assert.match(wideShort, /padding-bottom: var\(--vm-pad-bottom\)/);
+  assert.doesNotMatch(wideShort, /padding-left|padding-right/);
+  assert.match(sharedLandscape, /padding-left: calc\(var\(--campus-stack-left, var\(--vm-safe-left\)\) \+ 52px\)/);
+  assert.match(sharedLandscape, /padding-right: var\(--vm-safe-right\)/);
+  assert.doesNotMatch(sharedLandscape, /padding-(?:top|bottom)/);
+});
+
+test('667x375 narrow landscape keeps the rail pin and clears asymmetric 47px insets', () => {
+  const base = { width: 667, height: 375, project: (x, z) => [x, z], focusX: 333.5, focusZ: 187.5 };
+  const sides = [
+    {
+      // 47px cutout on the left: rail at x=59..103, 52px pill clearance, 12px safe right.
+      places: [facility('rail', 110, 200, 'VSU Main Library'), facility('mid', 340, 200, 'Administration')],
+      opts: { ...base, leftInset: 59 + 52, rightInset: 12, selectedId: 'rail' },
+      pinned: 'rail',
+    },
+    {
+      // 47px cutout on the right: 12px safe left, 52px pill clearance before the rail.
+      places: [facility('edge', 600, 200, 'Student Services Center'), facility('mid', 340, 200, 'Administration')],
+      opts: { ...base, leftInset: 12 + 52, rightInset: 59, selectedId: 'edge' },
+      pinned: 'edge',
+    },
+  ];
+  for (const { places, opts, pinned } of sides) {
+    const labels = layoutMapLabels(places, opts);
+    assert.deepEqual(labels.map(l => l.id), ['mid'], 'a pill must not cover the rail or cutout');
+    for (const { box, x, y } of labels) {
+      assert.ok(box.left >= opts.leftInset && box.right <= 667 - opts.rightInset);
+      assert.ok(box.left < x && x < box.right && box.top < y && y < box.bottom);
+    }
+    // The facility at the rail keeps its selected pin instead of drawing a covering pill.
+    const { slots, update } = labelFixture();
+    update(places, opts);
+    const pin = slots.find(s => s.id === pinned);
+    assert.ok(pin && !pin.btn.hidden, 'the facility beside the rail must keep its pin');
+    assert.equal(pin.btn.classList.contains('is-marker'), true);
+    assert.equal(pin.btn.classList.contains('is-selected'), true);
+    assert.equal(pin.btn.attributes['aria-current'], 'true');
+    assert.deepEqual(
+      slots.filter(s => !s.btn.hidden && !s.btn.classList.contains('is-marker')).map(s => s.id),
+      ['mid'],
+      'only the clear facility renders a pill',
+    );
+  }
 });
 
 test('short landscape keeps stable pills across small pans and honors a larger measured inset', () => {

@@ -406,11 +406,8 @@ function abortLeafletInFlightGestures(map: L.Map): void {
   try {
     const touchZoom = map.touchZoom as unknown as LeafletTouchZoomInternal | undefined;
     if (touchZoom && touchZoom._zooming) {
-      if (
-        typeof touchZoom._animRequest === "number" &&
-        typeof cancelAnimationFrame === "function"
-      ) {
-        cancelAnimationFrame(touchZoom._animRequest);
+      if (typeof touchZoom._animRequest === "number") {
+        L.Util.cancelAnimFrame(touchZoom._animRequest);
       }
       if (typeof document !== "undefined") {
         if (touchZoom._onTouchMove) {
@@ -595,8 +592,14 @@ export function Campus3dControl({
     (ready: boolean, nextPhase: Campus3dPhase, fadeMs = 0) => {
       const host = hostRef.current;
       if (!host) return;
+      // A GPS-placed 3D camera has no matching Leaflet view to fade into.
+      const gpsDriven = followEnabledRef.current || gpsMovedCameraRef.current;
       const nextValue = String(
-        computeCampus3dOpacity({ ready, phase: nextPhase, tilt: tiltRef.current }),
+        computeCampus3dOpacity({
+          ready,
+          phase: nextPhase,
+          tilt: gpsDriven ? MAX_TILT_RADIANS : tiltRef.current,
+        }),
       );
       if (host.style.opacity === nextValue) return;
       host.style.transitionDuration = `${reducedMotionRef.current ? 0 : fadeMs}ms`;
@@ -995,7 +998,12 @@ export function Campus3dControl({
     const target = resolveTiltSettleTarget(tiltRef.current);
     if (target === null) return;
     if (target <= MIN_TILT_RADIANS) {
-      requestGracefulExit(true);
+      // The renderer's exit animation was chosen at start; honor a
+      // reduced-motion preference that changed since then. A GPS-placed
+      // camera returns to the last safe view instead of the renderer pose.
+      const gpsDriven = followEnabledRef.current || gpsMovedCameraRef.current;
+      if (reducedMotionRef.current || gpsDriven) exitIntentionalTo2d();
+      else requestGracefulExit(true);
       return;
     }
 
@@ -1023,7 +1031,7 @@ export function Campus3dControl({
       if (progress < 1) settleFrameRef.current = window.requestAnimationFrame(step);
     };
     settleFrameRef.current = window.requestAnimationFrame(step);
-  }, [applyTiltValue, cancelTiltSettle, requestGracefulExit]);
+  }, [applyTiltValue, cancelTiltSettle, exitIntentionalTo2d, requestGracefulExit]);
 
   const scheduleTiltSettle = useCallback(
     (delayMs: number) => {
@@ -1297,6 +1305,7 @@ export function Campus3dControl({
       gpsDisplaySuppressedRef.current = false;
       followEnabledRef.current = true;
       outsideNotifiedRef.current = false;
+      syncDomOpacity(isReadyRef.current, phaseRef.current);
 
       if (displayedGpsRef.current) {
         if (hasFreshDisplayedGps()) {
@@ -1364,7 +1373,7 @@ export function Campus3dControl({
         stopGpsFollow({ notifyElement: true, clearMarker: true });
       }
     },
-    [clearGpsExpiryTimer, clearOwnWatch, deliverGpsPosition, hasFreshDisplayedGps, stopGpsFollow],
+    [clearGpsExpiryTimer, clearOwnWatch, deliverGpsPosition, hasFreshDisplayedGps, stopGpsFollow, syncDomOpacity],
   );
 
   // Immediately tear down 3D whenever directions or page loading/error takes priority.
@@ -1600,14 +1609,10 @@ export function Campus3dControl({
       const tTouch = twoFingerTouchRef.current;
       const tPointer = twoFingerPointerRef.current;
 
-      const needTouchMove =
-        vDrag?.source === "touch" ||
-        (tTouch !== null && tTouch.status !== "rejected");
+      const needTouchMove = vDrag?.source === "touch" || tTouch !== null;
       const needTouchEnd =
         usingTouchEventsRef.current || vDrag?.source === "touch" || tTouch !== null;
-      const needPointerMove =
-        vDrag?.source === "pointer" ||
-        (tPointer !== null && tPointer.status !== "rejected");
+      const needPointerMove = vDrag?.source === "pointer" || tPointer !== null;
       const needPointerEnd =
         vDrag?.source === "pointer" ||
         touchPointersRef.current.size > 0 ||
@@ -1704,7 +1709,7 @@ export function Campus3dControl({
       if (camera) cameraPersistence.schedule({ ...camera, bearing: flatBearing(map) });
     };
     const twist = (tracker: TwoFingerTouchTracker | TwoFingerPointerTracker, a: ScreenPoint, b: ScreenPoint, event: Event) => {
-      if (tracker.status !== "undecided" && !tracker.rotating) return false;
+      if (tracker.status === "committed" && !tracker.rotating) return false;
       const dx = tracker.startB.x - tracker.startA.x, dy = tracker.startB.y - tracker.startA.y;
       const length = Math.hypot(dx, dy);
       const turn = normalizeCampusBearing(Math.atan2(dy, dx) - Math.atan2(b.y - a.y, b.x - a.x));
@@ -1830,10 +1835,6 @@ export function Campus3dControl({
       const tracker = twoFingerTouchRef.current;
       if (!tracker) return;
 
-      if (tracker.status === "rejected") {
-        return;
-      }
-
       if (tracker.status === "suppressed-after-end") {
         if (event.touches.length === 0) {
           twoFingerTouchRef.current = null;
@@ -1866,7 +1867,7 @@ export function Campus3dControl({
 
       const curA = { x: tA.clientX, y: tA.clientY };
       const curB = { x: tB.clientX, y: tB.clientY };
-      if (twist(tracker, curA, curB, event)) return;
+      if (twist(tracker, curA, curB, event) || tracker.status === "rejected") return;
       const curMidY = (curA.y + curB.y) * 0.5;
 
       if (tracker.status === "undecided") {
@@ -2127,11 +2128,11 @@ export function Campus3dControl({
           y: event.clientY,
         });
         const tracker = twoFingerPointerRef.current;
-        if (!tracker || tracker.status === "rejected") return;
+        if (!tracker) return;
         const curA = touchPointersRef.current.get(tracker.idA);
         const curB = touchPointersRef.current.get(tracker.idB);
         if (!curA || !curB) return;
-        if (twist(tracker, curA, curB, event)) return;
+        if (twist(tracker, curA, curB, event) || tracker.status === "rejected") return;
 
         const curMidY = (curA.y + curB.y) * 0.5;
         if (tracker.status === "undecided") {
@@ -2621,6 +2622,7 @@ export function Campus3dControl({
 
             gpsMovedCameraRef.current = false;
             latest3dCameraRef.current = sanitized;
+            syncDomOpacity(isReadyRef.current, phaseRef.current);
             if (entryViewRef.current) entryViewRef.current.bearing = sanitized.bearing;
             if (isReadyRef.current) {
               (cameraPersistence.scheduleSanitized ?? cameraPersistence.schedule)(sanitized);

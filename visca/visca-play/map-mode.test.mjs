@@ -2753,6 +2753,63 @@ test('phone gestures starting on a pin pan and pinch without activating it, then
   el.disconnectedCallback();
 });
 
+test('pin touch released over a shadow control inside a bubble-blocking overlay never leaves a stale pointer', () => {
+  for (const type of ['pointerup', 'pointercancel']) {
+    const { dom, stub, el, canvas } = mountTestMap({
+      initialTilt: 0.5, reducedMotion: false,
+      facilities: [{ id: 'library', name: 'Library', ...toMap({ x: 20, z: -10 }) }],
+    }, { width: 410, height: 710 });
+    const overlay = new dom.win.constructor('div', dom.doc);
+    let blocked = 0;
+    overlay.addEventListener(type, e => { blocked += 1; e.stopPropagation(); });
+    el.shadowRoot.parentNode = el;
+    el.parentNode = overlay;
+    overlay.parentNode = dom.win;
+    const pin = el.shadowRoot.querySelector('.vm-labels').children.find(b => !b.hidden);
+    const zoomIn = el.shadowRoot.querySelector('[data-action="zoom-in"]');
+    const selected = [];
+    el.addEventListener('visca-map-select', e => selected.push(e.detail.id));
+    const touch = (target, evType, x, id = 1) => {
+      const ev = new dom.FakeEvent(evType, {
+        pointerType: 'touch', isPrimary: id === 1, pointerId: id, button: 0,
+        clientX: x, clientY: 330, bubbles: true,
+      });
+      target.dispatchEvent(ev);
+      return ev;
+    };
+    touch(pin, 'pointerdown', 190);
+    touch(pin, 'pointermove', 233);
+    dom.stepFrames(1, 16);
+    pin.hidden = true;
+    dom.advanceClock(200);
+    touch(zoomIn, type, 233);
+    assert.equal(blocked, 1, 'overlay still receives the bubbling release');
+    pin.hidden = false;
+
+    dom.stepFrames(30, 16);
+    const before = stub.frames.at(-1);
+    touch(canvas, 'pointerdown', 200, 2);
+    touch(canvas, 'pointermove', 260, 2);
+    dom.stepFrames(1, 16);
+    const after = stub.frames.at(-1);
+    assert.equal(after.mpp, before.mpp, `${type}: next touch must pan, not pinch against a stale pointer`);
+    assert.notEqual(after.x, before.x, `${type}: next touch pans`);
+    touch(canvas, 'pointermove', 157, 2);
+    dom.stepFrames(1, 16);
+    dom.advanceClock(200);
+    touch(canvas, 'pointerup', 157, 2);
+
+    dom.stepFrames(200, 16);
+    const nextPin = el.shadowRoot.querySelector('.vm-labels').children.find(b => !b.hidden && b.dataset.id === 'library');
+    assert.ok(nextPin, `${type}: pin visible again after re-layout`);
+    touch(nextPin, 'pointerdown', 190);
+    touch(nextPin, 'pointerup', 190);
+    nextPin.dispatchEvent(new dom.FakeEvent('click', { detail: 1, bubbles: true }));
+    assert.deepEqual(selected, ['library'], `${type}: next pin tap still opens`);
+    el.disconnectedCallback();
+  }
+});
+
 test('right-drag starts over pins and blank map without accidental selection, while normal pin clicks keep working', () => {
   const p1 = toMap({ x: 20, z: -10 });
   const p2 = toMap({ x: 80, z: -10 });
