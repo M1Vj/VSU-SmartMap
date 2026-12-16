@@ -4,7 +4,7 @@ export const distance=(a,b)=>Math.hypot(a.x-b.x,a.z-b.z);
 export const spawn={x:24,z:-10};
 export const stops=[
   ['Upper Gate',44.62,-17.24,'Welcome to Visca!'],
-  ['Library',288,77,'Quiet feet, busy minds.'],
+  ['Library',319.58,90.26,'Quiet feet, busy minds.'],
   ['Athletic Oval',604,134,'One more lap?'],
   ['Beach Garden',-509,22,'A sea breeze from Camotes.'],
   ['Frog Fountain',-78,178.7,'Hop in for a splash.'],
@@ -13,7 +13,7 @@ export const stops=[
   const pt=nearestOpen(x,z);
   // Find a clear approach for the shuttle. Leave the actual stamp to the player.
   for(let i=0;i<32;i++){
-    const a=i*Math.PI/16+(id===0?2.139:0);
+    const a=i*Math.PI/16+(id===0?2.139:id===1?-2.128:0);
     const dx=Math.cos(a),dz=Math.sin(a);
     if(Array.from({length:22},(_,j)=>canStand(pt.x-dx*j,pt.z-dz*j)).every(Boolean)){
       return {...pt,id,name,caption,arrival:{x:pt.x-dx*14,z:pt.z-dz*14}};

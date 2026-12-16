@@ -19,7 +19,9 @@ import { Search, X } from "lucide-react";
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
+  useRef,
   useState,
   type FormEvent,
   type ReactNode,
@@ -39,6 +41,11 @@ import {
   type RecentSearch,
 } from "@/lib/map/recent-searches";
 import type { Facility } from "@/lib/types/facility";
+
+const MAP_HEADER_BOTTOM_CSS_VAR = "--student-map-header-bottom";
+
+const useIsomorphicLayoutEffect =
+  typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
 type AppHeaderProps = {
   tabsSlot?: ReactNode;
@@ -78,6 +85,43 @@ export function AppHeader({ tabsSlot }: AppHeaderProps) {
   const [recentSearches, setRecentSearches] = useState<RecentSearch[]>([]);
   const [searchFocused, setSearchFocused] = useState(false);
   const [tbaDialogOpen, setTbaDialogOpen] = useState(false);
+  const headerRef = useRef<HTMLElement>(null);
+
+  useIsomorphicLayoutEffect(() => {
+    if (typeof document === "undefined") return;
+    const rootStyle = document.documentElement.style;
+    if (!isMapPage) {
+      rootStyle.removeProperty(MAP_HEADER_BOTTOM_CSS_VAR);
+      return;
+    }
+
+    const header = headerRef.current;
+    if (!header) return;
+
+    const syncHeaderBottom = () => {
+      const height = Math.ceil(header.getBoundingClientRect().height);
+      if (height > 0) {
+        rootStyle.setProperty(MAP_HEADER_BOTTOM_CSS_VAR, `${height}px`);
+      } else {
+        rootStyle.removeProperty(MAP_HEADER_BOTTOM_CSS_VAR);
+      }
+    };
+
+    syncHeaderBottom();
+    const resizeObserver =
+      typeof ResizeObserver === "undefined"
+        ? null
+        : new ResizeObserver(syncHeaderBottom);
+    // A changing system inset adds padding without resizing the search row.
+    resizeObserver?.observe(header, { box: "border-box" });
+    window.addEventListener("resize", syncHeaderBottom);
+
+    return () => {
+      resizeObserver?.disconnect();
+      window.removeEventListener("resize", syncHeaderBottom);
+      rootStyle.removeProperty(MAP_HEADER_BOTTOM_CSS_VAR);
+    };
+  }, [isMapPage]);
 
   const trimmedSuggestionQuery = debouncedQuery.trim();
   const {
@@ -221,20 +265,29 @@ export function AppHeader({ tabsSlot }: AppHeaderProps) {
   return (
     <>
       <header
+        ref={headerRef}
+        data-student-header={isMapPage ? "map" : "default"}
         className={cn(
-          "top-0 pt-[env(safe-area-inset-top,0px)]",
+          "top-0 pt-[env(safe-area-inset-top,0px)] pl-[env(safe-area-inset-left,0px)] pr-[env(safe-area-inset-right,0px)]",
           isMapPage
-            ? "fixed inset-x-0 z-[1200] border-transparent bg-transparent"
+            ? "pointer-events-none fixed inset-x-0 z-[1200] border-transparent bg-transparent"
             : "sticky z-50 border-b bg-background/80 backdrop-blur-md supports-[backdrop-filter]:bg-background/60",
         )}
       >
-        <div className="flex h-16 items-center px-4 md:px-6 gap-4">
+        <div
+          className={cn(
+            "flex items-center",
+            isMapPage
+              ? "gap-2.5 px-3 pt-2 pb-0 md:h-16 md:gap-4 md:px-6 md:py-0"
+              : "h-16 gap-4 px-4 md:px-6",
+          )}
+        >
           {/* Logo Area */}
           <Link
             href="/"
             className={cn(
               "flex shrink-0 items-center gap-2 transition hover:opacity-80",
-              isMapPage && "drop-shadow-[0_2px_8px_rgba(0,0,0,0.35)]",
+              isMapPage && "pointer-events-auto drop-shadow-[0_2px_8px_rgba(0,0,0,0.35)]",
             )}
             aria-label="Campus SmartMap for VSU home"
           >
@@ -272,6 +325,7 @@ export function AppHeader({ tabsSlot }: AppHeaderProps) {
             className={cn(
               hideSearch ? "flex-1" : "min-w-0 flex-1 max-w-md",
               !hideSearch && (isMapPage ? "ml-0" : "ml-2 md:ml-8"),
+              !hideSearch && isMapPage && "pointer-events-auto",
             )}
           >
             {!hideSearch && (isEventsPage ? (
@@ -323,7 +377,12 @@ export function AppHeader({ tabsSlot }: AppHeaderProps) {
           </div>
 
           {/* Navigation - Right Side */}
-          <div className="flex items-center gap-2 ml-auto">
+          <div
+            className={cn(
+              "flex shrink-0 items-center gap-2 ml-auto",
+              isMapPage && "pointer-events-auto",
+            )}
+          >
             {tabsSlot && !hidePrimaryNavigation && (
               <div
                 className={cn(

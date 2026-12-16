@@ -85,11 +85,14 @@ export function ActionButtons({
 
     return (
         <div className={className}>
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-[minmax(0,1.5fr)_minmax(0,1fr)] gap-2">
+                <Button className="min-h-11 px-2 font-semibold" onClick={handleDirections} loading={isNavigating}>
+                    <Navigation aria-hidden />
+                    Navigate
+                </Button>
                 <Button
                     variant="outline"
-                    size="sm"
-                    className="w-full gap-2"
+                    className="min-h-11 px-2"
                     onClick={handleShare}
                 >
                     {copied ? (
@@ -98,10 +101,6 @@ export function ActionButtons({
                         <Share2 className="h-4 w-4" />
                     )}
                     {copied ? "Copied" : "Share"}
-                </Button>
-                <Button size="sm" className="w-full gap-2" onClick={handleDirections} loading={isNavigating}>
-                    <Navigation className="h-4 w-4" />
-                    Navigate
                 </Button>
             </div>
         </div>

@@ -1,6 +1,15 @@
 import { randomUUID } from "node:crypto";
 import { getSupabaseServerClient, getSupabaseServiceRoleClient } from "@/lib/supabase/server-client";
-import { angles, bucket, failure, noStore, preparePhoto, sameSite, uuid } from "@/lib/campus-photos";
+import {
+  angles,
+  bucket,
+  failure,
+  maxPhotoMultipartBytes,
+  noStore,
+  preparePhoto,
+  sameSite,
+  uuid,
+} from "@/lib/campus-photos";
 import { consumeRateLimit, getTrustedClientIp } from "@/lib/security/rate-limit";
 import { verifyTurnstileToken } from "@/lib/turnstile";
 import { readBoundedRequestBody, UploadPolicyError } from "@/lib/uploads/policy";
@@ -23,16 +32,12 @@ export async function GET(request: Request) {
         .eq("status", "approved").order("created_at", { ascending: false }).limit(12),
     ]);
     if (gallery.error) return failure();
-    const result = { photos: gallery.data, signedIn: !!user, points: 0, mine: [] };
+    const result = { photos: gallery.data, signedIn: !!user, mine: [] };
     if (!user) return Response.json(result, { headers: noStore });
-    const [mine, credits] = await Promise.all([
-      db.from("campus_photos").select("angle,status,reason").eq("contributor", user.id)
-        .eq("facility_id", facility).order("created_at", { ascending: false }).limit(12),
-      db.from("campus_photos").select("id", { head: true, count: "exact" })
-        .eq("contributor", user.id).eq("status", "approved"),
-    ]);
-    if (mine.error || credits.error) return failure();
-    return Response.json({ ...result, mine: mine.data, points: (credits.count ?? 0) * 10 }, { headers: noStore });
+    const mine = await db.from("campus_photos").select("angle,status,reason").eq("contributor", user.id)
+      .eq("facility_id", facility).order("created_at", { ascending: false }).limit(12);
+    if (mine.error) return failure();
+    return Response.json({ ...result, mine: mine.data }, { headers: noStore });
   } catch { return failure(); }
 }
 
@@ -47,9 +52,8 @@ export async function POST(request: Request) {
       requestLimit: 16, windowSeconds: 900 });
     if (!limit.allowed) return failure("Too many attempts. Try again later.", 429);
     const type = request.headers.get("content-type") ?? "";
-    if (!/^multipart\/form-data;/i.test(type)) return failure("Use the photo form.", 400);
-    const raw = await readBoundedRequestBody(request);
-    if (raw.length > 3 * 1024 * 1024 + 16384) return failure("Choose a smaller file.", 413);
+    if (!/^multipart\/form-data\s*;/i.test(type)) return failure("Use the photo form.", 400);
+    const raw = await readBoundedRequestBody(request, maxPhotoMultipartBytes, "Choose a smaller file.");
     const form = await new Response(Uint8Array.from(raw), { headers: { "content-type": type } })
       .formData().catch(() => null);
     const facility = form?.get("facilityId"), angle = form?.get("angle"), source = form?.get("source");

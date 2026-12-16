@@ -1,0 +1,243 @@
+/* Append after map-mode.css in the map shadow root. The transparent button
+   extends the pill's hit area without hiding more of the scene. */
+.vm-labels .vm-label {
+  all: unset;
+  box-sizing: border-box;
+  position: absolute;
+  top: 0;
+  left: 0;
+  display: block;
+  padding: 7px 0;
+  min-height: 44px;
+  pointer-events: auto;
+  touch-action: none;
+  cursor: pointer;
+  text-align: left;
+  color: var(--vm-ink);
+  font: 600 12px/16px system-ui, sans-serif;
+  contain: layout style;
+  --pin-color: var(--vm-emerald);
+}
+
+.vm-labels .vm-label[hidden] { display: none; }
+
+.vm-labels .vm-label::before {
+  content: none;
+}
+
+.vm-labels .vm-label-text {
+  display: block;
+  position: relative;
+  min-height: 30px;
+  padding: 6px 10px 6px 22px;
+  border-radius: 15px;
+  border: 1px solid var(--vm-label-border);
+  background: var(--vm-label-bg);
+  box-shadow: 0 1px 3px #06190f38, 0 3px 9px #06190f1a;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.vm-labels .vm-label-text::before {
+  content: "";
+  position: absolute;
+  top: 11px;
+  left: 9px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--pin-color);
+}
+
+.vm-labels .vm-label.is-selected {
+  color: var(--vm-emerald-ink);
+  font: 700 13px/17px system-ui, sans-serif;
+  z-index: 3;
+}
+
+.vm-label.is-selected .vm-label-text {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-overflow: clip;
+  padding-top: 5px;
+  background: var(--vm-emerald);
+  border-color: var(--vm-emerald);
+  box-shadow: 0 0 0 1.5px var(--vm-surface), 0 3px 10px #06190f52;
+}
+
+.vm-label.is-selected .vm-label-text::before {
+  background: currentColor;
+}
+
+/* The foot stays on the projection even when the pill shifts at a side edge.
+   Its centre is exactly 10px beyond the button, matching LEADER in map-labels.js. */
+.vm-label-pin {
+  position: absolute;
+  top: calc(100% - 7px);
+  width: 2px;
+  height: 17px;
+  margin-left: -1px;
+  pointer-events: none;
+  background: var(--pin-color);
+  box-shadow: 0 0 0 1px var(--vm-surface);
+}
+
+.vm-label.is-below .vm-label-pin {
+  top: -10px;
+  transform: scaleY(-1);
+}
+
+.vm-label-pin::after {
+  content: "";
+  position: absolute;
+  bottom: -4px;
+  left: -3px;
+  width: 8px;
+  height: 8px;
+  background: var(--pin-color);
+  border: 1.5px solid var(--vm-surface);
+  border-radius: 50%;
+  box-shadow: 0 1px 3px #06190f66;
+}
+
+@media (hover: hover) {
+  .vm-label:not(.is-selected):hover .vm-label-text {
+    background: var(--vm-surface-hover);
+    border-color: var(--vm-emerald);
+  }
+}
+
+.vm-labels .vm-label:focus-visible .vm-label-text {
+  outline: 3px solid var(--vm-ring);
+  outline-offset: 3px;
+  box-shadow: 0 0 0 3px var(--vm-surface);
+}
+
+/* The same button becomes a 24px target when its name does not fit. */
+.vm-labels .vm-label.is-marker {
+  min-height: 24px;
+  height: 24px;
+  padding: 0;
+  border-radius: 50%;
+}
+
+/* A nearby marker must not paint over a name when their anchors coincide. */
+.vm-labels .vm-label:not(.is-marker):not(.is-selected) {
+  z-index: 1;
+}
+
+.vm-label.is-marker .vm-label-text,
+.vm-label.is-marker .vm-label-pin {
+  display: none;
+}
+
+.vm-labels .vm-label.is-marker::before {
+  content: "";
+  position: absolute;
+  inset: 6px;
+  border-radius: 50%;
+  border: 2px solid var(--vm-surface);
+  background: var(--pin-color);
+  box-shadow: 0 1px 4px #06190f80;
+}
+
+.vm-labels .is-marker.is-selected::before,
+.vm-labels .is-marker:focus-visible::before,
+.vm-labels .is-marker:hover::before {
+  inset: 4px;
+  outline: 2px solid var(--vm-ring);
+}
+
+.vm-labels .is-marker:focus-visible {
+  z-index: 4;
+}
+
+/* Narrow viewports: keep 24px marker targets and 44px label targets while
+   reducing visual dot diameter and per-pin shadow/paint cost during panning. */
+@media (max-width: 767px), (max-height: 500px) {
+  .vm-labels .vm-label {
+    padding: 10px 0;
+    font: 600 12px/14px system-ui, sans-serif;
+  }
+
+  .vm-labels .vm-label-text {
+    min-height: 24px;
+    padding: 4px 10px 4px 21px;
+    border-radius: 12px;
+    box-shadow: 0 1px 2px #06190f2e;
+  }
+
+  .vm-labels .vm-label-text::before {
+    top: 8px;
+    left: 8px;
+    width: 6px;
+    height: 6px;
+  }
+
+  .vm-labels .vm-label.is-selected {
+    font: 700 13px/14px system-ui, sans-serif;
+  }
+
+  .vm-label.is-selected .vm-label-text {
+    padding-top: 4px;
+    box-shadow: 0 0 0 1px var(--vm-surface), 0 1px 4px #06190f42;
+  }
+
+  /* Match 10px button padding so the anchor foot stays exactly 10px (LEADER) from the button. */
+  .vm-label-pin {
+    top: calc(100% - 10px);
+    height: 20px;
+    box-shadow: none;
+  }
+
+  .vm-label.is-below .vm-label-pin {
+    top: -10px;
+  }
+
+  .vm-label-pin::after {
+    bottom: -3px;
+    left: -2px;
+    width: 6px;
+    height: 6px;
+    border: 1px solid rgba(255, 255, 255, 0.85);
+    box-shadow: none;
+  }
+
+  .vm-labels .vm-label.is-marker {
+    padding: 0;
+    contain: layout style paint;
+  }
+
+  /* 8px dot inside the unchanged 24px tap target; no blur shadow or dark rim. */
+  .vm-labels .vm-label.is-marker::before {
+    inset: 8px;
+    border: 1px solid rgba(255, 255, 255, 0.82);
+    box-shadow: none;
+  }
+
+  .vm-labels .is-marker.is-selected::before,
+  .vm-labels .is-marker:focus-visible::before,
+  .vm-labels .is-marker:hover::before {
+    inset: 5px;
+    border-width: 1.5px;
+    outline: 2px solid var(--vm-ring);
+  }
+}
+
+@media (forced-colors: active) {
+  .vm-labels .vm-label-text,
+  .vm-labels .vm-label.is-marker::before,
+  .vm-label-pin::after {
+    border-color: ButtonText;
+  }
+
+  .vm-label.is-selected .vm-label-text {
+    border-color: Highlight;
+    text-decoration: underline;
+  }
+
+  .vm-labels .vm-label:focus-visible .vm-label-text {
+    outline-color: Highlight;
+  }
+}

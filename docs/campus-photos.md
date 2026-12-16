@@ -1,20 +1,20 @@
 # Campus photos
 
-Choose **Upload photo** in the facility sheet, while exploring in Play mode, or on a building tour. While exploring, choose a SmartMap pin before you upload. Confirm the pin, sign in, select an angle and submit a photo you took. Choose an exterior without people, plates, personal information or restricted details. Google sign-in returns to the map. Reopen the intended pin after signing in.
+Open a facility and choose **Upload photo** under **Campus photos**. No account is required. Choose a photo you took, add an optional credit and confirm permission to publish it. Avoid people, license plates and restricted details.
 
-## Moderation
+## Review
 
-Open Admin → Suggestions → Campus photos. Compare the larger preview against the pin name, angle and previous views. Reject unrelated, mislabeled, duplicate, low-quality or privacy-sensitive submissions. The server blocks self-review. Use a second administrator for a photo you submitted.
+Map uploads use the same guest submission service as **Suggest edit**. The app verifies the challenge and binds the pending image to the suggestion. Only the image and its credit are proposed for the selected facility. Admins review it in **Suggestions** before it appears as the facility photo. Review credit, privacy, rights and the location before approving. No rewards are issued.
 
-Approval adds the image to the shared gallery and gives its contributor 10 points. Only one pending or approved contribution per account, pin and angle is allowed. The four angles are front, side, back and entrance. Removal hides the image and reverses its points. A Wrong pin decision allows resubmission of the same photo at the correct pin. Other rejection reasons keep the duplicate block. If deletion fails, the photo stays hidden. Open Cleanup in the review panel and retry the private file deletion. The queue persists across reloads until cleanup succeeds. Deleting a pin hides its photos, reverses active credits and queues the files under Retired pin. Prior rejection reasons stay on record. The gallery shows the latest 12 approved photos. A new reference does not overwrite the facility hero image or modify game geometry automatically.
+For a photo added through **Upload photo** or **Suggest edit**, the server records `photoPermission: "campus-map-v1"` in the pending suggestion after the contributor confirms they took the photo and allow publication on the campus map. The review process excludes this acknowledgement from the facility fields.
 
-## Runtime
+## Existing gallery
 
-The migration `20261212042708_campus_photos.sql` creates a private bucket, a service-only moderation table and an eight-submissions-per-account rolling 24-hour limit. Apply through the ordinary reviewed SmartMap migration process before enabling the feature in production. No new public storage permissions are needed. Keep server credentials server-side. Existing Google sign-in, Turnstile, trusted proxy headers, rate-limit secret and Supabase service client are required.
+Previously submitted gallery photos are separate from guest edits. The gallery shows the latest 12 approved photos. The legacy authenticated gallery API and **Admin → Suggestions → Campus photos** still support moderation. Removing an image hides it before deletion. If cleanup fails, retry it from the moderation queue. A deleted pin retires its images.
 
-The server validates consent, pin, user, origin, challenge, dimensions and image contents. It accepts at most 3 MiB after client compression and stores a metadata-free WebP up to 768 KiB. Low-contrast frames and identical normalized photo hashes are rejected. Re-encoding and cropping can evade an exact hash. Human inspection determines whether the image depicts the right place. IP limits are shared by devices behind a common gateway.
+The migration `20261216090823_campus_photos.sql` creates a private gallery bucket and a service-only moderation table. Keep the Supabase service key, Turnstile secret and rate-limit pepper server-side. The gallery uses status-checked image endpoints. Guest suggestions use the original SmartMap suggestion upload bucket and review process.
 
-No signed links are given to the browser. The image endpoint checks status on each request. Rejected rows retain the moderation category and hash. Review storage errors for leftovers after failed deletion or an interrupted insert. Compare private bucket keys against the corresponding row UUID plus `.webp`, allow in-flight writes to settle and confirm absence or rejection before cleanup. A rejected record cannot be read through the photo endpoint. Removal cannot recall copies already saved by viewers. Review retention and take-down procedures before a public launch.
+The hosted project assigned version `20261216090823` when it applied the reviewed migration. The earlier draft had version `20261212042708`. If a separate environment ran that draft, compare its table, triggers, policies and bucket with the reviewed SQL and reconcile its migration history before deploying. Do not replay the table and policy creation against an existing gallery.
 
 ## Local checks
 

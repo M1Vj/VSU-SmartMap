@@ -6,6 +6,8 @@ import { useSearchParams } from "next/navigation";
 import { MapContainerClient } from "@/components/map/map-container";
 import { MapSearchPanel } from "@/components/map/map-search-panel";
 import type { Facility } from "@/lib/types/facility";
+import { BoardingHouseMapPopupCard } from "@/components/map/boarding-house-map-popup-card";
+import { MapMarkerPopupShell } from "@/components/map/map-marker-popup-shell";
 import type { BoardingHouseSummary } from "@/lib/boarding-houses/types";
 import type { BoardingHouseMapItem, MapItem } from "@/lib/types/map";
 import { getFacilitiesLite } from "@/lib/supabase/queries/facilities";
@@ -132,8 +134,8 @@ const UserLocationControl = dynamic(
   { ssr: false },
 );
 
-const ViscaPlayControl = dynamic(
-  () => import("@/components/map/visca-play-control").then((m) => m.ViscaPlayControl),
+const Campus3dControl = dynamic(
+  () => import("@/components/map/campus-3d-control").then((m) => m.Campus3dControl),
   { ssr: false },
 );
 
@@ -559,6 +561,26 @@ function MapTab() {
       tabIndex={0}
     >
       <style>{`
+        #map-panel {
+          --map-top-anchor: var(
+            --student-map-header-bottom,
+            calc(2.75rem + 2px + env(safe-area-inset-top, 0px))
+          );
+        }
+        [data-map-top-filters] {
+          top: calc(var(--map-top-anchor) + 10px);
+        }
+        [data-map-status-hud] {
+          top: calc(var(--map-top-anchor) + 2.75rem + 18px);
+        }
+        @media (min-width: 768px) {
+          [data-map-top-filters] {
+            top: calc(4.5rem + env(safe-area-inset-top, 0px));
+          }
+          [data-map-status-hud] {
+            top: calc(5rem + env(safe-area-inset-top, 0px));
+          }
+        }
         @media (pointer: coarse), (any-pointer: coarse) {
           [data-map-control="submit-location"] {
             min-height: 44px;
@@ -569,7 +591,8 @@ function MapTab() {
       <div className="relative flex-1 w-full overflow-hidden">
         <div
           data-map-popup-obstacle="top"
-          className="absolute right-4 top-[4.5rem] z-[1000]"
+          data-map-top-filters=""
+          className="absolute right-[calc(0.75rem+env(safe-area-inset-right,0px))] z-[1000] md:right-[calc(1rem+env(safe-area-inset-right,0px))]"
         >
           <div className="flex flex-col items-end gap-2">
             <MapSearchPanel
@@ -587,7 +610,9 @@ function MapTab() {
         {/* Desktop remains bottom-8 */}
         <div
           data-map-popup-obstacle="bottom"
-          className="absolute right-6 bottom-[calc(6.5rem+env(safe-area-inset-bottom))] z-30 md:right-8 md:bottom-8"
+          className={cn(
+            "absolute right-[calc(0.75rem+env(safe-area-inset-right,0px))] bottom-[calc(var(--student-mobile-nav-height,4.5625rem)+23px+env(safe-area-inset-bottom,0px))] z-30 md:right-[calc(2rem+env(safe-area-inset-right,0px))] md:bottom-[calc(2rem+env(safe-area-inset-bottom,0px))]",
+          )}
         >
           <Button
             type="button"
@@ -636,6 +661,7 @@ function MapTab() {
           navigationGraphError={navigationGraphError}
           pendingNavigationFacility={pendingNavigationFacility}
           onPendingNavigationConsumed={clearPendingNavigationFacility}
+          suggestOpen={suggestOpen}
         />
       </div>
 
@@ -678,6 +704,7 @@ function MapView({
   navigationGraphError,
   pendingNavigationFacility,
   onPendingNavigationConsumed,
+  suggestOpen,
 }: {
   facilities: readonly Facility[];
   filtered: readonly MapItem[];
@@ -693,11 +720,15 @@ function MapView({
   navigationGraphError: string | null;
   pendingNavigationFacility: Facility | null;
   onPendingNavigationConsumed: () => void;
+  suggestOpen: boolean;
 }) {
   const {
     selectedCategories,
     debouncedQuery,
     defaultTransportMode,
+    facilitySheetOpen,
+    setFacilitySheetOpen,
+    locationPromptOpen,
   } = useApp();
   const hasResults = filtered.length > 0;
   const hasActiveFilters = selectedCategories.length > 0 || debouncedQuery.trim().length > 0;
@@ -1355,7 +1386,7 @@ function MapView({
 
   return (
     <div className="relative h-full w-full">
-      <div className="relative h-full w-full overflow-hidden">
+      <div className="relative h-full w-full overflow-hidden" data-campus-viewport>
         <MapContainerClient className="h-full w-full">
           <MapSelectionLayer
             items={filtered}
@@ -1404,11 +1435,23 @@ function MapView({
           <div
             data-map-popup-obstacle="bottom"
             data-map-location-obstacle="true"
-            className="pointer-events-none absolute left-[12px] bottom-[calc(5rem+112px+env(safe-area-inset-bottom))] h-11 w-11 min-[769px]:bottom-[80px]"
-          >
-            {!navigationOwnsViewport && <ViscaPlayControl facilities={facilities} />}
-          </div>
-          
+            className="pointer-events-none absolute left-[var(--campus-stack-left,calc(12px+env(safe-area-inset-left,0px)))] bottom-[var(--campus-stack-bottom)] h-48 w-11"
+          />
+          <Campus3dControl
+            facilities={filtered}
+            selectedFacility={selectedBoardingHouse ?? selectedFacility}
+            onSelectFacility={(facilityId) => {
+              runtime.dispatch({ type: "selection/set", itemId: facilityId });
+              onSelect(facilityId);
+              if (filtered.find(item => item.id === facilityId)?.kind !== "boarding_house") {
+                setFacilitySheetOpen(true);
+              }
+            }}
+            geo={geo}
+            disabled={navigationOwnsViewport || isLoading || Boolean(error)}
+            hasOpenAppModal={facilitySheetOpen || locationPromptOpen || routeReportOpen || suggestOpen}
+          />
+
           {hasHydrated && graphData.nodes.length > 0 && graphData.edges.length > 0 && (
           <NavigationLayer
               startPoint={navStart} 
@@ -1438,11 +1481,28 @@ function MapView({
           )}
         </MapContainerClient>
 
+        {selectedBoardingHouse && filtered.some(item => item.id === selectedBoardingHouse.id) && (
+          <div data-campus-boarding className="absolute bottom-[calc(var(--student-mobile-nav-height,4.5625rem)+5rem+env(safe-area-inset-bottom))] left-1/2 z-[1000] -translate-x-1/2 rounded-2xl border bg-background shadow-xl md:bottom-24">
+            <MapMarkerPopupShell
+              label={selectedBoardingHouse.name}
+              onClose={() => {
+                runtime.dispatch({ type: "selection/cleared" });
+                onClearSelection();
+              }}
+            >
+              <BoardingHouseMapPopupCard
+                listing={selectedBoardingHouse.summary}
+                onDirections={() => beginNavigationToItem(selectedBoardingHouse)}
+              />
+            </MapMarkerPopupShell>
+          </div>
+        )}
+
         {hasHydrated && routeFacingEnd && (
           <div
             data-map-status-hud
             data-map-popup-obstacle="top"
-            className="pointer-events-none absolute top-20 left-1/2 z-[1000] flex -translate-x-1/2 flex-col items-center gap-2"
+            className="pointer-events-none absolute left-1/2 z-[1000] flex -translate-x-1/2 flex-col items-center gap-2"
           >
             {navigationControls.statusText && (
               <div
@@ -1660,6 +1720,7 @@ function MapView({
 
         {!hasResults && !error && !isLoading && hasActiveFilters && (
           <div
+            data-campus-no-results
             data-map-popup-obstacle="bottom"
             className="pointer-events-none absolute bottom-[calc(6.5rem+env(safe-area-inset-bottom))] left-1/2 z-10 -translate-x-1/2 rounded-full bg-background/90 px-4 py-2 shadow-lg ring-1 ring-black/5 backdrop-blur md:bottom-12"
           >

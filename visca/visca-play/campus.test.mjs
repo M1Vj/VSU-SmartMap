@@ -39,6 +39,34 @@ test('a selected pin opens its matching facade only with local, unambiguous evid
   assert.equal(pinView(lat+.005,lng,lib.name,'LIB'),undefined);
   assert.equal(pinView(10.747159,124.793292,'Blue Hall · DPBG-LH'),undefined);
 });
+test('published pins resolve the right tour stop without guessing between similar buildings',()=>{
+  for(const [x,z,name,code,id] of [
+    [303,57.5,'VSU Library',null,'b-1052839759'],
+    [254.4,4.2,'Computer Science','DCST','b-191786985'],
+    [194.1,-202.6,'Department of Pest Management','DPM','b-191786993'],
+    [119,-230.6,'Horticulture','DOH','b-191786989'],
+    [232.2,-89,'VSU Gazebo','GAZEBO','gazebo'],
+    [462.8,197.2,'VSU Upper Basketball Court','BASKETBALL COURT','basketball'],
+    [490.6,233.8,'VSU Upper Volleyball Court','VOLLEYBALL COURT','volleyball'],
+    [508.8,263.2,'Sepak Takraw Court (Pickle Ball Court)','SEPAK TAKRAW','sepak']
+  ]){
+    const {lat,lng}=toMap({x,z});
+    assert.equal(pinView(lat,lng,name,code)?.id,id);
+    assert.equal(pinView(lat,lng,name,'WRONG'),undefined);
+    assert.equal(pinView(lat+.01,lng,name,code),undefined);
+  }
+  assert.ok(directory.find(b=>b.id==='b-1055662251').unmatched);
+});
+test('the Carabao Center gateway can be walked through, its walls and leaves cannot',()=>{
+  const length=Math.hypot(10.5,23.1);
+  const stand=(s,t)=>canStand(573.65+(-10.5*s+23.1*t)/length,309.85+(-23.1*s-10.5*t)/length);
+  for(let depth=1;depth<=16;depth+=.25)assert.ok(stand(0,depth));
+  for(const sign of [-1,1]){
+    assert.equal(stand(sign*6,10.5),false);
+    assert.equal(stand(sign*9.6,8),false);
+    assert.equal(stand(sign*2.55,9.32),false);
+  }
+});
 test('the blue hall keeps its own geometry and is separate from the department pin',()=>{
   const hall=directory.find(b=>b.name.includes('DPBG-LH'));
   assert.equal(hall.id,'b-1058619376');

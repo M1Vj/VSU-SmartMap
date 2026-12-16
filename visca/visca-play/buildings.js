@@ -11,6 +11,14 @@ import { seaFront,marketStallRow } from './coastal.js';
 import { coveredWalk, openShelter, screenhouse } from './site-details.js';
 
 import { rootcrops } from './rootcrops.js';
+import { computerScience } from './computer-science.js';
+import { horticulture } from './horticulture.js';
+import { kinetics } from './kinetics.js';
+import { gazebo } from './gazebo.js';
+import { agronomy } from './agronomy.js';
+import { animalScience } from './animal-science.js';
+import { pestManagement } from './pest-management.js';
+import { parkingRoof } from './isrds-parking.js';
 import { cottages } from './cottages.js';
 import { workshops } from './workshops.js';
 import { campusFacades } from './campus-facades.js';
@@ -21,6 +29,8 @@ import {fastWalk,fastLevel} from './walk-sites.js';
 import { lowerCampus } from './lower-campus.js';
 import { studentBuildings } from './student-buildings.js';
 import { district } from './district.js';
+import { isrds } from './isrds.js';
+import { carabaoCenter } from './carabao-center.js';
 const trim = 0xfff5d9;
 const residences=new Map(housing);
 
@@ -242,7 +252,10 @@ function airyStructure(block,b,ground){
   openShelter(kit,width,depth,kind);
 }
 
-const specialists={learning,flagships,heritage,rootcrops,cottages,workshops,campusFacades};
+const specialists={
+  isrds,parkingRoof,carabaoCenter,computerScience,horticulture,kinetics,gazebo,agronomy,pestManagement,
+  animalScience,learning,flagships,heritage,rootcrops,cottages,workshops,campusFacades
+};
 export function buildBuildings(scene, ground, inspect) {
   const blocks = new Map();
   const group = new THREE.Group();
@@ -258,7 +271,7 @@ export function buildBuildings(scene, ground, inspect) {
     const block = blocks.get(key);
     const first=block.positions.length;
     const record=renderer=>inspect?.(building,renderer,block.positions,first);
-    if(shelters[building.id]||screens.has(building.id)||building.name?.includes('Market Food Stalls')){
+    if((shelters[building.id] && shelters[building.id]!=='gazebo')||screens.has(building.id)||building.name?.includes('Market Food Stalls')){
       airyStructure(block,building,ground);
       record(shelters[building.id]??(screens.has(building.id)?'screenhouse':'market stalls'));
       continue;

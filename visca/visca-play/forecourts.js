@@ -121,31 +121,37 @@ function court(scene, material, ground, id, entry) {
 }
 
 function library(site) {
-  const { half, local, edge, pave, ginger, drain, at, face, skirt } = site;
-  const road = VSU_ROADS.find(r => r.id === 'r-191787056');
-  const lane = edge(road, 12, -road.width / 2);
-  const [, fork] = local(campusRoutes.find(r => r.id === 'sm-860-0').pts[1]);
-  // Flare towards the piers, with a wider left corner for the library stamp.
-  const row = (d, w, left = w) => [[-left, d, .052], [w, d, .052]];
-  const w = 1.85;
-  pave([row(.012, half, half + 1.18), row(1.65, 5.4, 5.8), row(3.5, 4.45),
-    row(5.3, 3.05), row(fork - 1.65, 2.25), row(fork, w), row(11, w),
-    row(13.3, w), row(15.6, w), [[-w, lane(-w), .031], [w, lane(w), .031]]], 4);
+  const { half, local, pave, ginger, drain, at, face, skirt } = site;
+  const seWalk = campusRoutes.find(r => r.id === 'sm-394-0');
+  const [, pathMid] = local(seWalk.pts[0]);
+  // Align with learning.js / library-plan.js SE entrance bay on edge 3:
+  // uCenter = 14.4 m from v4 (width 10.4 m, stairs down to d = 1.40 m),
+  // bridging cleanly across sm-394-0 / sm-403-0 onto a tapered SE lawn landing.
+  const cx = 14.4 - half, entryHalf = 5.2;
+  const row = (d, w, h = .052) => [[cx - w, d, h], [cx + w, d, h]];
+  pave([
+    row(1.38, entryHalf),
+    row(pathMid, entryHalf),
+    row(4.75, 4.95),
+    row(6.95, 4.2),
+    row(9.2, 3.6, .034),
+  ], 4);
   for (const sign of [-1, 1]) {
-    drain(sign * 2.29, 15.6);
-    // Leave the diagonal from the shuttle to the stamp open on the left.
-    for (let i = sign < 0 ? 2 : 0; i < 6; i++) {
-      ginger(sign * (6.52 - .38 * i), 2.1 + .47 * i, .76 + .14 * sin(i * 3.8), i);
-    }
-    for (let i = 0; i < 6; i++) {
-      const d = 10.63 + i * .65;
-      const a = at(sign * 2.06, d, .13), b = at(sign * 2.22, d, .13);
-      const c = at(sign * 2.06, d + .65, .13), e = at(sign * 2.22, d + .65, .13);
+    // Place drains, low edging curbs and ginger accents strictly off the SE walkway
+    // and inside the flanking libraryGarden palms/shrubs, keeping the arrival axis open.
+    drain(cx + sign * 4.25, 8.95);
+    for (let i = 0; i < 5; i++) {
+      const d0 = 5.35 + i * .66, d1 = d0 + .66;
+      const s0 = 4.78 - i * .2, s1 = s0 - .2;
+      const a = at(cx + sign * s0, d0, .13), b = at(cx + sign * (s0 + .16), d0, .13);
+      const c = at(cx + sign * s1, d1, .13), e = at(cx + sign * (s1 + .16), d1, .13);
       face(i % 2 ? 0xc0b08f : 0xc8b99a, a, b, e, c);
       skirt(a, c); skirt(b, e);
       if (!i) skirt(a, b);
-      if (i === 5) skirt(c, e);
-      ginger(sign * (2.65 + .13 * sin(i)), 11 + i * .65, .66 + .1 * cos(i * 2), i + 4);
+      if (i === 4) skirt(c, e);
+    }
+    for (let i = 0; i < 3; i++) {
+      ginger(cx + sign * (4.95 - i * .15), 7.35 + i * .62, .62 + .08 * cos(i * 2), i + (sign < 0 ? 2 : 0));
     }
   }
   site.finish('Library forecourt');
@@ -233,7 +239,7 @@ function gym(site) {
 
 export function buildForecourts(scene, ground) {
   const material = new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide });
-  library(court(scene, material, ground, 'b-1052839759', 6));
+  library(court(scene, material, ground, 'b-1052839759', 3));
   aric(court(scene, material, ground, 'b-1058619381', 4), ground);
   gym(court(scene, material, ground, 'b-191787031', 0));
   return { update(dt, time, x, z) {} }; // Static meshes use Three's frustum culling.

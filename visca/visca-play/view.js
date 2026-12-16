@@ -1,6 +1,9 @@
 import * as T from 'three';
 import {circuitArches} from './arches.js';
 import {buildForecourts} from './forecourts.js';
+import {buildUpperCourts} from './upper-courts.js';
+import {buildStreetlights} from './streetlights.js';
+import {buildAnimalGate} from './animal-gate.js';
 import {buildStudents} from './students.js';
 import {buildCanopies} from './canopies.js';
 import {buildWorld,ground} from './world.js';
@@ -11,8 +14,13 @@ import {closeCrests,blueHallId} from './campus.js';
 import {canStand} from './motion.js';
 import {createAvatar} from './avatar.js';
 import {walkingLevel} from './walk-sites.js';
-const floorAt=(x,z)=>walkingLevel(ground,x,z);
+export const floorAt=(x,z)=>walkingLevel(ground,x,z);
 const eyeTargets={
+  'b-1059336711':2,
+  'b-191786984':3.2,
+  'b-191786993':3.1,
+  'b-191787002':3.7,'b-191786989':2.1,
+  'b-191787000':.55,'b-191787017':2.25,
   'b-191786969':14.6,'b-360442703':2.9,
   'b-191787022':1.98,'b-191787037':2.28,'b-360442704':6.65,
   'b-191787026':3.45,'b-191787024':9.6,'b-191786986':6.9,'b-191787029':5.2,'ussc':3.5,
@@ -22,23 +30,7 @@ const eyeTargets={
 };
 import {bells,stops,distance} from './activities.js';
 
-export function makeView(canvas,signal){
-  const renderer=new T.WebGLRenderer({canvas,antialias:true,alpha:false,powerPreference:'high-performance'});
-  const release=()=>{renderer.dispose();renderer.forceContextLoss()};
-  signal.addEventListener('abort',release,{once:true});
-  const scene=new T.Scene(),camera=new T.PerspectiveCamera(52,1,.1,76000);
-  const sun=new T.DirectionalLight(0xffefd6,2.45);
-  const hemi=new T.HemisphereLight(0xf2faff,0xffead2,1.78);
-  scene.add(hemi,sun,sun.target);
-  renderer.shadowMap.enabled=true;
-  renderer.shadowMap.type=T.PCFSoftShadowMap;
-  renderer.shadowMap.autoUpdate=false;
-  const sc=sun.shadow.camera;
-  Object.assign(sc,{left:-46,right:46,top:46,bottom:-46,near:1,far:200});
-  sc.updateProjectionMatrix();
-  sun.shadow.mapSize.set(1536,1536);
-  sun.shadow.normalBias=.045;sun.shadow.bias=-.00028;sun.castShadow=true;
-  scene.fog=new T.FogExp2(0x8ebcae,.00164);
+export function createSky(){
   const sky=new T.Mesh(new T.SphereGeometry(2800,32,24),new T.ShaderMaterial({
     side:T.BackSide,depthWrite:false,
     vertexShader:'varying vec3 v;void main(){v=position;gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.);gl_Position.z=gl_Position.w;}',
@@ -85,13 +77,87 @@ void main(){
     }`
   }));
   sky.renderOrder=1000;
-  scene.add(sky);
-  const o=new T.Object3D();
+  return sky;
+}
+
+export function buildCampusWorld(scene,{includeStudents=true}={}){
   const world=buildWorld(scene),scenery=buildScenery(scene,ground),places=buildPlaces(scene,ground);
   buildTerraces(scene,ground);
   buildForecourts(scene,ground);
-  const students=buildStudents(scene,ground),trees=buildCanopies(scene,ground);
+  buildUpperCourts(scene,ground);
+  buildAnimalGate(scene,ground);
+  buildStreetlights(scene,ground);
+  const students=includeStudents?buildStudents(scene,ground):null;
+  const trees=buildCanopies(scene,ground);
   const cells=scenery.group.children.filter(m=>m.isInstancedMesh&&m.boundingSphere);
+  return {world,scenery,places,students,trees,cells};
+}
+
+export function createActorFactory(scene){
+  const disk=new T.CircleGeometry(1,24);
+  disk.rotateX(-Math.PI/2);
+  const shade=new T.MeshBasicMaterial({transparent:true,opacity:.28,color:0x183d3a,depthWrite:false});
+  function actor(look){
+    const a=createAvatar(look),shadow=new T.Mesh(disk,shade);
+    // The sun map is cached by terrain tile. Moving characters use a live contact shadow.
+    a.root.traverse(m=>{m.castShadow=false});
+    scene.add(a.root,shadow);
+    return {root:a.root,shadow,visible(value){a.root.visible=shadow.visible=value},draw(p,dt,time,wave){
+      const y=floorAt(p.x,p.z)+.06;
+      a.root.position.set(p.x,y+p.air,p.z);
+      const diff=p.yaw-a.root.rotation.y;
+      a.root.rotation.y+=Math.atan2(Math.sin(diff),Math.cos(diff))*(1-Math.exp(-dt*18));
+      a.animate({time,dt,speed:p.speed,air:p.air>.05,wave});
+      shadow.position.set(p.x,y+.015,p.z);shadow.scale.setScalar(.65-.12*p.air);
+      shadow.rotation.z=Math.atan2(floorAt(p.x+.5,p.z)-floorAt(p.x-.5,p.z),1);
+      shadow.rotation.x=-Math.atan2(floorAt(p.x,p.z+.5)-floorAt(p.x,p.z-.5),1);
+    },snap(yaw){a.root.rotation.y=yaw},remove(){scene.remove(a.root,shadow);a.dispose()}};
+  }
+  function disposeShared(){disk.dispose();shade.dispose()}
+  return {actor,disposeShared};
+}
+
+export function disposeWorld(scene,{students,trees,scenery,sun}={}){
+  students?.dispose();trees?.dispose();scenery?.dispose();
+  const geometries=new Set(),materials=new Set(),textures=new Set();
+  const disposeMaterial=mat=>{
+    if(!mat||materials.has(mat))return;
+    materials.add(mat);
+    for(const val of Object.values(mat)){
+      if(val&&val.isTexture&&!textures.has(val)){textures.add(val);val.dispose()}
+    }
+    mat.dispose();
+  };
+  scene.traverse(m=>{
+    if(m.geometry&&!geometries.has(m.geometry)){geometries.add(m.geometry);m.geometry.dispose()}
+    if(Array.isArray(m.material))m.material.forEach(disposeMaterial);
+    else disposeMaterial(m.material);
+    if(m.isInstancedMesh)m.dispose();
+  });
+  sun?.shadow?.dispose();
+}
+
+export function makeView(canvas,signal){
+  const renderer=new T.WebGLRenderer({canvas,antialias:true,alpha:false,powerPreference:'high-performance'});
+  const release=()=>{renderer.dispose();renderer.forceContextLoss()};
+  signal.addEventListener('abort',release,{once:true});
+  const scene=new T.Scene(),camera=new T.PerspectiveCamera(52,1,.1,76000);
+  const sun=new T.DirectionalLight(0xffefd6,2.45);
+  const hemi=new T.HemisphereLight(0xf2faff,0xffead2,1.78);
+  scene.add(hemi,sun,sun.target);
+  renderer.shadowMap.enabled=true;
+  renderer.shadowMap.type=T.PCFSoftShadowMap;
+  renderer.shadowMap.autoUpdate=false;
+  const sc=sun.shadow.camera;
+  Object.assign(sc,{left:-46,right:46,top:46,bottom:-46,near:1,far:200});
+  sc.updateProjectionMatrix();
+  sun.shadow.mapSize.set(1536,1536);
+  sun.shadow.normalBias=.045;sun.shadow.bias=-.00028;sun.castShadow=true;
+  scene.fog=new T.FogExp2(0x8ebcae,.00164);
+  const sky=createSky();
+  scene.add(sky);
+  const o=new T.Object3D();
+  const {world,scenery,places,students,trees,cells}=buildCampusWorld(scene,{includeStudents:true});
   function updateCells(x,z){
     for(const cell of cells){
       const {center,radius}=cell.boundingSphere;
@@ -107,25 +173,7 @@ void main(){
     renderer.setSize(width,height,false);
   }
   resize();window.addEventListener('resize',resize,{signal});
-  const disk=new T.CircleGeometry(1,24);
-  disk.rotateX(-Math.PI/2);
-  const shade=new T.MeshBasicMaterial({transparent:true,opacity:.28,color:0x183d3a,depthWrite:false});
-  function actor(look){
-    const a=createAvatar(look),shadow=new T.Mesh(disk,shade);
-    // The sun map is cached by terrain tile. Moving characters use a live contact shadow.
-    a.root.traverse(m=>{m.castShadow=false});
-    scene.add(a.root,shadow);
-    return {visible(value){a.root.visible=shadow.visible=value},draw(p,dt,time,wave){
-      const y=floorAt(p.x,p.z)+.06;
-      a.root.position.set(p.x,y+p.air,p.z);
-      const diff=p.yaw-a.root.rotation.y;
-      a.root.rotation.y+=Math.atan2(Math.sin(diff),Math.cos(diff))*(1-Math.exp(-dt*18));
-      a.animate({time,dt,speed:p.speed,air:p.air>.05,wave});
-      shadow.position.set(p.x,y+.015,p.z);shadow.scale.setScalar(.65-.12*p.air);
-      shadow.rotation.z=Math.atan2(floorAt(p.x+.5,p.z)-floorAt(p.x-.5,p.z),1);
-      shadow.rotation.x=-Math.atan2(floorAt(p.x,p.z+.5)-floorAt(p.x,p.z-.5),1);
-    },snap(yaw){a.root.rotation.y=yaw},remove(){scene.remove(a.root,shadow);a.dispose()}};
-  }
+  const {actor,disposeShared}=createActorFactory(scene);
   const star=new T.Shape();
   for(let i=0;i<10;i++){
     const r=i%2?.215:.41,t=i*Math.PI/5;
@@ -172,7 +220,8 @@ void main(){
       const lead=arrival*(1-portrait);
       camera.lookAt(p.x+fx*2.8+fz*lead*.42,y+2.15+lift+lead*.66,p.z+fz*2.8-fx*lead*.42);
     }
-    const fov=lens?.id==='b-360082455'?82:lens?.id==='b-1052839759'?Math.min(102,2*Math.atan(.504/camera.aspect)*180/Math.PI):lens?.id===blueHallId?(camera.aspect<.8?95:68):lens?Math.min(103,Math.max(39,2*Math.atan(.725/camera.aspect)*180/Math.PI)):(camera.aspect<.8?66:52);
+    const libraryDoors=lens?.id==='b-1052839759' && p.x===323.9 && p.z===97.1;
+    const fov=lens?.id==='b-360082455'?82:lens?.id==='b-1052839759'?Math.min(102,2*Math.atan((libraryDoors ? .504 : .63)/camera.aspect)*180/Math.PI):lens?.id===blueHallId?(camera.aspect<.8?95:68):lens?Math.min(103,Math.max(39,2*Math.atan(.725/camera.aspect)*180/Math.PI)):(camera.aspect<.8?66:52);
     const crest=lens?.telephoto&&closeCrests[lens.id];
     const ridgeFov=crest?2*Math.atan(Math.tan(12*Math.PI/180)/1.6)*180/Math.PI:lens?.telephoto?19:32.1;
     const fit=lens?.id==='ridge-beach'&&!crest;
@@ -203,12 +252,11 @@ void main(){
     }else if(lens){
       const lift=lens.id===blueHallId||lens.id==='b-1058619377'?0:lens.id==='upper-main'?.9:lens.height*.26+(lens.code==='GYM'?2:0);
       camera.position.y+=lift;
-      const doors=lens.id==='b-1052839759'&&p.x===280&&p.z===89;
-      if(lens.id==='b-1052839759'&&!doors)camera.position.y=ground(x,z)+1.67;
-      if(doors){
+      if(lens.id==='b-1052839759'&&!libraryDoors)camera.position.y=ground(x,z)+1.67;
+      if(libraryDoors){
         camera.position.y=ground(x,z)+1.67;
         camera.lookAt(p.x+fx*18,y+3.65-pitch*18,p.z+fz*18);
-      }else if(lens.id==='b-1052839759')camera.lookAt(p.x+fx*30,y+6.35-pitch*30,p.z+fz*30);
+      }else if(lens.id==='b-1052839759')camera.lookAt(p.x+fx*48,y+10.5-pitch*48,p.z+fz*48);
       else if(lens.id===blueHallId||lens.id==='b-1058619377')camera.lookAt(p.x+fx*2.4,y+1.48-pitch*4,p.z+fz*2.4);
       else camera.lookAt(p.x+fx*28,y+lift+2.35+Math.tan((lens.id==='upper-main'?.104:.04)-pitch)*30,p.z+fz*28);
     }
@@ -241,14 +289,8 @@ void main(){
     return Math.abs(v.x)<1&&Math.abs(v.y)<1&&v.z<1&&v.z>0?[(v.x+1)*innerWidth/2,(1-v.y)*innerHeight/2]:null;
   }
   function dispose(){
-    students.dispose();trees.dispose();scenery.dispose();
-    scene.traverse(m=>{
-      m.geometry?.dispose();
-      m.material?.map?.dispose();
-      m.material?.dispose();
-      if(m.isInstancedMesh)m.dispose();
-    });
-    sun.shadow.dispose();
+    disposeWorld(scene,{students,trees,scenery,sun});
+    disposeShared();
     release();
   }
   signal.removeEventListener('abort',release);

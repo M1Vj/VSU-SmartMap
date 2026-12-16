@@ -1,0 +1,408 @@
+:host {
+  display: block;
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  contain: layout style;
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  color: var(--vm-ink);
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-tap-highlight-color: transparent;
+
+  --vm-surface: rgba(247, 249, 244, 0.94);
+  --vm-surface-hover: rgba(235, 242, 232, 0.98);
+  --vm-border: rgba(21, 58, 39, 0.16);
+  --vm-divider: rgba(21, 58, 39, 0.12);
+  --vm-ink: #0f2417;
+  --vm-muted: #3d5645;
+  --vm-emerald: #216b43;
+  --vm-emerald-hover: #1a5836;
+  --vm-emerald-ink: #ffffff;
+  --vm-emerald-soft: rgba(33, 107, 67, 0.12);
+  --vm-ring: #2f7f53;
+  --vm-shadow: 0 4px 16px rgba(10, 28, 18, 0.16), 0 1px 3px rgba(10, 28, 18, 0.1);
+  --vm-label-bg: rgba(247, 249, 244, 0.92);
+  --vm-label-border: rgba(21, 58, 39, 0.22);
+  --vm-safe-bottom: calc(14px + env(safe-area-inset-bottom, 0px));
+  --vm-safe-right: calc(12px + env(safe-area-inset-right, 0px));
+  --vm-safe-left: calc(12px + env(safe-area-inset-left, 0px));
+}
+
+@media (prefers-color-scheme: dark) {
+  :host(:not([data-theme="light"])) {
+    --vm-surface: rgba(20, 31, 24, 0.93);
+    --vm-surface-hover: rgba(31, 47, 37, 0.97);
+    --vm-border: rgba(180, 214, 192, 0.22);
+    --vm-divider: rgba(180, 214, 192, 0.14);
+    --vm-ink: #f0f5f1;
+    --vm-muted: #a6baa9;
+    --vm-emerald: #34b672;
+    --vm-emerald-hover: #44c883;
+    --vm-emerald-ink: #091a10;
+    --vm-emerald-soft: rgba(52, 182, 114, 0.2);
+    --vm-ring: #40c980;
+    --vm-shadow: 0 6px 20px rgba(0, 0, 0, 0.48), 0 1px 4px rgba(0, 0, 0, 0.32);
+    --vm-label-bg: rgba(18, 28, 21, 0.92);
+    --vm-label-border: rgba(180, 214, 192, 0.28);
+  }
+}
+
+:host(.dark),
+:host([data-theme="dark"]),
+:host-context(.dark) {
+  --vm-surface: rgba(20, 31, 24, 0.93);
+  --vm-surface-hover: rgba(31, 47, 37, 0.97);
+  --vm-border: rgba(180, 214, 192, 0.22);
+  --vm-divider: rgba(180, 214, 192, 0.14);
+  --vm-ink: #f0f5f1;
+  --vm-muted: #a6baa9;
+  --vm-emerald: #34b672;
+  --vm-emerald-hover: #44c883;
+  --vm-emerald-ink: #091a10;
+  --vm-emerald-soft: rgba(52, 182, 114, 0.2);
+  --vm-ring: #40c980;
+  --vm-shadow: 0 6px 20px rgba(0, 0, 0, 0.48), 0 1px 4px rgba(0, 0, 0, 0.32);
+  --vm-label-bg: rgba(18, 28, 21, 0.92);
+  --vm-label-border: rgba(180, 214, 192, 0.28);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+.vm-root {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+}
+
+.vm-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  touch-action: none;
+  outline: none;
+  cursor: grab;
+}
+
+.vm-canvas:active {
+  cursor: grabbing;
+}
+
+.vm-labels {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  touch-action: none;
+  overflow: hidden;
+  z-index: 2;
+}
+
+/* A screen-space fix remains legible above roofs and canopies at every zoom. */
+.vm-location {
+  position: absolute;
+  top: -8px;
+  left: -8px;
+  width: 16px;
+  height: 16px;
+  border: 2px solid white;
+  border-radius: 50%;
+  background: #1677ef;
+  box-shadow: 0 0 0 5px #227fff35, 0 1px 4px #002e6680;
+  pointer-events: none;
+  z-index: 3;
+}
+
+/* Controls stay strictly near bottom to clear SmartMap's external top search/header */
+.vm-controls {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 4;
+}
+
+.vm-rail {
+  position: absolute;
+  left: var(--campus-stack-left, var(--vm-safe-left));
+  bottom: var(--campus-stack-bottom, var(--vm-safe-bottom));
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  pointer-events: none;
+}
+
+.vm-dock {
+  position: absolute;
+  left: 50%;
+  transform: translateX(-50%);
+  width: max-content;
+  bottom: var(--vm-safe-bottom);
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 6px;
+  max-width: calc(100% - var(--vm-safe-left) - var(--vm-safe-right));
+  pointer-events: none;
+}
+
+.vm-group,
+.vm-btn {
+  pointer-events: auto;
+  background: var(--vm-surface);
+  color: var(--vm-ink);
+  border: 1px solid var(--vm-border);
+  box-shadow: var(--vm-shadow);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+}
+
+.vm-group {
+  display: flex;
+  flex-direction: column;
+  border-radius: 12px;
+  overflow: hidden;
+}
+
+.vm-group .vm-btn {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+.vm-group .vm-btn + .vm-btn {
+  border-top: 1px solid var(--vm-divider);
+}
+
+.vm-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-width: 38px;
+  min-height: 38px;
+  padding: 0 10px;
+  border-radius: 12px;
+  font: 600 13px/1 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease, transform 120ms ease;
+}
+
+.vm-btn.vm-icon-only {
+  width: 38px;
+  height: 38px;
+  padding: 0;
+}
+
+.vm-btn:hover {
+  background: var(--vm-surface-hover);
+}
+
+.vm-btn:active {
+  transform: scale(0.96);
+}
+
+.vm-btn[aria-pressed="true"],
+.vm-btn.is-active {
+  background: var(--vm-emerald);
+  color: var(--vm-emerald-ink);
+  border-color: var(--vm-emerald);
+}
+
+.vm-btn[aria-pressed="true"]:hover,
+.vm-btn.is-active:hover {
+  background: var(--vm-emerald-hover);
+}
+
+.vm-btn svg {
+  width: 18px;
+  height: 18px;
+  flex: none;
+  display: block;
+}
+
+.vm-rail > .vm-btn, .vm-rail .vm-group {
+  background: var(--campus-surface, var(--vm-surface));
+  box-shadow: var(--campus-shadow, var(--vm-shadow));
+  color: var(--campus-ink, var(--vm-ink));
+  border: none;
+}
+.vm-rail .vm-btn.vm-icon-only {
+  color: var(--campus-ink, var(--vm-ink));
+  width: 44px;
+  height: 44px;
+}
+.vm-rail > .vm-btn {
+  border-radius: 50%;
+}
+.vm-rail .vm-btn:hover { background: hsl(var(--accent, 145 20% 65%)); }
+.vm-rail .vm-btn[aria-pressed="true"] { color: #3686fa; }
+.vm-rail .vm-compass svg { width: 22px; height: 22px; }
+
+
+/* Keep the walk pad clear of the shared map controls. */
+.vm-walk-pad {
+  position: absolute;
+  right: var(--vm-safe-right);
+  bottom: var(--vm-safe-bottom);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  pointer-events: none;
+}
+
+.vm-joystick {
+  position: relative;
+  width: 96px;
+  height: 96px;
+  border-radius: 50%;
+  pointer-events: auto;
+  touch-action: none;
+  background: var(--vm-surface);
+  border: 1.5px solid var(--vm-border);
+  box-shadow: var(--vm-shadow);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  display: none;
+  place-items: center;
+  cursor: grab;
+}
+
+@media (pointer: coarse) {
+  .vm-joystick { display: grid; }
+}
+
+.vm-joystick:active {
+  cursor: grabbing;
+}
+
+.vm-joystick-ring {
+  position: absolute;
+  inset: 14px;
+  border-radius: 50%;
+  border: 1px dashed var(--vm-divider);
+  pointer-events: none;
+}
+
+.vm-joystick-knob {
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  background: var(--vm-emerald);
+  color: var(--vm-emerald-ink);
+  border: 2px solid var(--vm-surface);
+  box-shadow: 0 2px 8px rgba(10, 28, 18, 0.3);
+  display: grid;
+  place-items: center;
+  pointer-events: none;
+  will-change: transform;
+}
+
+.vm-joystick-knob svg {
+  width: 16px;
+  height: 16px;
+}
+
+.vm-walk-hint {
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: var(--vm-surface);
+  border: 1px solid var(--vm-border);
+  color: var(--vm-muted);
+  font: 600 11px/1.2 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  box-shadow: 0 2px 6px rgba(10, 28, 18, 0.12);
+}
+
+.vm-btn:focus-visible,
+.vm-label:focus-visible {
+  outline: 2.5px solid var(--vm-ring);
+  outline-offset: 2px;
+}
+
+@media (max-width: 768px), (pointer: coarse), (any-pointer: coarse) {
+
+  .vm-btn {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .vm-btn.vm-icon-only {
+    width: 44px;
+    height: 44px;
+  }
+
+
+
+
+  .vm-walk-hint {
+    display: none;
+  }
+}
+
+@media (max-width: 767px) {
+  :host { --vm-safe-bottom: var(--campus-stack-bottom, calc(var(--student-mobile-nav-height, 4.5625rem) + 23px + env(safe-area-inset-bottom, 0px))); }
+  /* Absolute markers keep the full projection area. Reserve this space only
+     for name placement, including the system bars and the Filters row. */
+  .vm-labels {
+    padding-top: max(132px, calc(var(--map-top-anchor, 46px) + 2.75rem + 18px));
+    padding-bottom: calc(var(--vm-safe-bottom) + 56px);
+  }
+  .vm-walk-pad { bottom: calc(var(--vm-safe-bottom) + 60px); }
+}
+
+@media (min-width: 768px) and (max-height: 500px) {
+  /* Wide phones use the desktop Submit button, 2rem above the safe area. */
+  :host { --vm-pad-bottom: calc(2rem + 56px + env(safe-area-inset-bottom, 0px)); }
+  .vm-walk-pad { bottom: var(--vm-pad-bottom); }
+  /* Name pills clear the cutouts, the full-height rail and the raised pad.
+     Label code reads these once per layout change. */
+  .vm-labels {
+    padding-left: calc(var(--campus-stack-left, var(--vm-safe-left)) + 52px);
+    padding-right: var(--vm-safe-right);
+    padding-bottom: var(--vm-pad-bottom);
+  }
+}
+
+@media (max-width: 767px), (max-height: 500px) {
+  /* Blurring a moving WebGL surface separately for each control is costly. */
+  .vm-group, .vm-btn, .vm-joystick {
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+}
+
+@media (max-width: 440px) {
+  .vm-dock {
+    gap: 5px;
+  }
+
+  .vm-btn-label {
+    font-size: 12px;
+  }
+
+
+}
+
+
+@media (prefers-reduced-motion: reduce) {
+  .vm-btn {
+    transition: none;
+  }
+}

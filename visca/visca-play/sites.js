@@ -1,6 +1,9 @@
 import {VSU_BUILDINGS,VSU_ROADS,VSU_GATES as pins} from '../campus-3d-command/vsu_campus_data.js';
 import {greenhouses,shelters,fields,woods,ponds} from './survey.js';
 import {collisionRings,addEntranceObstacles} from './walk-sites.js';
+import {FRAME, FENCE_RUNS, LOW_RAIL_RUNS, FLOOD_POLES} from './court-plan.js';
+import {STREETLIGHT_COLLIDERS} from './light-plan.js';
+import {smartMapEdges} from './smartmap-edges.js';
 
 export const screens=new Set(greenhouses.map(([id])=>id));
 const additions=greenhouses.filter(([,pts])=>pts).map(([id,pts])=>({
@@ -52,7 +55,6 @@ export function layout(b){
       const t=(i+.5)*Math.PI/4;
       posts.push([width*.47*Math.cos(t),depth*.47*Math.sin(t)]);
     }
-    seats.push([0,-depth*.36,width*.53]);
   }else if(kind){
     for(const s of [-1,1])for(const f of [-.39,0,.39])posts.push([width*f,s*(depth/2-.12)]);
     if(kind==='transport')for(const s of [-1,1])seats.push([s*width*.22,-depth*.41,width*.27]);
@@ -84,5 +86,27 @@ export function walkPosts(length,width,post){
 }
 walkPosts(arcade.length,arcade.width,(x,z)=>obstacle(arcade.at,x,z,.06,.06));
 addEntranceObstacles(obstacle);
+// The four slab seats flank the garden walk outside the gazebo.
+const [walkStart,walkEnd]=VSU_ROADS.find(r=>r.id==='r-360441029').pts.slice(2,4);
+const gardenPath=frame(...walkStart,walkEnd[1]-walkStart[1],walkStart[0]-walkEnd[0]);
+for(const side of [-1,1])for(const d of [5.2,8.55])obstacle(gardenPath,side*2.24,d,.24,1.075);
+// The rails share a local frame with the court surface. Separate runs
+// leave the pedestrian entrances open, including the links between courts.
+for(const [a,b,c,d] of [...FENCE_RUNS,...LOW_RAIL_RUNS]){
+  obstacle(FRAME.toXZ,(a+c)/2,(b+d)/2,Math.abs(c-a)/2+.045,Math.abs(d-b)/2+.045);
+}
+for(const {u,v} of FLOOD_POLES)obstacle(FRAME.toXZ,u,v,.29,.29);
+// Frontage perpendicular to the Animal Science driveway. Use the raw
+// centerline here because the clipped paths themselves depend on physics.
+const [,ax,az,bx,bz]=smartMapEdges[596];
+const fenceX=692.1;
+const fenceZ=az/10+(fenceX-ax/10)*(bz-az)/(bx-ax);
+const animalFence=frame(fenceX,fenceZ,az-bz,bx-ax);
+obstacle(animalFence,-4.08,0,1.93,.18);
+obstacle(animalFence,-5.85,-1.05,.16,1.05);
+obstacle(animalFence,7.915,0,5.765,.18);
+for(const s of [-1,1])obstacle(animalFence,s*2.36,-1,.18,1);
+// Corridor streetlight footings and EcoPark benches share footprints with light-plan.js.
+for(const {id,pts} of STREETLIGHT_COLLIDERS)walkObstacles.push({id,pts});
 export const solidFootprints=[...structures.filter(b=>!shelters[b.id]).flatMap(collisionRings),...walkObstacles,
   ...ponds.map(([id,pts])=>({id:'pond-'+id,pts}))];

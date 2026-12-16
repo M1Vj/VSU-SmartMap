@@ -1,7 +1,28 @@
 -- Only the authenticated Next.js endpoints mediate these records and objects.
 -- No public URL is minted, even after approval. Revocation takes effect on next read.
-insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
-values ('campus-photos', 'campus-photos', false, 786432, array['image/webp']);
+-- Refuse to repurpose a bucket owned under another name/id, while safely updating a
+-- pre-created campus-photos bucket to enforce private visibility and upload limits.
+do $$
+begin
+  if exists (
+    select 1 from storage.buckets
+    where (id = 'campus-photos' and name is not null and name <> 'campus-photos')
+       or (name = 'campus-photos' and id <> 'campus-photos')
+  ) then
+    raise exception 'Conflicting storage bucket for campus-photos'
+      using errcode = '23505';
+  end if;
+end
+$$;
+
+insert into storage.buckets as b (id, name, public, file_size_limit, allowed_mime_types)
+values ('campus-photos', 'campus-photos', false, 786432, array['image/webp'])
+on conflict (id) do update set
+  name = coalesce(b.name, excluded.name),
+  public = false,
+  file_size_limit = excluded.file_size_limit,
+  allowed_mime_types = excluded.allowed_mime_types
+where b.name is null or b.name = excluded.name;
 
 create policy campus_photo_private on storage.objects as restrictive
   for all to anon, authenticated

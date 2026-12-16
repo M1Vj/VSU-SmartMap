@@ -1,6 +1,7 @@
 // The survey rings describe roofs. These shared local frames register the
 // openings, collision cutouts and walking heights to the very same edges.
 import {VSU_BUILDINGS} from '../campus-3d-command/vsu_campus_data.js';
+import {PARKING_ID,parkingPostColliders} from './isrds-parking.js';
 
 export function entry(id,edge,offset=0,depth=0){
   const b=VSU_BUILDINGS.find(b=>b.id==='b-'+id);
@@ -75,8 +76,31 @@ export function tread(ground,sign,i){
   return stageLevel(ground)+(end-stageLevel(ground))*i/flight.count;
 }
 
+export function kineticsFloor(ground,x,z){
+  const t=Math.max(0,Math.min(1,(x-501.35)/33.9));
+  return ground(x,z)+.16-.04*t;
+}
+const agronomyEdge=entry(191786983,11);
+export const agronomyPath=entry(191786983,11,7.8-agronomyEdge.len/2);
+export function agronomyBase(ground){
+  const walk=ground(...agronomyPath.at(0,8.18));
+  return Math.max(walk+.88,...agronomyPath.b.pts.map(p=>ground(...p)-.22));
+}
 export function walkingLevel(ground,x,z){
   const y=ground(x,z);
+  if(Math.hypot(x-agronomyPath.x,z-agronomyPath.z)<8.4){
+    const [s,t]=agronomyPath.local(x,z);
+    if(Math.abs(s)<=1.35&&t>=0&&t<=8.18){
+      const deck=agronomyBase(ground)-.08,walk=ground(...agronomyPath.at(0,8.18))+.026;
+      return deck+(walk-deck)*Math.max(0,(t-1.65)/(8.18-1.65));
+    }
+  }
+  if(x>=501.35&&x<=535.25&&Math.abs(z-72.65)<2.85)return kineticsFloor(ground,x,z);
+  const gx=Math.abs(x-238.5),gz=Math.abs(z+86.9);
+  if(gx<4&&gz<4){
+    const radius=Math.max(gx,gz,(gx+gz)/Math.SQRT2)/Math.cos(Math.PI/8);
+    if(radius<3.92)return y+(radius<3.74?.175:.085);
+  }
   if(Math.hypot(x-hostel.x,z-hostel.z)<6){
     const [u,v]=hostel.local(x,z);
     if(Math.abs(u)<3.53&&v>=-3.3&&v<=0)return hostelFloor(ground);
@@ -163,11 +187,36 @@ recess(corner,3,2.89,4.6);
 // defines collision. It is not an independent structure across the lane.
 cuts.set('b-1061278403',null);
 export function collisionRings(b){
+  if(b.id===PARKING_ID)return parkingPostColliders(b.pts);
+  if(b.id==='b-191787002'){
+    // Cut the actual surveyed wings at the 5.7 m breezeway. Both exterior
+    // walls slope slightly in plan, so intersect them at each cut height.
+    const p=b.pts;
+    const at=(i,z)=>[p[i][0]+(z-p[i][1])*(p[i+1][0]-p[i][0])/(p[i+1][1]-p[i][1]),z];
+    return [{id:b.id+'-north',pts:[p[0],at(0,70),at(2,70),...p.slice(3)]},
+      {id:b.id+'-south',pts:[at(0,75.3),p[1],p[2],at(2,75.3)]}];
+  }
   if(!cuts.has(b.id))return [b];
   const pts=cuts.get(b.id);
   return pts?[{id:b.id,pts}]:[];
 }
 export function addEntranceObstacles(add){
+  for(const side of [-1,1])add(agronomyPath.at,side*1.47,4.83,.12,2.95);
+  const portal=entry(191787002,0);
+  for(const side of [-1,1]){
+    add(portal.at,side*2.66,-2.98,.14,.14);
+    add(portal.at,side*2.1,.85,.68,.06);
+    add(portal.at,side*1.22,1.48,.28,.65);
+  }
+  // PCC's raw survey ring winds clockwise. Reverse the long edge to match
+  // the rendered front, keeping the central drive open between both leaves.
+  const pcc=entry(191787017,2);
+  const gateAt=(s,t)=>pcc.at(-s,-t);
+  for(const side of [-1,1]){
+    add(gateAt,side*6.12,10.5,3.72,.18);
+    add(gateAt,side*9.6,8.9,.16,1.6);
+    add(gateAt,side*2.55,9.32,.19,1.14);
+  }
   for(const [e,x,z] of lowerTrees)add(e.at,x,z,.38,.38);
   add(sunflower.at,0,-2.84,.5,.19);
   add(waling.at,-1.39,0,1.65,.08);

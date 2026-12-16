@@ -27,6 +27,7 @@ const suggestionSchema = z.object({
   targetId: z.string().uuid().nullable(),
   payload: z.record(z.string(), z.unknown()),
   uploadId: z.string().uuid().optional(),
+  photoPermission: z.literal(true).optional(),
   turnstileToken: z.string().min(1).max(4096).optional(),
   turnstileIdempotencyKey: z.string().min(1).max(128).optional(),
 }).strict();
@@ -57,6 +58,11 @@ export async function createSuggestionAction(input: unknown) {
   if (!parsedPayload.success) {
     return { error: GENERIC_ERROR };
   }
+
+  // Both Upload photo and Suggest edit use this action. Permission belongs
+  // to the pending suggestion, outside the fields applied to the facility.
+  const replacesPhoto = parsed.data.type === "EDIT_FACILITY" && parsed.data.uploadId;
+  if (replacesPhoto && !parsed.data.photoPermission) return { error: GENERIC_ERROR };
 
   try {
     if (!parsed.data.uploadId) {
@@ -90,7 +96,9 @@ export async function createSuggestionAction(input: unknown) {
       p_upload_id: parsed.data.uploadId ?? null,
       p_type: parsed.data.type,
       p_target_id: parsed.data.targetId,
-      p_payload: parsedPayload.data,
+      p_payload: replacesPhoto
+        ? { ...parsedPayload.data, photoPermission: "campus-map-v1" }
+        : parsedPayload.data,
       p_public_storage_base_url: supabaseUrl,
     });
     if (error || !data) return { error: GENERIC_ERROR };

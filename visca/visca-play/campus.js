@@ -22,13 +22,14 @@ export function pinView(lat,lng,name,code){
   // three adjacent outlines, even after the tour adds descriptive suffixes.
   if(normalize(name)==='vsu hostel'&&normalize(code)!=='hostel')return;
   const matches=tour.filter(b=>!b.unmatched && Math.hypot(b.cx-x,b.cz-z)<85 &&
-    ((b.code&&normalize(b.code)===normalize(code))||normalize(b.name)===normalize(name)));
+    (normalize(code) ? [b.code,b.mapCode].some(c=>normalize(c)===normalize(code))
+      : [b.name,b.mapName].some(n=>normalize(n)===normalize(name))));
   return matches.length===1?matches[0]:undefined;
 }
 
 // Approach each landmark from a public-facing side. All values in local metres.
 const views = new Map([
-  ['b-1052839759',[259,77,292,81]],
+  ['b-1052839759',[332.0,104.5,317.6,85.2]],
   ['b-191787027',[448.845,-274.784,503,-299]],
   ['b-191787031',[587,165,525,130]],
   ['b-1058619381',[105,-366,116,-407]],
@@ -43,6 +44,15 @@ const views = new Map([
 // Preserve the featured tour order while adding street-level viewpoints.
 const featured = new Set(views.keys());
 for (const [id, view] of Object.entries({
+  '191787000':[224.91,-66.76,231.71,-51.17],
+  '191786984':[713.5,227.1,739.8,227.5],
+  '1059336711':[229,-68.2,234.85,-62.1],
+  '191787017':[593.57,298.19,573.73,310.03],
+  '191786985':[283.8,16.8,271.1,3],
+  '191786989':[89.1,-202.8,101.43,-210.76],
+  '191787002':[474.5,73.6,501.35,72.7],
+  '191786983':[170.09,-132.38,165.8,-141.71],
+  '191786993':[188.82,-183.02,202.58,-196.1],
   '1169244756':[453.73,-272.8,438.45,-256.99], '359958509':[-352.9,197.7,-369.25,193.5],
   '1056645279':[551.7,-339.84,562.5,-346.3], '191786971':[-313.08,323.49,-297.3,337],
   '360440989':[-45.4,315.3,-34.17,307.48], '1061278403':[134.86,-313.85,133.13,-320.6],
@@ -71,12 +81,26 @@ views.set('b-191787022',[-229.63,249.47,-237,252.85]);
 views.set('b-191787037',[-244.71,235.75,-253.67,239.11]);
 views.set('b-360442704',[-269.76,440.93,-250.78,438.94]);
 export const alternateViews={
+  'b-191787000':{label:'Entrance doors',back:'Courtyard',x:227.81,z:-58.04,tx:231.75,tz:-51.13},
+  'b-191786984':{label:'Animal Science gate',back:'Department',x:680.2,z:235.6,tx:692.2,tz:240.8},
+  'b-191787031':{label:'West gallery',back:'Athletic Oval',x:472,z:130,tx:496,tz:130},
   'b-191787026':{label:'Nursing wing',back:'Student Center',x:535.5,z:-162.87,tx:521.8,tz:-169.8},
   'b-191787029':{label:'Opposite side',back:'South path',x:416,z:-14,tx:391.9,tz:2.6},
   'b-1169244756':{label:'Street side',back:'Stage',x:411.4,z:-239.8,tx:429,tz:-251},
   'b-359958509':{label:'Sea side',back:'Lobby',x:-386.56,z:216.09,tx:-388.03,tz:205.01}
 };
-export const directory=VSU_BUILDINGS.map(b=>b.id===blueHallId?
+// Keep legacy tour identifiers while matching the current SmartMap facility records.
+const pinLabels={
+  'b-1059336711':{name:'ISRDS parking shelter',unmatched:true},
+  'b-1052839759':{mapName:'VSU Library'},
+  'b-191786985':{mapCode:'DCST'},
+  'b-191786989':{mapCode:'DOH'},
+  'b-191786983':{mapCode:'DASS'},
+  'b-191786984':{mapCode:'DAS'},
+  'b-191786993':{mapCode:'DPM'},
+  'b-1055662251':{name:'Pest Management · Secondary outline',unmatched:true}
+};
+export const directory=VSU_BUILDINGS.map(b=>pinLabels[b.id]?{...b,...pinLabels[b.id]}:b.id===blueHallId?
   {...b,name:'Blue Hall · DPBG-LH',category:'academic',unmatched:true}:
   // SmartMap's PAVILION seed describes a food court, while the outline
   // names CCE. Ponce and International House lack their own seed pins.
@@ -110,13 +134,17 @@ export const closeCrests={
 const seaward={id:'seaward',name:'Camotes Sea · Beach Garden',cx:-551,cz:-53,overlook:true,unmatched:true};
 views.set(seaward.id,[seaward.cx,seaward.cz,-6000,seaward.cz]);
 const fieldStops=[
+  ['animal-gate','Animal Science gate',692.2,240.8,680.2,235.6],
+  ['basketball','Upper sports courts · Basketball',468.21,196.17,451.80,179.68,'BASKETBALL COURT'],
+  ['volleyball','Upper sports courts · Volleyball',495.13,231.82,517.75,220.42,'VOLLEYBALL COURT'],
+  ['sepak','Upper sports courts · Sepak Takraw',511.34,262.26,526.54,264.86,'SEPAK TAKRAW'],
   ['waiting-upper','Upper campus waiting shed',40.5,22.5,28,28],
   ['waiting-lower','Lower campus waiting shed',-32.4,-15.4,-20,-23],
   ['cross-upper','Upper highway crossing',40,24,10,43],
   ['cross-lower','Lower highway crossing',-34,-14,0,-34],
   ['arcade-north','North end of Market walk',316,186.5,330,139],
   ['arcade-south','South end of Market walk',328.7,143.9,315.8,188],
-  ['gazebo','University Avenue gazebo',238.5,-86.9,221,-78],
+  ['gazebo','University Avenue gazebo',238.5,-86.9,227.6,-100.2,'GAZEBO'],
   ['passage','Market covered walk',322.35,165.2,313.1,196.7],
   ['paddy','Rice research plot',-86,-347,-72,-351],
   ['gym-steps','Oval-side Gym stairs',548,133,575,143],
@@ -125,9 +153,9 @@ const fieldStops=[
   ['screens','Research screenhouses',-45,-155,-10,-168],
   ['ussc','USSC office entrance',482.09,-195.52,479.72,-205.29],
   ['fields','Upper research fields',191,118,270,101],
-].map(([id,name,cx,cz,x,z])=>{
+].map(([id,name,cx,cz,x,z,mapCode])=>{
   views.set(id,[x,z,cx,cz]);
-  return {id,name,cx,cz,height:3.2,unmatched:true,site:true};
+  return {id,name,cx,cz,height:3.2,mapCode,unmatched:!mapCode,site:true};
 });
 views.set('b-360082455',[-474.8,98,-466.4,90.4]);
 views.set('b-1032782557',[234,252,228.7,248.6]);

@@ -205,7 +205,7 @@ function visit(b,porch=false){
   northPorch=porch;
   const library=b.id==='b-1052839759';
   const other=alternateViews[b.id];
-  const {x,z,tx,tz}=b.overlook||!porch?streetView(b):other?other:library?{x:280,z:89,tx:295.7,tz:79.15}:{x:143.7,z:-316.65,tx:146.8,tz:-314.9};
+  const {x,z,tx,tz}=b.overlook||!porch?streetView(b):other?other:library?{x:323.9,z:97.1,tx:315.4,tz:83.6}:{x:143.7,z:-316.65,tx:146.8,tz:-314.9};
   stopActivities();
   Object.assign(p,{x,z,vx:0,vz:0,vy:0,speed:0,air:0});
   camera.yaw=p.yaw=photoHeading(b,tx-x,tz-z,porch);
@@ -217,7 +217,7 @@ function visit(b,porch=false){
   $('photos').hidden=!onPhotos||!!b.overlook;
   $('sideView').textContent=b.overlook?(porch?'Wide view':'Look closer'):library?(porch?'Full façade':'Front doors'):porch?'Room door':'Covered walk';
   if(other)$('sideView').textContent=porch?other.back:other.label;
-  const needsView=['b-191787029','b-360441637','b-191787013','b-1059336711',
+  const needsView=['b-191787017','b-191786993','b-1055662251','b-191787029','b-360441637','b-191787013',
     'b-360442702','b-360442703','b-360442704','b-360082419','b-191786969','b-191786975','b-246194716'].includes(b.id);
   $('estimate').textContent=b.id==='b-360442704'?'Historic reconstruction · Location uncertain':
     'Estimated exterior · Help verify the entrance and roof';
@@ -233,7 +233,13 @@ function photos(){
   if(modal.open)close();
   input.reset();
   photosOpen=!!onPhotos;
-  onPhotos?.({...toMap(lens?{x:lens.cx,z:lens.cz}:p),name:lens?.name,code:lens?.code,unmatched:!lens||lens.unmatched});
+  // A confirmed launch pin may have a legacy code. After changing stops,
+  // prefer the current directory alias and never reuse the previous pin.
+  const samePin=lens && arrival?.id===lens.id;
+  onPhotos?.({...toMap(lens?{x:lens.cx,z:lens.cz}:p),
+    name:samePin?pinName:lens?.mapName||lens?.name,
+    code:samePin?pinCode:lens?.mapCode||(lens?.mapName?undefined:lens?.code),
+    unmatched:!lens||lens.unmatched});
 }
 for(const id of ['hudUpload','photos']){
   $(id).hidden=!onPhotos;
@@ -254,13 +260,14 @@ function buildings(){
   show('Campus places','directory');
   const query=field('Find a building or code','',70);
   para('Choose a place to visit. Building outlines come from the campus map. Heights and façades are estimates. Travel ends your current game.');
-  const placeAliases={'b-191787022':'Sunflower Dormitory','b-191787026':'Student Center Multifaith Nursing','b-191787024':'Graduate School','b-191786986':'Tourism Hospitality'};
+  const placeAliases={'b-191787031':'Gymnatorium','b-191787022':'Sunflower Dormitory','b-191787026':'Student Center Multifaith Nursing','b-191787024':'Graduate School','b-191786986':'Tourism Hospitality'};
   const results=el('div','',body,'directory');
   function list(){
     results.replaceChildren();
     const term=query.value.trim().toLowerCase();
-    for(const b of tour.slice(1)){
-      if(!(b.name+' '+b.code+' '+b.category+' '+(placeAliases[b.id]||'')+(b.id==='b-1058619381'?' ARIC':b.code==='PHILROOT'?' PhilRootcrops':'')).toLowerCase().includes(term))continue;
+    for(const b of tour){
+      if(![b.name,b.code,b.mapName,b.mapCode,b.category,placeAliases[b.id],
+        b.id==='b-1058619381'?'ARIC':b.code==='PHILROOT'?'PhilRootcrops':''].join(' ').toLowerCase().includes(term))continue;
       const item=button(b.name,()=>visit(b),results);
       el('small',Math.round(distance(p,{x:b.cx,z:b.cz}))+' m',item);
     }

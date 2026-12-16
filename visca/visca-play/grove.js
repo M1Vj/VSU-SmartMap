@@ -193,53 +193,109 @@ export function wood(tri) {
   limb(right, [.307, .852, .09], [.398, .972, .215], .016, .010, .95);
 }
 export function shrub(tri) {
-  const greens = [[0x214c36, 0x507e42], [0x285b38, 0x609245],
-    [0x337047, 0x779a4d], [0x37633d, 0x6a9242]];
-  const root = [-.09, -.78, .035], fork = [-.04, -.34, -.025];
-  const stem = 0x5a4932;
-  tri(root, [-.14, -.66, .10], fork, stem);
-  tri(root, fork, [.035, -.50, -.035], 0x69573a);
-  const leaf = (r, y, a, len, w, tipY, k) => {
-    const dx = Math.cos(a), dz = Math.sin(a), sx = -dz, sz = dx;
-    const p = (f, g, h) => [r[0] + dx * f + sx * g, h, r[1] + dz * f + sz * g];
-    const A = p(0, 0, y), T = p(len, 0, tipY);
-    const v = y + (tipY - y) * .51;
-    const L = p(len * .43, -w, v - .033), R = p(len * .57, w * .81, v - .055);
-    const M = p(len * .49, .017, v + .080);
-    const [dark, light] = greens[k % greens.length];
-    tri(A, L, M, light);
-    tri(L, T, M, light);
-    tri(T, R, M, dark);
-    tri(R, A, M, dark);
+  const add = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+  const faceOut = (a, b, c, ref, hex) => {
+    const e1x = b[0] - a[0], e1y = b[1] - a[1], e1z = b[2] - a[2];
+    const e2x = c[0] - a[0], e2y = c[1] - a[1], e2z = c[2] - a[2];
+    const nx = e1y * e2z - e1z * e2y;
+    const ny = e1z * e2x - e1x * e2z;
+    const nz = e1x * e2y - e1y * e2x;
+    const cx = (a[0] + b[0] + c[0]) / 3 - ref[0];
+    const cy = (a[1] + b[1] + c[1]) / 3 - ref[1];
+    const cz = (a[2] + b[2] + c[2]) / 3 - ref[2];
+    if (nx * cx + ny * cy + nz * cz >= 0) tri(a, b, c, hex);
+    else tri(a, c, b, hex);
   };
-  const arms = [
-    [.11, .48, .14, 1.08], [1.38, .49, .36, .91], [2.61, .55, .02, 1.04],
-    [3.71, .50, .27, .98], [5.12, .52, .08, 1.06]
-  ];
-  for (let i = 0; i < arms.length; i++) {
-    const [a, r, y, w] = arms[i], x = Math.cos(a), z = Math.sin(a);
-    const join = [x * r * .63, y - .21, z * r * .63], end = [x * r, y, z * r];
-    tri(fork, [join[0] - z * .042, join[1], join[2] + x * .042], end, stem);
-    tri(fork, end, [join[0] + z * .044, join[1] - .018, join[2] - x * .044], 0x3e3929);
-    /* Leaf bases sit on the visible twig, not in empty space. */
-    const at = t => fork.map((v, k) => v + (end[k] - v) * t);
-    const blade = (t, off, len, width, dy, k) => {
-      const [X, Y, Z] = at(t);
-      leaf([X, Z], Y, a + off, len * w, width * w, y + dy, k);
-    };
-    blade(.24, .43, .68, .19, -.31, i);
-    blade(.40, -.74, .38, .25, .18, i + 2);
-    blade(1, .19, .36, .159, -.04, i + 1);
-    if (i === 0 || i === 1 || i === 3) {
-      const b = at(.62), c = [b[0] + .04 * x, y + .29, b[2] + .04 * z];
-      tri(b, c, [b[0] - .018 * z, b[1] + .04, b[2] + .018 * x], 0x496144);
-      tri(b, c, [b[0] + .017 * x, b[1] + .065, b[2] + .017 * z], 0x658453);
-      const petal = i === 1 ? 0xffd77c : 0xf09181;
-      const P = (s, h) => [c[0] + Math.cos(s) * .069, c[1] + h, c[2] + Math.sin(s) * .069];
-      tri(c, P(a - .64, .036), P(a + .62, .046), petal);
-      tri(c, P(a + 2.55, .018), P(a + 3.72, .051), 0xffbb99);
-    }
+  /* Grounded basal root crown with splayed root buttresses anchoring into soil. */
+  const crown = [-.03, -.50, .02], rootRef = [-.03, -.80, .02];
+  const roots = [[.36, .26, -.93], [2.42, .24, -.92], [4.56, .27, -.94]];
+  const collars = [];
+  for (let i = 0; i < roots.length; i++) {
+    const [a, r, yBot] = roots[i], ca = Math.cos(a), sa = Math.sin(a);
+    const toe = [crown[0] + ca * r, yBot, crown[2] + sa * r];
+    const knee = [crown[0] + Math.cos(a + .14) * r * .54, -.69 + i * .022, crown[2] + Math.sin(a + .14) * r * .54];
+    const sideL = [knee[0] - sa * .072, knee[1] - .052, knee[2] + ca * .072];
+    const sideR = [knee[0] + sa * .068, knee[1] - .040, knee[2] - ca * .068];
+    faceOut(crown, sideL, toe, rootRef, 0x523e2c);
+    faceOut(crown, toe, sideR, rootRef, 0x6c543b);
+    collars.push([crown[0] + ca * .11, -.82, crown[2] + sa * .11]);
   }
+  faceOut(crown, collars[0], collars[1], rootRef, 0x5e4833);
+  faceOut(crown, collars[1], collars[2], rootRef, 0x4d3a29);
+  faceOut(crown, collars[2], collars[0], rootRef, 0x58432f);
+  /* Forked crooked woody stems and bent petioles supporting the clusters. */
+  const limb = (a, b, bend, w, cLit, cShade) => {
+    const dx = b[0] - a[0], dz = b[2] - a[2], len = Math.hypot(dx, dz) || 1;
+    const sx = -dz / len * w, sz = dx / len * w;
+    const mid = [(a[0] + b[0]) * .5 + bend[0], (a[1] + b[1]) * .5 + bend[1], (a[2] + b[2]) * .5 + bend[2]];
+    const ref = [mid[0], mid[1] - .18, mid[2]];
+    faceOut(a, add(mid, [-sx, -.024, -sz]), b, ref, cLit);
+    faceOut(a, b, add(mid, [sx, -.032, sz]), ref, cShade);
+  };
+  const forkA = [-.18, -.26, .13], forkB = [.16, -.18, -.14];
+  const nodeA1 = [-.41, -.14, .29], nodeA2 = [-.22, .16, -.12];
+  const nodeB1 = [.37, .12, -.24], nodeB2 = [.26, -.22, .27];
+  limb(crown, forkA, [-.04, -.06, .04], .058, 0x785e42, 0x56422f);
+  limb(crown, forkB, [.05, -.05, -.04], .054, 0x826749, 0x5c4632);
+  limb(forkA, nodeA1, [-.04, -.07, .05], .042, 0x7b6144, 0x584430);
+  limb(forkA, nodeA2, [-.04, .04, -.04], .036, 0x68763c, 0x4e5c30);
+  limb(forkB, nodeB1, [.04, -.04, -.04], .040, 0x866b4c, 0x5f4934);
+  limb(forkB, nodeB2, [.05, -.06, .04], .040, 0x6a783d, 0x505e31);
+  /* Three offset, overlapping low dense irregular foliage masses with darker sheltered undersides. */
+  const mound = (c, rx, ry, rz, phase, n, hi, lo) => {
+    const rim = [];
+    for (let i = 0; i < n; i++) {
+      const a = phase + i * 2 * Math.PI / n + .24 * Math.sin(i * 2.3 + phase);
+      const rr = .84 + .22 * Math.sin(i * 3.1 + phase * 1.7);
+      const hy = -.04 + .22 * Math.cos(i * 2.5 - phase);
+      rim.push([c[0] + rx * rr * Math.cos(a), c[1] + ry * hy, c[2] + rz * rr * Math.sin(a)]);
+    }
+    const top = [c[0] + rx * .16 * Math.cos(phase + .7), c[1] + ry, c[2] + rz * .16 * Math.sin(phase + .7)];
+    const bot = [c[0] - rx * .10 * Math.cos(phase), c[1] - ry * .94, c[2] - rz * .10 * Math.sin(phase)];
+    for (let i = 0; i < n; i++) {
+      const j = (i + 1) % n;
+      faceOut(top, rim[j], rim[i], c, hi[i % hi.length]);
+      faceOut(rim[i], rim[j], bot, c, lo[i % lo.length]);
+    }
+  };
+  mound([-.14, -.12, .13], .43, .38, .38, .35, 5,
+    [0x437a41, 0x538945, 0x3b703d, 0x5c9247, 0x4a8042],
+    [0x224a31, 0x295536, 0x1f432e, 0x305e3a, 0x254f34]);
+  mound([.20, .08, -.12], .38, .38, .34, 1.48, 4,
+    [0x538a45, 0x649949, 0x487f42, 0x5a9147],
+    [0x285436, 0x31603b, 0x234c32, 0x2c5a38]);
+  mound([-.08, -.26, -.22], .39, .33, .34, 2.72, 4,
+    [0x396e3c, 0x477d41, 0x326439, 0x518744],
+    [0x1e412c, 0x264f33, 0x214830, 0x2b5837]);
+  /* Curled tapering sprays and brighter emerging shoots breaking every contour. */
+  const spray = (o, a, len, w, arch, droop, bend, roll, cBase, cShade, cMid, cTip) => {
+    const fx = Math.cos(a), fz = Math.sin(a), rx = -fz, rz = fx;
+    const pt = (f, r, y) => [o[0] + fx * f + rx * r, o[1] + y, o[2] + fz * f + rz * r];
+    const M = pt(len * .46, bend * .35, arch);
+    const L = pt(len * .34, -w + bend * .24, arch * .70 + roll * w - w * .15);
+    const R = pt(len * .53, w * .88 + bend * .44, arch * .78 - roll * w - w * .18);
+    const T = pt(len, bend, arch - droop);
+    tri(o, M, L, cBase);
+    tri(o, R, M, cShade);
+    tri(L, M, T, cTip);
+    tri(M, R, T, cMid);
+  };
+  /* Low draping sheltered skirting sprays hugging toward the ground. */
+  spray(nodeA1, 2.38, .44, .18, .04, .44, .09, .24, 0x2d5c38, 0x224a31, 0x3c713e, 0x4c8242);
+  spray(nodeB2, .72, .45, .18, .06, .42, -.10, -.22, 0x31623a, 0x254f34, 0x427840, 0x558b45);
+  spray([-.20, -.28, -.25], 4.02, .45, .18, .03, .38, .09, .18, 0x275234, 0x1f432e, 0x376b3b, 0x487e41);
+  spray([.16, -.22, -.20], 5.38, .47, .18, .04, .42, -.09, -.24, 0x2b5a37, 0x224b32, 0x3e733f, 0x508644);
+  /* Mid-tier asymmetric overlapping sprays. */
+  spray(nodeA1, 1.62, .48, .19, .22, .30, -.11, -.26, 0x427840, 0x32623a, 0x599046, 0x73a74b);
+  spray(nodeA2, 3.24, .49, .18, .20, .30, .11, .22, 0x3f753f, 0x2f5e38, 0x548b45, 0x6ea24a);
+  spray(nodeB1, 5.92, .46, .18, .21, .31, .11, .24, 0x4b8243, 0x386a3c, 0x639948, 0x7db14d);
+  spray(nodeB2, -.12, .47, .18, .22, .29, -.09, -.20, 0x477d41, 0x35663b, 0x5e9447, 0x77ac4c);
+  spray([-.02, -.02, .24], 1.18, .45, .17, .26, .24, .09, .18, 0x4d8444, 0x396c3c, 0x659b49, 0x7fb34e);
+  /* Brighter sunlit new-growth shoots rising unevenly from upper petioles. */
+  spray(nodeA2, 2.55, .42, .14, .42, .08, -.08, -.18, 0x639948, 0x4c8243, 0x86ba50, 0xa2d05e);
+  spray(nodeB1, 4.92, .43, .14, .46, .09, .09, .20, 0x6ba04a, 0x538945, 0x8fc153, 0xacd766);
+  spray([.07, .23, .05], .42, .40, .13, .49, .05, -.07, -.16, 0x6ea34b, 0x568c46, 0x94c656, 0xb3dc6e);
+  spray([-.15, .15, .16], 3.78, .38, .13, .40, .07, .08, .16, 0x5f9547, 0x487f42, 0x81b54e, 0x9ccb5b);
 }
 export function parasol(tri) {
   const N = 16, T = 2 * Math.PI;
@@ -320,37 +376,82 @@ export function stem(tri, bend) {
   }
 }
 export function fern(tri) {
-  const lengths = [.61, .56, .62, .53, .46, .42];
-  const heights = [.255, .34, .235, .31, .435, .47];
-  const tones = [[0x467e35, 0x285d32], [0x5b903d, 0x34703b], [0x36743a, 0x245936]];
-  for (let i = 0; i < 6; i++) {
-    const a = i * 2.39996323 + .13 * Math.sin(2 * i);
-    const x = Math.cos(a), z = Math.sin(a);
-    const bend = i % 2 ? -.042 : .036;
+  /* Low grounded mossy rhizome collar anchoring the rosette below soil level. */
+  const crown = [.008, .026, -.006], rhiz = [];
+  const rootHues = [0x362d21, 0x284327, 0x443928, 0x2e4c2a, 0x3b3224];
+  for (let i = 0; i < 5; i++) {
+    const a = i * 2 * Math.PI / 5 + .22 * Math.sin(i * 2.1);
+    const r = .112 + .022 * Math.cos(i * 2.7);
+    rhiz.push([r * Math.cos(a), -.066 - .006 * (i % 2), r * Math.sin(a)]);
+  }
+  for (let i = 0; i < 5; i++) {
+    const j = (i + 1) % 5;
+    tri(crown, rhiz[j], rhiz[i], rootHues[i]);
+  }
+  /* Four outer arching mature fronds and three taller ascending inner fronds. */
+  const fronds = [
+    /* [azimuth, length, rise, archRate, curl, bend, roll, outer] */
+    [.12, .64, .27, 2.14, .105, .054, .06, true],
+    [1.86, .59, .32, 2.08, .098, -.058, -.05, true],
+    [3.62, .66, .24, 2.18, .108, .048, .07, true],
+    [5.44, .56, .30, 2.10, .100, -.052, -.06, true],
+    [1.02, .48, .41, 1.92, .066, -.044, .05, false],
+    [2.78, .44, .46, 1.86, .058, .048, -.05, false],
+    [4.58, .40, .49, 1.82, .052, -.038, .04, false],
+  ];
+  const outerTones = [
+    [0x245532, 0x1d472d], [0x346b38, 0x275933], [0x47803d, 0x356b38],
+    [0x599242, 0x447b3d], [0x6da247, 0x558c41],
+  ];
+  const innerTones = [
+    [0x3c753a, 0x2f6136], [0x518b40, 0x40763c],
+    [0x68a045, 0x548c41], [0x7eb24a, 0x679c45],
+  ];
+  for (let i = 0; i < fronds.length; i++) {
+    const [a, L, rise, arch, curl, bend, roll, outer] = fronds[i];
+    const fx = Math.cos(a), fz = Math.sin(a), rx = -fz, rz = fx;
     const p = (t, w = 0, dy = 0) => {
-      const d = lengths[i] * t, s = bend * t * t + w;
-      return [x * d - z * s, heights[i] * Math.sin(2.08 * t) + dy - (i%2 ? .095 : .016) * t*t*t, z * d + x * s];
+      const d = L * (t - .065 * t * t * t);
+      const s = bend * t * t + .018 * Math.sin(Math.PI * t) * (i % 2 ? -1 : 1) + w;
+      const y = -.020 + rise * Math.sin(arch * t) - curl * t * t * t + roll * w + dy;
+      return [fx * d + rx * s, y, fz * d + rz * s];
     };
-    const root = p(0), tip = p(1);
-    const l = p(.32, -.009), r = p(.32, .009);
-    const m = p(.72, -.005), n = p(.72, .005);
-    tri(root, l, r, 0x54703c);
-    tri(l, m, r, 0x779146);
-    tri(r, m, n, 0x779146);
-    tri(m, tip, n, 0x8ca04e);
-    for (let j = 0; j < 5; j++) {
+    /* Bent petiole base, tapering mid-rachis and curled feathery terminal tip. */
+    const base = p(0), tip = p(1, 0, outer ? -.022 : -.012);
+    const l1 = p(.26, -.018), r1 = p(.26, .018);
+    const l1b = p(.22, -.016), r1b = p(.22, .016);
+    const l2 = p(.69, -.042), r2 = p(.69, .042);
+    tri(base, r1, l1, outer ? 0x44532b : 0x526931);
+    tri(l1b, r1b, p(.76, 0), outer ? 0x5b7e3a : 0x6d9340);
+    tri(l2, r2, tip, outer ? 0x76a646 : 0x89ba4f);
+    /* Staggered, forward-swept feathery pinnae tapering toward the curled tip. */
+    const spans = outer ? [.092, .148, .162, .126, .074] : [.082, .124, .112, .064];
+    const tones = outer ? outerTones : innerTones;
+    for (let j = 0; j < spans.length; j++) {
+      const t0 = (outer ? .14 : .18) + j * (outer ? .136 : .156);
       for (const side of [-1, 1]) {
-        const t = .23 + j * .125 + (side > 0 ? .022 : 0);
-        const span = [.078, .116, .113, .088, .055][j] * (i < 4 ? 1 : .81);
-        const base = p(t, side * .002);
-        const heel = p(t + .097 - j * .009, side * .006, .004);
-        const blade = p(t + .12 - j * .011, side * span, -.045 + j * .007);
-        const c = tones[(i + j) % 3][side > 0 ? 0 : 1];
-        if (side > 0)
-          tri(base, heel, blade, c);
-        else
-          tri(base, blade, heel, c);
+        const t = t0 + (side > 0 ? .024 : 0);
+        const span = spans[j] * (side > 0 ? 1.04 : .95);
+        const root = p(t, side * .003);
+        const heel = p(t + .116 - j * .008, side * .008, .010);
+        const droop = (outer ? -.032 : -.020) + j * .004;
+        const blade = p(t + .166 - j * .012, side * span, droop);
+        const c = tones[j][side > 0 ? 0 : 1];
+        if (side > 0) tri(root, blade, heel, c);
+        else tri(root, heel, blade, c);
       }
     }
+  }
+  /* Two bright uncurling central young shoots rising from the rhizome crown. */
+  const shoots = [[5.92, .22, .31, .036, .044], [2.28, .19, .35, -.034, .040]];
+  for (const [a, L, h, bend, w] of shoots) {
+    const fx = Math.cos(a), fz = Math.sin(a), rx = -fz, rz = fx;
+    const pt = (d, s, y) => [fx * d + rx * s, y, fz * d + rz * s];
+    const base = pt(.01, 0, .005);
+    const l = pt(L * .50, -w + bend * .4, h * .77);
+    const r = pt(L * .54, w + bend * .4, h * .81);
+    const tip = pt(L, bend, h - .036);
+    tri(base, r, l, 0x7eb349);
+    tri(l, r, tip, 0x9dcc5a);
   }
 }

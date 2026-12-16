@@ -1,3 +1,4 @@
+import {parkingLayout} from './isrds-parking.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -370,26 +371,20 @@ test('coastline sliding and world-boundary clamping', () => {
 });
 
 test('no tunneling at sprint speed or under large dt lag spikes', () => {
-  // Small building b-1059336711 ("Parking") at (234.8, -62.1), area 26.9 m^2 (~5m across!)
-  const small = VSU_BUILDINGS.find((b) => b.id === 'b-1059336711');
-  assert.ok(small);
-  const minX = Math.min(...small.pts.map((pt) => pt[0]));
-  const maxX = Math.max(...small.pts.map((pt) => pt[0]));
-
-  // Start just west of the small building and sprint east with huge dt = 0.5s (8m per call!)
-  const start = nearestOpen(minX - 1.5, small.cz);
-  const p = makePlayer(start.x, start.z);
-  p.vx = SPRINT_SPEED;
-  p.speed = SPRINT_SPEED;
-
-  for (let i = 0; i < 4; i += 1) {
-    move(p, { x: 1, z: 0, sprint: true, jump: false }, 0.5);
-    assert.equal(canStand(p.x, p.z), true, `tunneled into small building on lag step ${i}`);
-    // Should not have teleported cleanly through the building center along the exact line
-    assert.ok(
-      !(p.x > maxX && Math.abs(p.z - small.cz) < 0.5),
-      `tunneled straight through thin building: (${p.x.toFixed(2)}, ${p.z.toFixed(2)})`
-    );
+  // A half-second sprint spans eight metres, longer than this entire
+  // carport. A player must pass between the posts, never through one.
+  const {fromUV,toUV,ux,uz,posts}=parkingLayout();
+  for(const v of [0,posts[0].v,posts[2].v]){
+    const p=makePlayer(...fromUV(-4.5,v));
+    assert.ok(canStand(p.x,p.z));
+    p.vx=SPRINT_SPEED*ux;
+    p.vz=SPRINT_SPEED*uz;
+    p.speed=SPRINT_SPEED;
+    move(p,{x:ux,z:uz,sprint:true,jump:false},.5);
+    const [u]=toUV(p.x,p.z);
+    assert.ok(canStand(p.x,p.z));
+    if(v===0)assert.ok(u>3.35,'open parking bay is blocked');
+    else assert.ok(u<-3.5&&u>-3.7,'sprint tunneled through a 32 cm post');
   }
 
   // Also test standard 1/60s sprinting directly into Gymnasium west wall

@@ -61,7 +61,7 @@ test('three finite, indexed site batches preserve surveys, routes, stamps and ar
 });
 
 test('approaches face their surveyed edges and leave the existing street views open', () => {
-  for (const [mesh, id, entry, aim] of [[library, 'b-1052839759', 6, 2.1],
+  for (const [mesh, id, entry, aim] of [[library, 'b-1052839759', 3, 2.1],
     [aric, 'b-1058619381', 4, 2], [gym, 'b-191787031', 0, 2.4]]) {
     const building = VSU_BUILDINGS.find(b => b.id === id);
     const ring = building.pts.map(p => new T.Vector2(...p));
@@ -78,18 +78,39 @@ test('approaches face their surveyed edges and leave the existing street views o
   }
 });
 
-test('Library has a clear 3 m axis to the lane and space for the stamp and shuttle', () => {
-  for (let i = 0; i < 35; i++) for (const x of [-1.5, -.75, 0, .75, 1.5]) {
-    checkWalk(library, x, .56 + i * .51);
+test('Library SE forecourt meets the SE walkway cleanly with clear axis, stamp, shuttle, and no SW orphans', () => {
+  // Align with learning.js SE entrance bay on edge 3 (uCenter = 14.4 m => local x ≈ +4.383 m, stairs to d = 1.40 m).
+  const libB = VSU_BUILDINGS.find(b => b.id === 'b-1052839759');
+  const ring = libB.pts.map(p => new T.Vector2(...p));
+  if (T.ShapeUtils.isClockWise(ring)) ring.reverse();
+  const cx = 14.4 - ring[3].distanceTo(ring[4]) / 2;
+  for (let i = 0; i <= 15; i++) for (const dx of [-3, -1.5, 0, 1.5, 3]) {
+    checkWalk(library, cx + dx, 1.5 + i * .5);
   }
   const s = stops.find(s => s.name === 'Library');
+  const sLocal = library.worldToLocal(new T.Vector3(s.x, 0, s.z));
+  const aLocal = library.worldToLocal(new T.Vector3(s.arrival.x, 0, s.arrival.z));
+  assert.ok(sLocal.z > 0 && aLocal.z > 10, 'Library stamp and shuttle arrival sit on SE approach');
+  assert.ok(Math.abs(sLocal.x - cx) < .5 && Math.abs(aLocal.x - cx) < .5, 'Library stamp and arrival align with SE entrance axis');
   const path = new T.Line3(new T.Vector3(s.x, 0, s.z), new T.Vector3(s.arrival.x, 0, s.arrival.z));
+  const seWalks = ['sm-394-0', 'sm-403-0'].map(id => {
+    const r = campusRoutes.find(route => route.id === id);
+    return {
+      half: r.width / 2 + .16,
+      line: new T.Line3(new T.Vector3(r.pts[0][0], 0, r.pts[0][1]), new T.Vector3(r.pts[1][0], 0, r.pts[1][1])),
+    };
+  });
   vertices(library, (x, z, lift) => {
+    // No orphan forecourt geometry left on the old fields-side SW edge 6.
+    assert.ok(Math.hypot(x - 291.45, z - 81.8) > 12, 'orphan SW geometry at ' + [x, z]);
     if (lift < .11) return;
     const p = new T.Vector3(x, 0, z);
     assert.ok(path.closestPointToPoint(p, true, new T.Vector3()).distanceTo(p) > .85);
     assert.ok(p.distanceTo(path.start) > 1.4);
-    for (const [u, v] of [[279,59], [283,66], [294,92], [303,99], [275,55], [284,91]]) {
+    for (const w of seWalks) {
+      assert.ok(w.line.closestPointToPoint(p, true, new T.Vector3()).distanceTo(p) > w.half, 'raised curb/bed on SE walkway');
+    }
+    for (const [u, v] of [[279,59], [275,55], [303,99]]) {
       assert.ok(Math.hypot(u - x, v - z) > .75);
     }
   });

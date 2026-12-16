@@ -15,26 +15,53 @@ import {porch,training,service,lobby} from './walk-sites.js';
 // One metre in the source survey is one world unit. The DEM is rounded to
 // centimetres, so interpolate the actual mesh triangles for smooth movement.
 const STEP = 8, OUTER_STEP = 64, MARGIN = 16;
+const EAST_START = 960, EAST_END = 1408;
+const Z_FRINGE = 752, Z_FADE = 384;
+const COAST_FRINGE = 864, COAST_FADE = 256;
 const { clamp, smoothstep, lerp } = THREE.MathUtils;
 const { sin, cos } = Math;
 
-function axis(start, end) {
+function axis(start, end, after = MARGIN) {
   const values = [];
   for (let i = -MARGIN; i < 0; i++) values.push(start + i * OUTER_STEP);
   for (let n = start; n <= end; n += STEP) values.push(n);
-  for (let i = 1; i <= MARGIN; i++) values.push(end + i * OUTER_STEP);
+  for (let i = 1; i <= after; i++) values.push(end + i * OUTER_STEP);
+  values.end = values.length - after - 1;
   return values;
 }
 
-const xs = axis(-896, 1408), zs = axis(-896, 896);
+// Keep 8 m cells across the walkable eastern bound to 1600 m while preserving
+// the shared 64 m regional seam at [-1920..2432] x [-1920..1920].
+const xs = axis(-896, 1600, 13), zs = axis(-896, 896);
 const heights = new Float32Array(xs.length * zs.length);
+
+function localLand(x, z) {
+  const t = smoothstep(x, EAST_START, EAST_END);
+  if (t >= 1) return relief(x, z);
+  const h = getElevation(x, z);
+  return t > 0 ? lerp(h, relief(x, z), t) : h;
+}
+
+function landHeight(x, z) {
+  // Keep anchored local GLO-90 elevations intact west of EAST_START and within
+  // +/-Z_FRINGE. Across the unbuilt eastern foothill, retire the duplicated
+  // GLO-90 shelf into GLO-30 relief by 1408 m; beyond +/-Z_FRINGE track actual
+  // regional relief increments immediately while retiring only the edge offset.
+  if (x >= EAST_END) return relief(x, z);
+  const zEdge = Math.abs(z) - Z_FRINGE;
+  if (zEdge <= 0) return localLand(x, z);
+  const t = smoothstep(zEdge, 0, Z_FADE);
+  if (t >= 1) return relief(x, z);
+  const zc = clamp(z, -Z_FRINGE, Z_FRINGE);
+  return relief(x, z) + (1 - t) * (localLand(x, zc) - relief(x, zc));
+}
 
 function campusHeight(x, z) {
   const shore = x - getCoastlineX(z);
   // A uniform beach slope keeps the waterline on the mapped coast, including
   // cells where the source DEM reports sea level on both sides of the beach.
   if (shore <= 10) return Math.max(-5, shore * 0.11);
-  const h = getElevation(x, z);
+  const h = landHeight(x, z);
   if (shore < 48) {
     const beach = Math.max(h, 1.1 * (1 - smoothstep(shore, 25, 48)));
     return lerp(1.1, beach, smoothstep(shore, 10, 25));
@@ -50,21 +77,22 @@ const aprons=[
   [service,-7,7,-6,2], [lobby,-21,21,-21,3]
 ].map(([site,l,r,back,front])=>({site,l,r,back,front,y:campusHeight(site.x,site.z)}));
 function sampleHeight(x,z) {
-  // Preserve the complete walking rectangle. Outside it retire the clamped
-  // coastline and DEM together, before reaching the regional mesh boundary.
-  const edge=Math.max(x-1600,Math.abs(z)-784,-x-896);
-  if(edge<=0){
-    const y=campusHeight(x,z);
-    for(const {site,l,r,back,front,y:level} of aprons){
-      if(Math.abs(x-site.x)>44||Math.abs(z-site.z)>44)continue;
-      const [s,t]=site.local(x,z);
-      const distance=Math.hypot(Math.max(l-s,0,s-r),Math.max(back-t,0,t-front));
-      const blend=site===lobby?10:13;
-      if(distance<blend)return lerp(level,y,smoothstep(distance,0,blend));
+  // Preserve the complete walking rectangle. Outside the mapped coastline
+  // extent retire the clamped shore into regional relief before the mesh seam.
+  const edge = Math.max(Math.abs(z) - COAST_FRINGE, -x - 896);
+  if (edge <= 0) {
+    const y = campusHeight(x, z);
+    for (const {site,l,r,back,front,y:level} of aprons) {
+      if (Math.abs(x - site.x) > 44 || Math.abs(z - site.z) > 44) continue;
+      const [s, t] = site.local(x, z);
+      const distance = Math.hypot(Math.max(l - s, 0, s - r), Math.max(back - t, 0, t - front));
+      const blend = site === lobby ? 10 : 13;
+      if (distance < blend) return lerp(level, y, smoothstep(distance, 0, blend));
     }
     return y;
   }
-  return lerp(campusHeight(x,z),relief(x,z),smoothstep(edge,0,640));
+  const t = smoothstep(edge, 0, COAST_FADE);
+  return t >= 1 ? relief(x, z) : lerp(campusHeight(x, z), relief(x, z), t);
 }
 
 for (let j = 0; j < zs.length; j++) {
@@ -72,7 +100,7 @@ for (let j = 0; j < zs.length; j++) {
 }
 
 function cell(axis, n) {
-  const end = axis.length - MARGIN - 1;
+  const end = axis.end;
   if (n < axis[MARGIN]) return Math.floor((n - axis[0]) / OUTER_STEP);
   if (n >= axis[end]) return Math.min(axis.length - 2, end + Math.floor((n - axis[end]) / OUTER_STEP));
   return MARGIN + Math.floor((n - axis[MARGIN]) / STEP);
@@ -269,17 +297,21 @@ function trim(points, masks, emit, start = 0) {
   emit(points);
 }
 
-const concreteRoutes = new Set(['r-191787055', 'r-1175804254', 'r-1459315579', 'r-1459315580']);
+// Per-way surface tags take precedence over the general service and footway styles.
+const concreteRoutes = new Set(['r-191787055', 'r-1175804254', 'r-1459315579', 'r-1459315580',
+  'r-191787046', 'r-580289753']);
+const earthRoutes = new Set(['r-360103330','r-896538831','r-245729459']);
 
 function roadSpans() {
   const spans = [], nodes = new Map();
   for (const road of campusRoutes) {
     const path = road.pts.map(([x, z]) => new THREE.Vector2(x, z));
     const local = road.id.startsWith('sm-'), walk = road.kind === 'walkway';
-    const highway = road.kind === 'highway', concrete = walk || local || concreteRoutes.has(road.id);
+    const highway = road.kind === 'highway', earth = earthRoutes.has(road.id);
+    const concrete = !earth && (walk || local || concreteRoutes.has(road.id));
     const radius = (road.width || (walk ? 2.5 : highway ? 10 : road.kind === 'avenue' ? 7.4 : 5.4)) / 2;
     const edge = walk ? .09 : concrete ? .16 : .32;
-    const paving = road.id.startsWith('hall-') ? 0xaca590 : walk ? 0xc9c0aa : concrete ? 0xb2b0a4 : 0x737c7f;
+    const paving = earth ? 0xae9067 : road.id.startsWith('hall-') ? 0xaca590 : walk ? 0xc9c0aa : concrete ? 0xb2b0a4 : 0x737c7f;
     let distance = 0;
     for (let i = 1; i < path.length; i++) {
       const a = path[i - 1], b = path[i], length = a.distanceTo(b);
@@ -384,6 +416,7 @@ function surfaceRoutes(paint) {
         poly => paint(poly, concrete ? 0x949584 : 0xa59e89, .014));
     }
 
+    if (earthRoutes.has(s.road.id)) continue;
     const point = (d, offset) => a.clone().lerp(b, d / length)
       .addScaledVector(start, (1 - d / length) * offset).addScaledVector(end, d / length * offset);
     const band = (lo, hi, from, to) => [point(from, lo), point(to, lo), point(to, hi), point(from, hi)];

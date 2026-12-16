@@ -6,6 +6,7 @@ import {fields,ponds,shelters,housing} from './survey.js';
 import {rainTree} from './rain-tree.js';
 import {viscaRice} from './plantings.js';
 import {crownHeight} from './crowns.js';
+import {agronomyPath,walkingLevel} from './walk-sites.js';
 
 function walk(a,b){
   const [x,z]=a;
@@ -31,6 +32,27 @@ test('waiting sheds, carport and gazebo have open entrances and solid supports',
     }
   }
   for(const s of [-1,1])walk(arcade.at(s*arcade.length/2,0),arcade.at(-s*arcade.length/2,0));
+});
+
+test('the Agronomy approach rises from the sidewalk to the porch between solid curbs',()=>{
+  walk(agronomyPath.at(0,8.18),agronomyPath.at(0,1));
+  for(const s of [-1,1])assert.equal(canStand(...agronomyPath.at(s*1.47,4)),false);
+  let h=0;
+  for(let d=8.18;d>=1;d-=.1){
+    const next=walkingLevel(()=>14,...agronomyPath.at(0,d));
+    assert.ok(next>=h-1e-6);
+    h=next;
+  }
+  assert.ok(Math.abs(h-14.8)<1e-6);
+});
+
+test('IHK has an open passage, solid wings and a narrow gate',()=>{
+  walk([492,72.7],[538,72.6]);
+  walk([538,72.6],[492,72.7]);
+  assert.equal(canStand(520,67),false);
+  assert.equal(canStand(520,79),false);
+  assert.equal(canStand(502.2,74.6),false);
+  assert.ok(canStand(238.5,-89.67),'gazebo has no phantom bench');
 });
 
 test('both gate passages are walkable while the fence returns are solid',()=>{
@@ -67,7 +89,7 @@ test('rice planting respects the one tagged parcel and exclusions',()=>{
     count++;
   }};
   assert.equal(viscaRice(kit,ring,()=>0),count);
-  assert.ok(count>400&&count<=640);
+  assert.ok(count>=5000&&count<=8000);
   assert.equal(viscaRice(kit,ring,()=>0,()=>true),0);
 });
 

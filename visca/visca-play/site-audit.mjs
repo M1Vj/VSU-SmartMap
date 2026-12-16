@@ -26,7 +26,7 @@ buildBuildings(new T.Scene(),ground,(b,renderer,positions,first)=>{
   // This is a model envelope. It can include roof vents and attached plants.
   rows.push({
     id:b.id, name:stop?.name || b.name || null, renderer,
-    center:[b.cx,b.cz], lat, lng, sourceLevels:b.levels??null,
+    center:[b.cx,b.cz], pts:b.pts, lat, lng, sourceLevels:b.levels??null,
     sourceHeight:b.height??null, modelTopAboveCenter:round(high-base),
     streetView:stop?streetView(stop):null, map:'https://www.openstreetmap.org/way/'+b.id.slice(2)
   });

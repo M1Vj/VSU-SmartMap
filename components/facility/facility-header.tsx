@@ -1,121 +1,59 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState } from "react";
 import Image from "next/image";
-import { ImagePlus } from "lucide-react";
-import { Badge } from "@/components/ui/badge";
+import { Expand } from "lucide-react";
+import { DialogTitle } from "@/components/ui/dialog";
 import { getCategoryMeta } from "@/lib/constants/facilities";
 import type { Facility } from "@/lib/types/facility";
-import { cn } from "@/lib/utils";
 import { ImageZoomDialog } from "@/components/ui/image-zoom-dialog";
 
-interface FacilityHeaderProps {
-    facility: Facility;
-    className?: string;
-    onAddPhoto?: () => void;
-    parentOpen?: boolean;
-}
+export function FacilityHeader({ facility }: { facility: Facility }) {
+  const { name, imageUrl, imageCredit, code, description } = facility;
+  const { label, color } = getCategoryMeta(facility.category);
+  const [zoomOpen, setZoomOpen] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const showPhoto = imageUrl && !failed;
 
-export function FacilityHeader({ facility, className, onAddPhoto, parentOpen = true }: FacilityHeaderProps) {
-    const meta = getCategoryMeta(facility.category);
-    const hasImage = !!facility.imageUrl;
-    const [zoomOpen, setZoomOpen] = useState(false);
-
-    useEffect(() => {
-        if (!parentOpen && zoomOpen) {
-            setZoomOpen(false);
-        }
-    }, [parentOpen, zoomOpen]);
-
-    useEffect(() => {
-        setZoomOpen(false);
-    }, [facility.id]);
-
-    return (
+  return (
+    <header>
+      {showPhoto && (
         <>
-            <div className={cn("space-y-4", className)}>
-                <div
-                    className={cn(
-                        "relative w-full overflow-hidden rounded-lg",
-                        hasImage ? "aspect-video" : "aspect-[3/1]"
-                    )}
-                >
-                    {hasImage ? (
-                        <button
-                            type="button"
-                            onClick={() => setZoomOpen(true)}
-                            className="relative w-full h-full group cursor-zoom-in"
-                            title="Click to zoom"
-                        >
-                            <Image
-                                src={facility.imageUrl!}
-                                alt={facility.name}
-                                fill
-                                className="object-cover transition-transform duration-200 group-hover:scale-105"
-                                sizes="(max-width: 768px) 100vw, (max-width: 1200px) 50vw, 33vw"
-                            />
-                            <div className="absolute inset-0 bg-black/0 group-hover:bg-black/10 transition-colors duration-200 flex items-center justify-center">
-                                <span className="opacity-0 group-hover:opacity-100 transition-opacity duration-200 text-white text-sm font-medium bg-black/50 px-3 py-1.5 rounded-full">
-                                    Click to zoom
-                                </span>
-                            </div>
-                            {facility.imageCredit && (
-                                <div className="absolute bottom-2 right-2 z-10 max-w-[80%]">
-                                    <span className="inline-block truncate text-xs text-white/70 bg-black/25 px-2 py-0.5 rounded backdrop-blur-sm">
-                                        📷 {facility.imageCredit}
-                                    </span>
-                                </div>
-                            )}
-                        </button>
-                    ) : (
-                        <button
-                            type="button"
-                            onClick={onAddPhoto}
-                            className="flex h-full w-full items-center justify-center gap-2 bg-muted text-muted-foreground transition-colors hover:bg-muted/80 hover:text-foreground"
-                        >
-                            <ImagePlus className="h-5 w-5" aria-hidden />
-                            <span className="text-sm font-medium">Add Photo</span>
-                        </button>
-                    )}
-                </div>
-
-                <div className="space-y-2">
-                    <div className="flex items-start justify-between gap-2">
-                        <h2 className="text-2xl font-bold leading-tight">{facility.name}</h2>
-                        <Badge
-                            variant="outline"
-                            style={{
-                                backgroundColor: meta.color,
-                                borderColor: meta.color,
-                                color: "#ffffff",
-                            }}
-                        >
-                            {meta.label}
-                        </Badge>
-                    </div>
-
-                    {facility.code && (
-                        <p className="text-sm font-medium text-muted-foreground">
-                            Code: {facility.code}
-                        </p>
-                    )}
-
-                    {facility.description && (
-                        <p className="text-sm text-muted-foreground">{facility.description}</p>
-                    )}
-
-                </div>
-            </div>
-
-            {hasImage && (
-                <ImageZoomDialog
-                    open={zoomOpen && parentOpen}
-                    onOpenChange={setZoomOpen}
-                    src={facility.imageUrl!}
-                    alt={facility.name}
-                    credit={facility.imageCredit}
-                />
+          <button
+            type="button"
+            className="group relative block aspect-[2/1] max-h-[29dvh] w-full cursor-zoom-in overflow-hidden bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+            onClick={() => setZoomOpen(true)}
+            aria-label={`Enlarge photo of ${name}`}
+          >
+            <Image
+              src={imageUrl}
+              alt={name}
+              fill
+              sizes="(max-width: 480px) 100vw, 448px"
+              className="object-cover motion-safe:transition-transform motion-safe:group-hover:scale-[1.025]"
+              onError={() => setFailed(true)}
+            />
+            <span className="absolute bottom-3 right-3 rounded-full bg-black/60 p-2 text-white">
+              <Expand className="size-4" aria-hidden />
+            </span>
+            {imageCredit && (
+              <span className="absolute bottom-3 left-3 max-w-[70%] truncate rounded bg-black/60 px-2 py-1 text-xs text-white">
+                Photo by {imageCredit}
+              </span>
             )}
+          </button>
+          <ImageZoomDialog open={zoomOpen} onOpenChange={setZoomOpen} src={imageUrl} alt={name} credit={imageCredit} />
         </>
-    );
+      )}
+      <div className="space-y-1.5 px-4 pt-5 sm:px-5">
+        <div className="flex flex-wrap items-center gap-2 pr-12 text-xs font-medium text-muted-foreground">
+          <span className="size-2.5 shrink-0 rounded-full" style={{ backgroundColor: color }} aria-hidden />
+          {label}
+          {code && <span className="border-l pl-2 [overflow-wrap:anywhere]">{code}</span>}
+        </div>
+        <DialogTitle className="text-2xl font-bold leading-tight tracking-tight [overflow-wrap:anywhere]">{name}</DialogTitle>
+        {description && <p className="text-sm leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">{description}</p>}
+      </div>
+    </header>
+  );
 }

@@ -8,35 +8,16 @@ import { useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { toast } from "sonner";
 import { useMap } from "@/components/map/leaflet-react";
+import { loadViscaBundle } from "./campus-3d-loader";
 import { usePlayerPin } from "./player-pin";
 import { registerPinLaunch } from "./play-from-pin";
 import { Button } from "@/components/ui/button";
 
 type ViscaGame = HTMLElement & { exit?: () => void; resume?: () => void };
 type ReturnPoint = { lat: number; lng: number; heading?: number; portrait?: string };
-let pendingScript: Promise<void> | undefined;
 
 function loadGame() {
-  if (customElements.get("visca-game")) return Promise.resolve();
-  if (!pendingScript) {
-    pendingScript = new Promise<void>((resolve, reject) => {
-      const script = document.createElement("script");
-      script.src = "/visca-play/game.js";
-      script.onload = () => {
-        script.remove();
-        if (customElements.get("visca-game")) resolve();
-        else reject(new Error("Play mode did not register."));
-      };
-      script.onerror = () => {
-        script.remove();
-        reject(new Error("Play mode failed to load."));
-      };
-      document.head.append(script);
-    }).finally(() => {
-      pendingScript = undefined;
-    });
-  }
-  return pendingScript;
+  return loadViscaBundle("visca-game");
 }
 
 // Keep lazy loading inside this panel. Suspending the whole map would dispose the running game.
@@ -47,12 +28,32 @@ const CampusPhotos = dynamic(() => import("@/components/facility/campus-photos")
 
 type PhotoTarget = { lat: number; lng: number; name?: string; code?: string; unmatched?: boolean };
 
+function isNativeSelect(node: EventTarget, doc: Document) {
+  const SelectCtor = doc.defaultView?.HTMLSelectElement;
+  if (SelectCtor && node instanceof SelectCtor) return true;
+  return typeof HTMLSelectElement !== "undefined" && node instanceof HTMLSelectElement;
+}
+
+function requestDialogClose(dialog: HTMLDialogElement) {
+  if (typeof dialog.requestClose === "function") {
+    dialog.requestClose();
+    return;
+  }
+  if (!dialog.open) return;
+  const EventCtor = dialog.ownerDocument.defaultView?.Event ?? Event;
+  if (dialog.dispatchEvent(new EventCtor("cancel", { cancelable: true }))) {
+    dialog.close();
+  }
+}
+
 function PinGallery({ target, facilities, close }: {
   target: PhotoTarget;
   facilities: readonly Facility[];
   close: () => void;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
+  const dismissedRef = useRef(false);
+  const unmountingRef = useRef(false);
   const [pin, setPin] = useState("");
   const normalize = (value?: string | null) => value?.trim().toLowerCase().replace(/\s+/g, " ");
   const targetCode = normalize(target.code);
@@ -67,20 +68,41 @@ function PinGallery({ target, facilities, close }: {
   // Distance orders suggestions. Only a unique local match can open an upload automatically.
   const needsConfirmation = target.unmatched || !ranked[0]?.exact || ranked[1]?.exact;
   const current = pin ? ranked.find(p => p.id === pin) : needsConfirmation ? undefined : ranked[0];
+  const dismiss = () => {
+    if (dismissedRef.current) return;
+    dismissedRef.current = true;
+    close();
+  };
   useLayoutEffect(() => {
     const dialog = ref.current!;
+    unmountingRef.current = false;
+    dismissedRef.current = false;
     dialog.showModal();
     // After a form button is replaced, focus can briefly fall back to the document.
     // Keep that keystroke out of the world controls, including in building tours.
     const capture = (event: KeyboardEvent) => {
+      const path = event.composedPath();
+      const dialogIndex = path.indexOf(dialog);
+      const inDialog = dialogIndex !== -1;
       if (event.key === "Escape") {
+        if (!inDialog) {
+          event.stopImmediatePropagation();
+          if (event.defaultPrevented || event.isComposing) return;
+        } else if (
+          event.defaultPrevented ||
+          event.isComposing ||
+          path.slice(0, dialogIndex).some(node => isNativeSelect(node, dialog.ownerDocument))
+        ) {
+          return;
+        }
         event.preventDefault();
         event.stopImmediatePropagation();
-        dialog.requestClose();
-      } else if (!event.composedPath().includes(dialog)) event.stopImmediatePropagation();
+        requestDialogClose(dialog);
+      } else if (!inDialog) event.stopImmediatePropagation();
     };
     window.addEventListener("keydown", capture, true);
     return () => {
+      unmountingRef.current = true;
       window.removeEventListener("keydown", capture, true);
       dialog.close();
     };
@@ -89,11 +111,21 @@ function PinGallery({ target, facilities, close }: {
     <dialog ref={ref} aria-label="SmartMap photo missions"
       className="m-auto max-h-[90dvh] w-[min(94vw,28rem)] space-y-4 overflow-y-auto rounded-3xl bg-background p-5 text-foreground shadow-xl backdrop:bg-black/60"
       onKeyDown={event => event.stopPropagation()}
-      onCancel={event => { event.preventDefault(); event.stopPropagation(); close(); }}
-      onClose={event => event.stopPropagation()}>
+      onCancel={event => {
+        if (event.target !== event.currentTarget) return;
+        event.preventDefault();
+        event.stopPropagation();
+        dismiss();
+      }}
+      onClose={event => {
+        event.stopPropagation();
+        if (event.target === event.currentTarget && !event.currentTarget.open && !unmountingRef.current) {
+          dismiss();
+        }
+      }}>
       <div className="flex items-center justify-between gap-2">
         <h2 className="text-xl font-bold">Photo missions</h2>
-        <Button variant="outline" size="sm" onClick={close}>Back to game</Button>
+        <Button variant="outline" size="sm" onClick={dismiss}>Back to game</Button>
       </div>
       {ranked.length ? <>
         <label className="block space-y-1 text-sm font-semibold">
@@ -115,7 +147,13 @@ function PinGallery({ target, facilities, close }: {
   );
 }
 
-export function ViscaPlayControl({ facilities }: { facilities: readonly Facility[] }) {
+export function ViscaPlayControl({
+  facilities,
+  onPlayingChange,
+}: {
+  facilities: readonly Facility[];
+  onPlayingChange?: (playing: boolean) => void;
+}) {
   const [target, setTarget] = useState<PhotoTarget | null>(null);
   const map = useMap();
   const showPin = usePlayerPin();
@@ -124,6 +162,18 @@ export function ViscaPlayControl({ facilities }: { facilities: readonly Facility
   const launchPin = useRef<Facility | null>(null);
   const [lastWalk, setLastWalk] = useState<ReturnPoint | null>(null);
   const resumeAt = useRef<ReturnPoint | null>(null);
+  const onPlayingChangeRef = useRef(onPlayingChange);
+
+  useLayoutEffect(() => {
+    onPlayingChangeRef.current = onPlayingChange;
+  }, [onPlayingChange]);
+
+  useLayoutEffect(() => {
+    onPlayingChangeRef.current?.(playing);
+    return () => {
+      if (playing) onPlayingChangeRef.current?.(false);
+    };
+  }, [playing]);
 
   useLayoutEffect(() => registerPinLaunch(facility => {
     launchPin.current = facility ?? null;

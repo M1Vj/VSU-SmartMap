@@ -34,7 +34,7 @@ interface FacilityDialogProps {
   onOpenChange: (open: boolean) => void;
   onSubmit: (
     values: UnifiedFacilityFormValues,
-    options?: { file?: File | null; clearImage?: boolean },
+    options?: { file?: File | null; clearImage?: boolean; photoPermission?: boolean },
   ) => Promise<void> | void;
   onManageRooms?: () => void;
   title?: string;
@@ -45,6 +45,7 @@ interface FacilityDialogProps {
   showSlug?: boolean;
   imageAccept?: string;
   imageMaxMB?: number;
+  requirePhotoPermission?: boolean;
 }
 
 const defaultCoordinates = MAP_DEFAULT_CENTER;
@@ -64,6 +65,7 @@ export function FacilityDialog({
   showSlug = false,
   imageAccept = STORAGE_LIMITS.imageAcceptedTypes.join(','),
   imageMaxMB,
+  requirePhotoPermission = false,
 }: FacilityDialogProps) {
   const resolvedImageMaxMB = imageMaxMB ?? STORAGE_LIMITS.imageInputMaxMB;
   const initialValues = useMemo<UnifiedFacilityFormValues>(() => {
@@ -141,7 +143,7 @@ export function FacilityDialog({
     setClearImage(false);
   }, [initialValues, open, facility]);
 
-  const handleSubmit = async (event: React.FormEvent) => {
+  const handleSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     setError(null);
 
@@ -152,9 +154,16 @@ export function FacilityDialog({
       return;
     }
 
+    const photoPermission = requirePhotoPermission && file
+      ? new FormData(event.currentTarget).get("photoPermission") === "yes"
+      : undefined;
+    if (photoPermission === false) {
+      setError("Confirm permission to publish the photo.");
+      return;
+    }
     setSubmitting(true);
     try {
-      await onSubmit(parsed.data, { file, clearImage });
+      await onSubmit(parsed.data, { file, clearImage, photoPermission });
     } catch (submitError) {
       console.error('Failed to save facility:', submitError);
       const message = submitError instanceof Error ? submitError.message : 'An unexpected error occurred.';
@@ -415,6 +424,13 @@ export function FacilityDialog({
                   </div>
                 )}
 
+                {requirePhotoPermission && file && (
+                  <label className="flex items-start gap-2 text-sm">
+                    <input key={preview} type="checkbox" name="photoPermission" value="yes" required
+                      className="mt-0.5 size-4 shrink-0 accent-primary" />
+                    I took this photo and give permission to publish it on the campus map.
+                  </label>
+                )}
                 <div className="space-y-4 pt-2">
                   <h4 className="text-sm font-medium text-muted-foreground">Contact Information (optional)</h4>
                   <div className="grid gap-4 md:grid-cols-2">

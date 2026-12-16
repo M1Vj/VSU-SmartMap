@@ -1,24 +1,24 @@
-# Visca Play in SmartMap
+# Visca 3D Map in SmartMap
 
-Use the gamepad on the map or open a facility and explore its surroundings. Exit to return at the same zoom. The marker keeps the last game heading. Directions take priority over Play. Use SmartMap for navigation. Simulated stairs, roads and entrances can differ from the real site.
+Tilt the campus map to open the 3D view (`<visca-map>`) via two-finger drag up, Shift+drag or Shift+wheel, or `Shift+Up` on the tilt slider. Flatten back to 2D or press Escape to exit. Controls include orbit/zoom, compass reset, optional location follow, landmark labels, and street **Walk** mode (joystick or WASD/Arrows). Directions take priority over 3D mode. Use SmartMap for navigation; modeled buildings, stairs, roads, and entrances are approximate and can differ from the real site.
 
-**Games → Visca Expedition** combines seven chapters, six games and a choice of two routes per chapter. Drumline has a four-part set and a short practice track. Library League has four rounds with different sway patterns. Game progress is local to this browser. [Photo contributions](../docs/campus-photos.md) earn separate, server-verified points after review.
+`<visca-map>` loads on demand from `public/visca-play/game.js` (also reused as its Web Worker renderer) and makes no network requests, direct geolocation calls, or chat/storage connections. Visca Play game mode (`<visca-game>`, expeditions, minigames, and Play launch buttons) is archived and disconnected from the SmartMap runtime; see [ARCHIVE.md](visca-play/ARCHIVE.md).
 
-Play loads on demand. The default room uses same-origin browser tabs. Players can see messages from within 25 game metres. Everyone in the room can access the traffic. Keep personal information out of chat.
+For [campus photos](../docs/campus-photos.md), open a facility and choose **Upload photo** under **Campus photos**. Guests can submit photos without an account through SmartMap's **Suggest edit** flow for admin review in **Suggestions**. No points or rewards are issued. Legacy gallery photos remain moderated separately under **Admin → Suggestions → Campus photos**.
 
 ## Rebuild and check
 
-Use Node 22.15+ or a current Node 24 release and SmartMap's locked dependencies. From the repository root run
+Use Node 22.15+ or a current Node 24 release and SmartMap's locked dependencies. From the repository root run:
 
 ```sh
 node visca/visca-play/bundle-smartmap.mjs .
+node visca/visca-play/bundle-smartmap.mjs --check .
 node --test visca/visca-play/*.test.mjs
 node visca/visca-play/site-audit.mjs output/visca
-node visca/visca-play/check-embedded.mjs . output/visca
-node scripts/check-visca-map.mjs
+node scripts/check-campus-3d.mjs
 node scripts/check-campus-review.mjs
 ```
 
-The last three commands need Playwright Chromium. Set `PLAYWRIGHT_CHROMIUM` to an existing executable if needed. Browser checks use synthetic fixtures. They never submit live photos, request GPS or sign into an account.
+`npm test` runs the app tests, `visca/visca-play/*.test.mjs`, and `bundle-smartmap.mjs --check .`. The last two commands above need Playwright Chromium (set `PLAYWRIGHT_CHROMIUM` to an existing executable if needed). Browser checks use synthetic fixtures and never submit live photos, request real GPS, or sign into an account. Legacy `<visca-game>` scripts (`visca/visca-play/check-embedded.mjs`, `scripts/check-visca-map.mjs`) only apply if Play mode is restored.
 
-The only runtime entry is `public/visca-play/game.js`. Keep source and bundle changes together. The HTML fragment lives inside SmartMap's custom element. Three.js r172 and its MIT license are under `campus-3d-command/vendor/three`. See [geographic inputs](visca-play/LANDMARKS.md) for attribution and limitations.
+The only runtime entry is `public/visca-play/game.js` (kept at that path for compatibility), and `bundle-smartmap.mjs` keeps the `VISCA_BUNDLE_SHA256` digest in `public/sw.js` in sync. Keep source, bundle, and service-worker digest changes together. `<visca-map>` renders its UI and bundled styles inside its shadow DOM. Three.js r172 and its MIT license are under `campus-3d-command/vendor/three`. See [geographic inputs](visca-play/LANDMARKS.md) for attribution and limitations.

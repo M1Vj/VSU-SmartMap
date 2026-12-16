@@ -59,7 +59,7 @@ export async function POST(request: Request) {
     .or("contributor.is.null,contributor.neq." + admin.user.id).select("id").maybeSingle();
   if (error) return failure();
   if (!data) return failure("Already reviewed or submitted by you.", 409);
-  // Hide before deleting. A failed delete never reopens access or restores points.
+  // Hide before deleting. A failed delete never reopens access.
   if (!approved) return cleanup();
   return Response.json({ ok: true }, { headers: noStore });
 }
