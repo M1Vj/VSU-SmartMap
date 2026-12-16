@@ -150,6 +150,7 @@ export function CourseDialog({
   const [facilityQueries, setFacilityQueries] = useState<string[]>([]);
   const [errorSummary, setErrorSummary] = useState("");
   const summaryRef = useRef<HTMLDivElement>(null);
+  const courseFormRef = useRef<HTMLFormElement>(null);
 
   const savedFacilityNames = useMemo(() => {
     const names = new Map<string, string>();
@@ -343,6 +344,20 @@ export function CourseDialog({
   return (
     <Dialog open={open} onOpenChange={(next) => !next && !saving && onClose()}>
       <DialogScaffoldContent
+        onEscapeKeyDown={(event) => {
+          const target = event.target;
+          // The outer dialog handles Escape before the input's key handler.
+          // Keep the dialog open while the expanded Facility list handles Escape.
+          if (
+            target instanceof HTMLInputElement &&
+            courseFormRef.current?.contains(target) &&
+            /^facility-\d+$/.test(target.id) &&
+            target.getAttribute("role") === "combobox" &&
+            target.getAttribute("aria-expanded") === "true"
+          ) {
+            event.preventDefault();
+          }
+        }}
         className="w-[calc(100%-1rem)] motion-reduce:animate-none motion-reduce:transition-none sm:max-w-2xl [&_button]:min-h-11 [&_button]:min-w-11 [&_input]:min-h-11 [&_select]:min-h-11"
         overlayClassName="motion-reduce:animate-none motion-reduce:transition-none"
       >
@@ -352,7 +367,7 @@ export function CourseDialog({
             Add one to eight recurring meeting patterns.
           </DialogDescription>
         </DialogScaffoldHeader>
-        <form onSubmit={submit} className="contents" noValidate>
+        <form ref={courseFormRef} onSubmit={submit} className="contents" noValidate>
           <DialogScaffoldBody className="space-y-5 px-4 sm:px-6">
             {errorSummary ? (
               <div
