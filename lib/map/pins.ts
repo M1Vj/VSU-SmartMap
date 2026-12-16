@@ -259,7 +259,7 @@ export function getPinAssetForCategory(
   };
 }
 
-const BOARDING_HOUSE_PILL_COLOR = "#059669"; // emerald-600, matches boarding-house brand
+export const BOARDING_HOUSE_PILL_COLOR = "#059669"; // emerald-600, matches boarding-house brand
 const BOARDING_HOUSE_PILL_COLOR_SELECTED = "#047857"; // emerald-700
 const BOARDING_HOUSE_HOME_GLYPH =
   "M10 20v-6h4v6h5v-8h3L12 3 2 12h3v8z"; // same house path as residential pin

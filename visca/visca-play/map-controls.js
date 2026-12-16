@@ -4,6 +4,7 @@
  */
 
 import { fromMap, toMap } from './campus.js';
+import { sanitizePinColor } from './map-labels.js';
 import { move, nearestOpen, WORLD_BOUNDS } from './motion.js';
 
 export const MIN_MPP = 0.06;
@@ -258,7 +259,8 @@ export function createMapEngine() {
       const xz = exactLatLngToXZ(Number(item.lat), Number(item.lng));
       if (!xz) continue;
       seen.add(id);
-      out.push({ id, name, x: xz.x, z: xz.z });
+      const color = sanitizePinColor(item.color);
+      out.push(color ? { id, name, x: xz.x, z: xz.z, color } : { id, name, x: xz.x, z: xz.z });
     }
     return out;
   }
@@ -911,7 +913,8 @@ export function createMapEngine() {
     focusPlace,
     setFacilities(list, id) {
       facilities = prepareFacilities(list);
-      selectedId = id != null && facilities.some(f => f.id === id) ? id : null;
+      const nextId = id != null ? String(id) : null;
+      selectedId = nextId !== null && facilities.some(f => f.id === nextId) ? nextId : null;
     },
     selectFacility,
     beginExit,
@@ -1044,6 +1047,7 @@ export function layoutFacilityLabels(
     candidates.push({
       id: f.id,
       name: f.name,
+      color: sanitizePinColor(f.color),
       x: px,
       y: py,
       selected: isSelected,
@@ -1082,13 +1086,15 @@ export function layoutFacilityLabels(
     if (overlaps && !c.selected) continue;
 
     boxes.push(box);
-    accepted.push({
+    const label = {
       id: c.id,
       name: c.name,
       x: Math.round(c.x * 10) / 10,
       y: Math.round(c.y * 10) / 10,
       selected: c.selected,
-    });
+    };
+    if (c.color) label.color = c.color;
+    accepted.push(label);
   }
 
   return accepted;

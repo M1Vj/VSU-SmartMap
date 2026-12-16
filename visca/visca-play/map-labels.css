@@ -51,7 +51,7 @@
 }
 
 .vm-labels .vm-label.is-selected {
-  color: var(--vm-emerald-ink);
+  color: var(--vm-ink);
   font: 700 13px/17px system-ui, sans-serif;
   z-index: 3;
 }
@@ -61,13 +61,13 @@
   overflow-wrap: anywhere;
   text-overflow: clip;
   padding-top: 5px;
-  background: var(--vm-emerald);
-  border-color: var(--vm-emerald);
-  box-shadow: 0 0 0 1.5px var(--vm-surface), 0 3px 10px #06190f52;
+  background: var(--vm-surface);
+  border-color: var(--pin-color);
+  box-shadow: 0 0 0 1.5px var(--pin-color), 0 0 0 3.5px var(--vm-surface), 0 3px 10px #06190f52;
 }
 
 .vm-label.is-selected .vm-label-text::before {
-  background: currentColor;
+  background: var(--pin-color);
 }
 
 /* The foot stays on the projection even when the pill shifts at a side edge.
@@ -101,10 +101,14 @@
   box-shadow: 0 1px 3px #06190f66;
 }
 
+.vm-labels .vm-label.is-selected .vm-label-pin::after {
+  box-shadow: 0 0 0 1.5px var(--pin-color), 0 1px 4px #06190f66;
+}
+
 @media (hover: hover) {
   .vm-label:not(.is-selected):hover .vm-label-text {
     background: var(--vm-surface-hover);
-    border-color: var(--vm-emerald);
+    border-color: var(--pin-color);
   }
 }
 
@@ -143,8 +147,12 @@
 }
 
 .vm-labels .is-marker.is-selected::before,
-.vm-labels .is-marker:focus-visible::before,
 .vm-labels .is-marker:hover::before {
+  inset: 4px;
+  outline: 2px solid var(--pin-color);
+}
+
+.vm-labels .is-marker:focus-visible::before {
   inset: 4px;
   outline: 2px solid var(--vm-ring);
 }
@@ -181,7 +189,7 @@
 
   .vm-label.is-selected .vm-label-text {
     padding-top: 4px;
-    box-shadow: 0 0 0 1px var(--vm-surface), 0 1px 4px #06190f42;
+    box-shadow: 0 0 0 1px var(--pin-color), 0 0 0 2.5px var(--vm-surface), 0 1px 4px #06190f42;
   }
 
   /* Match 10px button padding so the anchor foot stays exactly 10px (LEADER) from the button. */
@@ -204,6 +212,10 @@
     box-shadow: none;
   }
 
+  .vm-labels .vm-label.is-selected .vm-label-pin::after {
+    box-shadow: 0 0 0 1px var(--pin-color);
+  }
+
   .vm-labels .vm-label.is-marker {
     padding: 0;
     contain: layout style paint;
@@ -217,8 +229,13 @@
   }
 
   .vm-labels .is-marker.is-selected::before,
-  .vm-labels .is-marker:focus-visible::before,
   .vm-labels .is-marker:hover::before {
+    inset: 5px;
+    border-width: 1.5px;
+    outline: 2px solid var(--pin-color);
+  }
+
+  .vm-labels .is-marker:focus-visible::before {
     inset: 5px;
     border-width: 1.5px;
     outline: 2px solid var(--vm-ring);
@@ -235,6 +252,11 @@
   .vm-label.is-selected .vm-label-text {
     border-color: Highlight;
     text-decoration: underline;
+  }
+
+  .vm-labels .is-marker.is-selected::before,
+  .vm-labels .is-marker:focus-visible::before {
+    outline-color: Highlight;
   }
 
   .vm-labels .vm-label:focus-visible .vm-label-text {

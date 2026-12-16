@@ -4,12 +4,20 @@ import {
   MAP_MAX_ZOOM,
   MAP_MIN_ZOOM,
 } from "@/lib/constants/map";
+import { FACILITY_CATEGORY_META } from "@/lib/constants/facilities";
+import { BOARDING_HOUSE_PILL_COLOR } from "@/lib/map/pins";
 import { isPointInsideVsuCampus } from "@/lib/map/vsu-campus-boundary";
+import type { FacilityCategory } from "@/lib/types/facility";
 import type { MapItem } from "@/lib/types/map";
 
 export const EARTH_METERS_PER_PIXEL_AT_ZOOM_0 = 156543.033928;
 export const MAX_CAMPUS_GPS_ACCURACY_METERS = 75;
 export const MAX_CAMPUS_GPS_AGE_MS = 30_000;
+export const BOARDING_HOUSE_PIN_COLOR = BOARDING_HOUSE_PILL_COLOR;
+/** Exact 2D fallback color when a facility has no recognized category (`MapMarker` defaults to `"academic"`). */
+export const DEFAULT_FACILITY_PIN_COLOR = FACILITY_CATEGORY_META.academic.color;
+
+const SAFE_HEX_COLOR_RE = /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i;
 
 /**
  * Geographic envelope covering VSU Visca campus facilities and the 3D terrain
@@ -27,6 +35,7 @@ export interface ViscaMapFacilityInput {
   name: string;
   lat: number;
   lng: number;
+  color?: string;
 }
 
 export interface ViscaMapStartOptions {
@@ -188,6 +197,30 @@ export function resolveLeafletSyncView(
   return { lat: detail.lat, lng: detail.lng, zoom };
 }
 
+export function sanitizePinColor(color: unknown): string | null {
+  if (typeof color !== "string") return null;
+  const trimmed = color.trim();
+  if (!SAFE_HEX_COLOR_RE.test(trimmed)) return null;
+  return trimmed.toLowerCase();
+}
+
+export function resolveFacilityPinColor(item: MapItem): string {
+  if (item.kind === "boarding_house") {
+    return BOARDING_HOUSE_PIN_COLOR;
+  }
+  const category = item.category;
+  if (
+    typeof category === "string" &&
+    Object.hasOwn(FACILITY_CATEGORY_META, category)
+  ) {
+    const color = sanitizePinColor(
+      FACILITY_CATEGORY_META[category as FacilityCategory].color,
+    );
+    if (color) return color;
+  }
+  return DEFAULT_FACILITY_PIN_COLOR;
+}
+
 export function toViscaMapFacilities(
   facilities: readonly MapItem[],
 ): ViscaMapFacilityInput[] {
@@ -206,6 +239,7 @@ export function toViscaMapFacilities(
       name: facility.name,
       lat: facility.coordinates.lat,
       lng: facility.coordinates.lng,
+      color: resolveFacilityPinColor(facility),
     });
   }
 
