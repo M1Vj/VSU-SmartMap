@@ -371,12 +371,18 @@
   /* Wide phones use the desktop Submit button, 2rem above the safe area. */
   :host { --vm-pad-bottom: calc(2rem + 56px + env(safe-area-inset-bottom, 0px)); }
   .vm-walk-pad { bottom: var(--vm-pad-bottom); }
-  /* Name pills clear the cutouts, the full-height rail and the raised pad.
+  /* Name pills clear the raised pad. Label code reads this once per layout change. */
+  .vm-labels {
+    padding-bottom: var(--vm-pad-bottom);
+  }
+}
+
+@media (max-height: 500px) and (orientation: landscape) {
+  /* Narrow and wide landscape phones clear the cutouts and the full-height rail.
      Label code reads these once per layout change. */
   .vm-labels {
     padding-left: calc(var(--campus-stack-left, var(--vm-safe-left)) + 52px);
     padding-right: var(--vm-safe-right);
-    padding-bottom: var(--vm-pad-bottom);
   }
 }
 

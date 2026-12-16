@@ -50,14 +50,32 @@ export function tiltToDegrees(radians: number): number {
 }
 
 /**
- * Exactly one map is visible: Leaflet until the renderer's first ready frame,
- * then the opaque 3D view at every tilt until it exits.
+ * Tilt band in which the 3D view crossfades over the aligned Leaflet map.
+ * A paused tilt inside this band settles to its nearest endpoint.
+ */
+export const TILT_BLEND_RADIANS = 0.22;
+export const TILT_SETTLE_SPLIT_RADIANS = TILT_BLEND_RADIANS / 2;
+
+/**
+ * Leaflet stays the only visible map until the renderer's first ready frame.
+ * After that the 3D view fades in with tilt across `TILT_BLEND_RADIANS`.
  */
 export function computeCampus3dOpacity(options: {
   ready: boolean;
   phase: "idle" | "loading" | "active" | "exiting";
+  tilt: number;
 }): number {
-  return options.ready && options.phase === "active" ? 1 : 0;
+  if (!options.ready || options.phase !== "active") return 0;
+  const u = clampTilt(options.tilt) / TILT_BLEND_RADIANS;
+  if (u >= 1) return 1;
+  return u * u * (3 - 2 * u);
+}
+
+/** Nearest stable tilt for a paused blend, or `null` when already stable. */
+export function resolveTiltSettleTarget(radians: number): number | null {
+  const tilt = clampTilt(radians);
+  if (tilt >= TILT_BLEND_RADIANS) return null;
+  return tilt < TILT_SETTLE_SPLIT_RADIANS ? MIN_TILT_RADIANS : TILT_BLEND_RADIANS;
 }
 
 function wrapAngleRad(rad: number): number {

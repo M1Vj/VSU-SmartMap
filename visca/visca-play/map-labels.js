@@ -34,6 +34,25 @@ const RE_TECH = /\bTechnology\b/g;
 const RE_BLDG_SUFFIX = / \((?:Bldg\.?|Building) [^)]+\)$/i;
 const RE_TRAILING_STOPWORD = /^(?:&|of|the|for|and|-)$/i;
 const RE_TRAILING_PUNCT = /[,;:]$/;
+const SAFE_HEX_COLOR_RE = /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i;
+
+export function sanitizePinColor(value) {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!SAFE_HEX_COLOR_RE.test(trimmed)) return null;
+  return trimmed.toLowerCase();
+}
+
+function applyPinColor(btn, color) {
+  const style = btn.style;
+  if (color !== null) {
+    if (typeof style.setProperty === 'function') style.setProperty('--pin-color', color);
+    else style['--pin-color'] = color;
+  } else {
+    if (typeof style.removeProperty === 'function') style.removeProperty('--pin-color');
+    else delete style['--pin-color'];
+  }
+}
 
 const defaultMeasure = (text, selected) => text.length * (selected ? 8 : 7);
 
@@ -91,6 +110,7 @@ function createWorkspace(initialCap = INITIAL_CAPACITY) {
     cap,
     ids: new Array(cap),
     names: new Array(cap),
+    colors: new Array(cap),
     slotRef: new Array(cap),
     hintSlots: new Array(cap),
     hintLen: 0,
@@ -152,6 +172,7 @@ function ensureCapacity(ws, needed) {
   labelled.set(ws.labelled);
   ws.ids.length = cap;
   ws.names.length = cap;
+  ws.colors.length = cap;
   ws.slotRef.length = cap;
   ws.hintSlots.length = cap;
   ws.srcIdx = srcIdx;
@@ -254,6 +275,7 @@ function projectInto(facilities, options, prevSet, prevArr, prevCount, ws, activ
 
   const ids = ws.ids;
   const names = ws.names;
+  const colors = ws.colors;
   const slotRef = ws.slotRef;
   const hintSlots = ws.hintSlots;
   const hintLen = active ? ws.hintLen : 0;
@@ -314,8 +336,15 @@ function projectInto(facilities, options, prevSet, prevArr, prevCount, ws, activ
     }
 
     const isSel = id === selectedKey;
+    const rawColor = f.color;
     ids[count] = id;
     names[count] = f.name;
+    colors[count] =
+      rawColor == null
+        ? null
+        : slot !== null && rawColor === slot.color
+          ? slot.color
+          : sanitizePinColor(rawColor);
     fxArr[count] = f.x;
     fzArr[count] = f.z;
     cx[count] = x;
@@ -654,7 +683,8 @@ export function layoutMapLabels(facilities, options = {}) {
   const out = new Array(labelCount);
   for (let i = 0; i < labelCount; i++) {
     const idx = ws.lblIdx[i];
-    out[i] = {
+    const color = ws.colors[idx];
+    const item = {
       id: ws.ids[idx],
       name: ws.names[idx],
       x: ws.cx[idx],
@@ -672,6 +702,8 @@ export function layoutMapLabels(facilities, options = {}) {
         bottom: ws.boxBottom[i],
       },
     };
+    if (color !== null) item.color = color;
+    out[i] = item;
   }
   return out;
 }
@@ -884,6 +916,7 @@ export function createMapLabels(layer, onSelect) {
       id: null,
       domId: null,
       name: '',
+      color: null,
       text: '',
       selected: false,
       marker: initialMarker,
@@ -908,7 +941,7 @@ export function createMapLabels(layer, onSelect) {
     return slot;
   }
 
-  function syncSlot(slot, id, name, selected, marker, text, below, width, offset, x, y, cx, cy) {
+  function syncSlot(slot, id, name, color, selected, marker, text, below, width, offset, x, y, cx, cy) {
     const btn = slot.btn;
     slot.x = cx;
     slot.y = cy;
@@ -924,6 +957,10 @@ export function createMapLabels(layer, onSelect) {
       slot.name = name;
       btn.title = name;
       btn.setAttribute('aria-label', name);
+    }
+    if (slot.color !== color) {
+      slot.color = color;
+      applyPinColor(btn, color);
     }
     if (slot.marker !== marker) {
       slot.marker = marker;
@@ -1146,6 +1183,7 @@ export function createMapLabels(layer, onSelect) {
 
     const ids = ws.ids;
     const names = ws.names;
+    const colors = ws.colors;
     const cx = ws.cx;
     const cy = ws.cy;
     const selected = ws.selected;
@@ -1180,6 +1218,7 @@ export function createMapLabels(layer, onSelect) {
         slot,
         id,
         names[idx],
+        colors[idx],
         isSel,
         false,
         lblText[i],
@@ -1225,8 +1264,16 @@ export function createMapLabels(layer, onSelect) {
       const px = cx[i];
       const py = cy[i];
       const isSel = selected[i] === 1;
+      const color = colors[i];
       let slot = slotRef[i];
-      if (slot !== null && slot.marker && !slot.hidden && slot.selected === isSel && slot.name === names[i]) {
+      if (
+        slot !== null &&
+        slot.marker &&
+        !slot.hidden &&
+        slot.selected === isSel &&
+        slot.name === names[i] &&
+        slot.color === color
+      ) {
         slot.x = px;
         slot.y = py;
         const tx = px - HALF_TARGET;
@@ -1250,6 +1297,7 @@ export function createMapLabels(layer, onSelect) {
         slot,
         id,
         names[i],
+        color,
         isSel,
         true,
         '',

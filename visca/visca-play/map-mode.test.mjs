@@ -89,7 +89,18 @@ function createFakeDom(width = 800, height = 600) {
       this.parentNode = null;
       this.attributes = new Map();
       this.dataset = {};
-      this.style = {};
+      const customProps = new Map();
+      this.style = {
+        setProperty(name, value) {
+          customProps.set(name, String(value));
+        },
+        removeProperty(name) {
+          customProps.delete(name);
+        },
+        getPropertyValue(name) {
+          return customProps.get(name) ?? '';
+        },
+      };
       this.hidden = false;
       this.textContent = '';
       this.value = '0';
@@ -2742,6 +2753,63 @@ test('phone gestures starting on a pin pan and pinch without activating it, then
   el.disconnectedCallback();
 });
 
+test('pin touch released over a shadow control inside a bubble-blocking overlay never leaves a stale pointer', () => {
+  for (const type of ['pointerup', 'pointercancel']) {
+    const { dom, stub, el, canvas } = mountTestMap({
+      initialTilt: 0.5, reducedMotion: false,
+      facilities: [{ id: 'library', name: 'Library', ...toMap({ x: 20, z: -10 }) }],
+    }, { width: 410, height: 710 });
+    const overlay = new dom.win.constructor('div', dom.doc);
+    let blocked = 0;
+    overlay.addEventListener(type, e => { blocked += 1; e.stopPropagation(); });
+    el.shadowRoot.parentNode = el;
+    el.parentNode = overlay;
+    overlay.parentNode = dom.win;
+    const pin = el.shadowRoot.querySelector('.vm-labels').children.find(b => !b.hidden);
+    const zoomIn = el.shadowRoot.querySelector('[data-action="zoom-in"]');
+    const selected = [];
+    el.addEventListener('visca-map-select', e => selected.push(e.detail.id));
+    const touch = (target, evType, x, id = 1) => {
+      const ev = new dom.FakeEvent(evType, {
+        pointerType: 'touch', isPrimary: id === 1, pointerId: id, button: 0,
+        clientX: x, clientY: 330, bubbles: true,
+      });
+      target.dispatchEvent(ev);
+      return ev;
+    };
+    touch(pin, 'pointerdown', 190);
+    touch(pin, 'pointermove', 233);
+    dom.stepFrames(1, 16);
+    pin.hidden = true;
+    dom.advanceClock(200);
+    touch(zoomIn, type, 233);
+    assert.equal(blocked, 1, 'overlay still receives the bubbling release');
+    pin.hidden = false;
+
+    dom.stepFrames(30, 16);
+    const before = stub.frames.at(-1);
+    touch(canvas, 'pointerdown', 200, 2);
+    touch(canvas, 'pointermove', 260, 2);
+    dom.stepFrames(1, 16);
+    const after = stub.frames.at(-1);
+    assert.equal(after.mpp, before.mpp, `${type}: next touch must pan, not pinch against a stale pointer`);
+    assert.notEqual(after.x, before.x, `${type}: next touch pans`);
+    touch(canvas, 'pointermove', 157, 2);
+    dom.stepFrames(1, 16);
+    dom.advanceClock(200);
+    touch(canvas, 'pointerup', 157, 2);
+
+    dom.stepFrames(200, 16);
+    const nextPin = el.shadowRoot.querySelector('.vm-labels').children.find(b => !b.hidden && b.dataset.id === 'library');
+    assert.ok(nextPin, `${type}: pin visible again after re-layout`);
+    touch(nextPin, 'pointerdown', 190);
+    touch(nextPin, 'pointerup', 190);
+    nextPin.dispatchEvent(new dom.FakeEvent('click', { detail: 1, bubbles: true }));
+    assert.deepEqual(selected, ['library'], `${type}: next pin tap still opens`);
+    el.disconnectedCallback();
+  }
+});
+
 test('right-drag starts over pins and blank map without accidental selection, while normal pin clicks keep working', () => {
   const p1 = toMap({ x: 20, z: -10 });
   const p2 = toMap({ x: 80, z: -10 });
@@ -3048,4 +3116,78 @@ test('phone label-layer padding changes refresh cached margins without host resi
     el.disconnectedCallback();
     assert.equal(dom.getResizeObservers().length, 0);
   }
+});
+
+test('facility category colors flow from start/setFacilities through map-controls to DOM pins and update reused slots safely', () => {
+  const dom = createFakeDom(800, 600);
+  const { makeMapView } = createStubView();
+  const ViscaMap = createViscaMapClass({
+    makeMapView,
+    BaseElement: dom.FakeHTMLElement,
+    runtimeDeps: {
+      now: dom.now,
+      requestFrame: dom.requestFrame,
+      cancelFrame: dom.cancelFrame,
+      win: dom.win,
+      doc: dom.doc,
+    },
+  });
+  const el = new ViscaMap();
+  el.connectedCallback();
+
+  const p1 = toMap({ x: 0, z: 0 });
+  const p2 = toMap({ x: 90, z: 0 });
+  const p3 = toMap({ x: -230, z: -170 }); // inside viewport margins -> marker dot
+  const p4 = toMap({ x: -90, z: 0 });
+
+  el.start({
+    lat: p1.lat,
+    lng: p1.lng,
+    mpp: 0.6,
+    reducedMotion: true,
+    facilities: [
+      { id: 'f-med', name: 'VSU Infirmary', lat: p1.lat, lng: p1.lng, color: '#EF4444' },
+      { id: 'f-bh', name: 'Green Gate Boarding House', lat: p2.lat, lng: p2.lng, color: '#059669' },
+      { id: 'f-dot', name: 'Corner Kiosk', lat: p3.lat, lng: p3.lng, color: '#eab308' },
+      { id: 'f-bad', name: 'Untrusted', lat: p4.lat, lng: p4.lng, color: 'javascript:alert(1)' },
+    ],
+    selectedId: 'f-med',
+  });
+
+  const pinOf = id =>
+    el.shadowRoot.querySelector('.vm-labels').children.find(b => !b.hidden && b.dataset.id === id);
+
+  const medPin = pinOf('f-med');
+  const bhPin = pinOf('f-bh');
+  const dotPin = pinOf('f-dot');
+  const badPin = pinOf('f-bad');
+
+  assert.equal(medPin.style.getPropertyValue('--pin-color'), '#ef4444');
+  assert.equal(medPin.classList.contains('is-selected'), true);
+  assert.equal(bhPin.style.getPropertyValue('--pin-color'), '#059669');
+  assert.equal(dotPin.classList.contains('is-marker'), true);
+  assert.equal(dotPin.style.getPropertyValue('--pin-color'), '#eab308');
+  assert.equal(badPin.style.getPropertyValue('--pin-color'), '');
+
+  // setFacilities updates colors on reused slots by id (both pill and dot) and clears removed colors.
+  el.setFacilities(
+    [
+      { id: 'f-med', name: 'VSU Infirmary', lat: p1.lat, lng: p1.lng, color: '#3b82f6' },
+      { id: 'f-bh', name: 'Green Gate Boarding House', lat: p2.lat, lng: p2.lng },
+      { id: 'f-dot', name: 'Corner Kiosk', lat: p3.lat, lng: p3.lng, color: '#ec4899' },
+      { id: 'f-bad', name: 'Untrusted', lat: p4.lat, lng: p4.lng, color: '#10b981' },
+    ],
+    'f-dot',
+  );
+  dom.stepFrames(2, 16);
+
+  assert.equal(pinOf('f-med'), medPin, 'pill button should be reused by id');
+  assert.equal(pinOf('f-dot'), dotPin, 'dot marker button should be reused by id');
+  assert.equal(medPin.style.getPropertyValue('--pin-color'), '#3b82f6');
+  assert.equal(bhPin.style.getPropertyValue('--pin-color'), '');
+  assert.equal(dotPin.style.getPropertyValue('--pin-color'), '#ec4899');
+  assert.equal(dotPin.classList.contains('is-selected'), true);
+  assert.equal(badPin.style.getPropertyValue('--pin-color'), '#10b981');
+
+  el.disconnectedCallback();
 });

@@ -1309,7 +1309,7 @@ export function mountMapMode(root, host, deps = {}) {
         },
         { signal, capture: true },
       );
-      win.addEventListener(ev, onPointerEnd, { signal });
+      win.addEventListener(ev, onPointerEnd, { signal, capture: true });
     }
     canvas.addEventListener('lostpointercapture', onPointerEnd, { signal });
 

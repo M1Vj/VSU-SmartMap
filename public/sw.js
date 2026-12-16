@@ -5,8 +5,10 @@ const PREVIOUS_TILE_CACHE_NAME = 'map-tiles-v1';
 const TILE_CACHE_NAME = 'map-tiles-v2';
 const MAP_ASSET_CACHE_NAME = 'map-assets-v1';
 const VISCA_BUNDLE_PATH = '/visca-play/game.js';
-const VISCA_BUNDLE_SHA256 = 'b316809471ab280585576544c1163cedfed60102c2fd114a185c3eae219aa321';
+const VISCA_BUNDLE_SHA256 = '05b4aeac4a3989a24cd241af68a7854440c10965a735413a6b342fc6a3439eff';
 const VISCA_BUNDLE_CACHE_NAME = `vsu-smartmap-visca-${VISCA_BUNDLE_SHA256}`;
+const VISCA_BUNDLE_CACHE_NAME_PATTERN = /^vsu-smartmap-visca-([0-9a-f]{64})$/;
+const MAX_LEGACY_VISCA_BUNDLE_CACHE_CHECKS = 4;
 const VISCA_BUNDLE_CACHE_STATUS_REQUEST_TYPE = 'INSPECT_VISCA_BUNDLE_CACHE';
 const VISCA_BUNDLE_CACHE_STATUS_RESPONSE_TYPE = 'VISCA_BUNDLE_CACHE_STATUS';
 const TILE_CACHE_MAX_ENTRIES = 400;
@@ -489,8 +491,9 @@ async function validateViscaBundleResponse(response, options = {}) {
   if (!isExecutableJsBuffer(buffer)) {
     return { cacheable: false, reason: 'non-js-body' };
   }
+  const expectedDigest = options.expectedDigest || VISCA_BUNDLE_SHA256;
   const digest = await computeSha256Hex(buffer);
-  if (!digest || digest !== VISCA_BUNDLE_SHA256) {
+  if (!digest || digest !== expectedDigest) {
     return { cacheable: false, reason: 'digest-mismatch' };
   }
   return { cacheable: true, reason: 'ok' };
@@ -526,6 +529,49 @@ async function precacheViscaBundle() {
     throw new Error(`Rejected ${VISCA_BUNDLE_PATH} precache response (${validation.reason})`);
   }
   await putForPrecache(viscaCache, cacheKey, response);
+}
+
+async function hasVerifiedLegacyViscaBundle() {
+  const cacheNames = await runBoundedPrecacheOperation(
+    'list caches for previous 3D map bundle',
+    () => caches.keys()
+  );
+  if (!Array.isArray(cacheNames)) return false;
+
+  const legacyCaches = cacheNames
+    .filter((name) => name !== VISCA_BUNDLE_CACHE_NAME)
+    .map((name) => ({ name, match: VISCA_BUNDLE_CACHE_NAME_PATTERN.exec(name) }))
+    .filter(({ match }) => match)
+    .slice(0, MAX_LEGACY_VISCA_BUNDLE_CACHE_CHECKS);
+  const cacheKey = getCanonicalViscaBundleCacheKey();
+
+  for (const { name, match } of legacyCaches) {
+    const legacyCache = await runBoundedPrecacheOperation(
+      `open ${name} for upgrade check`,
+      () => caches.open(name)
+    );
+    const cached = await runBoundedPrecacheOperation(
+      `read ${cacheKey.url} from ${name}`,
+      () => legacyCache.match(cacheKey, { ignoreVary: true })
+    );
+    if (!cached) continue;
+    const validation = await validateViscaBundleResponse(cached, {
+      bounded: true,
+      expectedDigest: match[1],
+    });
+    if (validation.cacheable) return true;
+  }
+  return false;
+}
+
+async function shouldPreservePreviousViscaBundle() {
+  if (!self.registration || !self.registration.active) return false;
+  try {
+    return await hasVerifiedLegacyViscaBundle();
+  } catch (error) {
+    console.warn('[service-worker] Previous 3D map bundle check failed.', error);
+    return false;
+  }
 }
 
 async function handleViscaBundleRequest(request, url) {
@@ -657,8 +703,9 @@ async function inspectViscaBundleCacheStatus() {
 }
 
 async function precacheStaticAssets() {
-  const viscaBundleTask = precacheViscaBundle().catch((error) => {
+  const viscaBundleTask = precacheViscaBundle().then(() => true, (error) => {
     console.warn(`[service-worker] Optional 3D map bundle skipped: ${VISCA_BUNDLE_PATH}`, error);
+    return false;
   });
   const [staticCache, htmlCache] = await Promise.all([
     runBoundedPrecacheOperation(`open ${CACHE_NAME}`, () => caches.open(CACHE_NAME)),
@@ -670,7 +717,7 @@ async function precacheStaticAssets() {
       precacheStaticAsset(asset, htmlCache, staticCache, optionalAssetTasks)
     )
   );
-  await viscaBundleTask;
+  const viscaBundleCached = await viscaBundleTask;
   const failures = results
     .map((result, index) => ({ result, asset: STATIC_ASSETS[index] }))
     .filter(({ result }) => result.status === 'rejected');
@@ -687,6 +734,10 @@ async function precacheStaticAssets() {
       console.error(`[service-worker] Required precache asset failed: ${asset}`, result.reason);
     });
     throw new Error(`Failed to precache ${requiredFailures.length} required static asset(s)`);
+  }
+
+  if (!viscaBundleCached && await shouldPreservePreviousViscaBundle()) {
+    throw new Error('Keeping the active worker because the new 3D map bundle could not be cached');
   }
 }
 
