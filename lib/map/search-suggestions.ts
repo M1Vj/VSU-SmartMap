@@ -55,13 +55,13 @@ export function normalizeSearchCode(value: string | null | undefined) {
 
 /** Official alternate names for the main-campus library, not the IHS or Old Library. */
 export function matchesMainLibraryAlias(
-  facility: { code?: string; category?: string; name: string },
+  facility: { code?: string; category?: string; name: string; slug?: string },
   term: string,
 ) {
-  if (!term || facility.category !== "library" || facility.code !== "LIB") {
-    return false;
-  }
+  if (!term || facility.category !== "library") return false;
   if (!["vsu library", "vsu new library"].includes(normalize(facility.name))) return false;
+  // Public catalog rows can omit the code. Only the main library slug can stand in for it.
+  if (facility.code ? facility.code !== "LIB" : facility.slug !== "vsu-library") return false;
   return ["vsu learning commons", "university learning commons"].some((alias) => alias.includes(term));
 }
 

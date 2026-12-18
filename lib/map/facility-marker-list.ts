@@ -5,6 +5,7 @@ function markerKey(facility: Facility) {
   return [
     facility.id,
     facility.code ?? "",
+    facility.slug,
     facility.name,
     facility.category,
     facility.coordinates.lat,

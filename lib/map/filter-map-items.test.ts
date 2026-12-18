@@ -80,3 +80,27 @@ test("full university alias resolves only the eligible map facility", () => {
     ["old"],
   );
 });
+
+test("finds uncoded main-library pins without matching a different slug or code", () => {
+  const library: FacilityMapItem = {
+    id: "uncoded",
+    name: "VSU Library",
+    slug: "vsu-library",
+    category: "library",
+    coordinates: { lat: 10.74, lng: 124.79 },
+  };
+  const rows: FacilityMapItem[] = [
+    library,
+    { ...library, id: "other-slug", slug: "other-library" },
+    { ...library, id: "lookalike", code: "L-I-B" },
+    { ...library, id: "old-library", name: "Old Library" },
+    { ...library, id: "wrong-category", category: "academic" },
+  ];
+  for (const query of ["Learning Commons", "University Learning Commons"]) {
+    assert.deepEqual(
+      filterMapItems(rows, query, ["library", "academic"]).results.map(({ id }) => id),
+      ["uncoded"],
+    );
+    assert.deepEqual(filterMapItems(rows, query, ["academic"]).results, []);
+  }
+});

@@ -219,3 +219,23 @@ test("alias requires the main library name and category independently", () => {
     ["new-lib"],
   );
 });
+
+test("uses the canonical main-library slug only when its code is missing", () => {
+  const library = {
+    ...facility({ id: "uncoded", name: "VSU Library", category: "library" }),
+    slug: "vsu-library",
+  };
+  const rows = [
+    library,
+    { ...library, id: "other-slug", slug: "other-library" },
+    { ...library, id: "lookalike", code: "L-I-B" },
+    { ...library, id: "old-library", name: "Old Library" },
+    { ...library, id: "wrong-category", category: "academic" as const },
+  ];
+  for (const query of ["Learning Commons", "University Learning Commons"]) {
+    assert.deepEqual(
+      getSearchSuggestions({ facilities: rows, query }).map(({ facility, matchType }) => [facility.id, matchType]),
+      [["uncoded", "alias"]],
+    );
+  }
+});
