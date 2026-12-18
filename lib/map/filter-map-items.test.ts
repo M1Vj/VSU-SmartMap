@@ -61,3 +61,22 @@ test("the official alias respects category filters and distinct libraries", () =
   assert.deepEqual(filterMapItems(places, "IHS Library", ["library"]).results.map((x) => x.id), ["ihs"]);
   assert.deepEqual(filterMapItems(places, "LIB", ["library"]).results.map((x) => x.id), ["lib", "ihs", "lookalike"]);
 });
+
+test("full university alias resolves only the eligible map facility", () => {
+  const coordinates = { lat: 10.74, lng: 124.79 };
+  const places: FacilityMapItem[] = [
+    { id: "new-lib", code: "LIB", name: "VSU New Library", category: "library", coordinates },
+    { id: "wrong-name", code: "LIB", name: "Other Library", category: "library", coordinates },
+    { id: "wrong-category", code: "LIB", name: "VSU Library", category: "academic", coordinates },
+    { id: "old", code: "OLDLIB", name: "Old Library", category: "library", coordinates },
+  ];
+  const categories = ["library", "academic"] as const;
+  assert.deepEqual(
+    filterMapItems(places, "University Learning Commons", [...categories]).results.map((item) => item.id),
+    ["new-lib"],
+  );
+  assert.deepEqual(
+    filterMapItems(places, "Old Library", ["library"]).results.map((item) => item.id),
+    ["old"],
+  );
+});

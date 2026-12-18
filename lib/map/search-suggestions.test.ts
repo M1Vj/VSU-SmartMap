@@ -205,3 +205,17 @@ test("official Learning Commons queries match only the main library", () => {
   assert.deepEqual(getSearchSuggestions({ facilities: rows, query: "IHS Library" }).map((x) => x.facility.id), ["ihs"]);
   assert.deepEqual(getSearchSuggestions({ facilities: rows, query: "Old Library" }).map((x) => x.facility.id), ["old"]);
 });
+
+test("alias requires the main library name and category independently", () => {
+  const rows = [
+    facility({ id: "new-lib", name: "VSU New Library", code: "LIB", category: "library" }),
+    facility({ id: "wrong-name", name: "Other Library", code: "LIB", category: "library" }),
+    facility({ id: "wrong-category", name: "VSU Library", code: "LIB", category: "academic" }),
+  ];
+  assert.deepEqual(
+    getSearchSuggestions({ facilities: rows, query: "University Learning Commons" }).map(
+      ({ facility: { id } }) => id,
+    ),
+    ["new-lib"],
+  );
+});
