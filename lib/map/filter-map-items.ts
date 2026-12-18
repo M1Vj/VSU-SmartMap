@@ -2,6 +2,7 @@ import type { MapItem } from "@/lib/types/map";
 import type { FacilityCategory } from "@/lib/types/facility";
 import {
   boundSearchQuery,
+  matchesMainLibraryAlias,
   normalizeSearchCode,
 } from "@/lib/map/search-suggestions";
 
@@ -33,7 +34,8 @@ export function filterMapItems(
       (item.code && codeTerm.length > 0
         ? normalizeSearchCode(item.code).includes(codeTerm)
         : false) ||
-      (item.description ? item.description.toLowerCase().includes(normalizedTerm) : false);
+      (item.description ? item.description.toLowerCase().includes(normalizedTerm) : false) ||
+      matchesMainLibraryAlias(item, normalizedTerm);
 
     const matchesRoomSearch = roomMatchedIds?.has(item.id) ?? false;
 
