@@ -189,3 +189,19 @@ test("getSearchSuggestions caps results at eight", () => {
 
   assert.equal(suggestions.length, 8);
 });
+
+
+test("official Learning Commons queries match only the main library", () => {
+  const rows = [
+    facility({ id: "lib", name: "VSU Library", code: "LIB", category: "library" }),
+    facility({ id: "lookalike", name: "VSU Library", code: "L-I-B", category: "library" }),
+    facility({ id: "ihs", name: "IHS Library", code: "IHSLIB", category: "library" }),
+    facility({ id: "old", name: "Old Library", code: "OLDLIB", category: "library" }),
+  ];
+  for (const query of ["Learning Commons", "  VSU LEARNING COMMONS  ", "University Learning Commons"]) {
+    const result = getSearchSuggestions({ facilities: rows, query });
+    assert.deepEqual(result.map(({ facility, matchType }) => [facility.id, matchType]), [["lib", "alias"]]);
+  }
+  assert.deepEqual(getSearchSuggestions({ facilities: rows, query: "IHS Library" }).map((x) => x.facility.id), ["ihs"]);
+  assert.deepEqual(getSearchSuggestions({ facilities: rows, query: "Old Library" }).map((x) => x.facility.id), ["old"]);
+});

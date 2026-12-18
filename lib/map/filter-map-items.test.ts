@@ -48,3 +48,16 @@ test("bounds oversized map filter terms", () => {
     ["long"],
   );
 });
+
+
+test("the official alias respects category filters and distinct libraries", () => {
+  const places: FacilityMapItem[] = [
+    { id: "lib", code: "LIB", name: "VSU Library", category: "library", coordinates: { lat: 10.74, lng: 124.79 } },
+    { id: "ihs", code: "IHSLIB", name: "IHS Library", category: "library", coordinates: { lat: 10.73, lng: 124.79 } },
+    { id: "lookalike", code: "L-I-B", name: "VSU Library", category: "library", coordinates: { lat: 10.72, lng: 124.79 } },
+  ];
+  assert.deepEqual(filterMapItems(places, "Learning Commons", ["library"]).results.map((x) => x.id), ["lib"]);
+  assert.deepEqual(filterMapItems(places, "Learning Commons", ["academic"]).results, []);
+  assert.deepEqual(filterMapItems(places, "IHS Library", ["library"]).results.map((x) => x.id), ["ihs"]);
+  assert.deepEqual(filterMapItems(places, "LIB", ["library"]).results.map((x) => x.id), ["lib", "ihs", "lookalike"]);
+});

@@ -53,6 +53,18 @@ export function normalizeSearchCode(value: string | null | undefined) {
   return value?.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "") ?? "";
 }
 
+/** Official alternate names for the main-campus library, not the IHS or Old Library. */
+export function matchesMainLibraryAlias(
+  facility: { code?: string; category?: string; name: string },
+  term: string,
+) {
+  if (!term || facility.category !== "library" || facility.code !== "LIB") {
+    return false;
+  }
+  if (!["vsu library", "vsu new library"].includes(normalize(facility.name))) return false;
+  return ["vsu learning commons", "university learning commons"].some((alias) => alias.includes(term));
+}
+
 function getRoomFacilityId(room: RoomSearchSource) {
   return room.facility?.id ?? room.facility_id ?? room.facilityId ?? null;
 }
@@ -140,7 +152,7 @@ export function getSearchSuggestions({
     } else if (name.includes(term)) {
       matchType = "name";
       score = 60;
-    } else if (description.includes(term)) {
+    } else if (description.includes(term) || matchesMainLibraryAlias(facility, term)) {
       matchType = "alias";
       score = 55;
     } else if (roomMatches.has(facility.id)) {
