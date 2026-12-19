@@ -24,6 +24,30 @@ test.describe("Broad map interaction smoke", () => {
     }
   });
 
+  test("returns keyboard focus to Settings after dismissing Report a Bug", async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await openMap(page);
+
+    const settings = page.getByRole("button", { name: "Settings", exact: true });
+    const reportItem = page.getByRole("menuitem", { name: "Report a Bug", exact: true });
+    const report = page.getByRole("dialog", { name: "Report a Bug", exact: true });
+
+    await settings.press("Enter");
+    await reportItem.press("Enter");
+    await expect(report).toBeVisible();
+    await report.getByRole("button", { name: "Cancel", exact: true }).press("Enter");
+    await expect(report).toHaveCount(0);
+    await expect(settings).toBeFocused();
+
+    await page.keyboard.press("Enter");
+    await expect(reportItem).toBeVisible();
+    await reportItem.press("Enter");
+    await expect(report).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(report).toHaveCount(0);
+    await expect(settings).toBeFocused();
+  });
+
   test("keeps controls, individual dots, and map interactions working in one session", async ({ page }) => {
     await page.setViewportSize(mobileViewport);
     await openMap(page);
