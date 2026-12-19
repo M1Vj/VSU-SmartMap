@@ -59,6 +59,7 @@ test.describe("Broad map interaction smoke", () => {
       const settings = page.getByRole("button", { name: "Settings", exact: true });
       const reportItem = page.getByRole("menuitem", { name: "Report a Bug", exact: true });
       const report = page.getByRole("dialog", { name: "Report a Bug", exact: true });
+      const focusedReport = report.and(page.locator(":focus-within"));
       const navigationTabs = page.getByRole("menuitem", { name: "Navigation tabs", exact: true });
       const tabsFor = (width: number) =>
         navigationTabs.and(
@@ -69,9 +70,9 @@ test.describe("Broad map interaction smoke", () => {
       await settings.press("Enter");
       await expect(tabsFor(direction.from.width)).toBeVisible();
       await reportItem.press("Enter");
-      await expect(report).toBeVisible();
+      await expect(focusedReport).toBeVisible();
       await page.setViewportSize(direction.to);
-      await expect(report).toBeVisible();
+      await expect(focusedReport).toBeVisible();
       await page.keyboard.press("Escape");
       await expect(report).toHaveCount(0);
       await expect(settings).toBeVisible();
@@ -81,7 +82,7 @@ test.describe("Broad map interaction smoke", () => {
       await expect(reportItem).toBeVisible();
       await expect(tabsFor(direction.to.width)).toBeVisible();
       await reportItem.press("Enter");
-      await expect(report).toBeVisible();
+      await expect(focusedReport).toBeVisible();
       await page.keyboard.press("Escape");
       await expect(report).toHaveCount(0);
       await expect(settings).toBeFocused();
