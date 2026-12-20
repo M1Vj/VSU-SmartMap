@@ -32,6 +32,7 @@ test.describe("Broad map interaction smoke", () => {
     const reportItem = page.getByRole("menuitem", { name: "Report a Bug", exact: true });
     const report = page.getByRole("dialog", { name: "Report a Bug", exact: true });
 
+    await expect(settings).toBeEnabled();
     await settings.press("Enter");
     await reportItem.press("Enter");
     await expect(report).toBeVisible();
