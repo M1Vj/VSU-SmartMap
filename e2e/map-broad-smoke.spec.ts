@@ -72,6 +72,12 @@ test.describe("Broad map interaction smoke", () => {
       await reportItem.press("Enter");
       await expect(focusedReport).toBeVisible();
       await page.setViewportSize(direction.to);
+      // The trigger is aria-hidden while the dialog is modal. Its DOM attribute
+      // records the Settings component's rendered layout, not just the viewport.
+      await expect(page.locator('button[aria-label="Settings"]')).toHaveAttribute(
+        "data-settings-layout",
+        direction.to.width <= 767 ? "compact" : "desktop",
+      );
       await expect(focusedReport).toBeVisible();
       await page.keyboard.press("Escape");
       await expect(report).toHaveCount(0);
