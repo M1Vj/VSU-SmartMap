@@ -47,13 +47,16 @@ function runFixture(envFile: string | null | typeof envDirectory, fail = "") {
     const envPath = join(root, ".env.local");
     if (envFile === envDirectory) mkdirSync(envPath);
     else if (envFile !== null) writeFileSync(envPath, envFile);
-    const result = spawnSync("npm run dev:bootstrap", {
-      shell: true, cwd: root, encoding: "utf8", timeout: 30_000,
-      env: {
-        PATH: process.env.PATH, SystemRoot: process.env.SystemRoot,
-        HOME: root, USERPROFILE: root, npm_config_offline: "true",
-        npm_config_update_notifier: "false", FAIL_STEP: fail,
-      },
+    const env: NodeJS.ProcessEnv = {
+      NODE_ENV: "test", HOME: root, USERPROFILE: root, npm_config_offline: "true",
+      npm_config_update_notifier: "false", FAIL_STEP: fail,
+    };
+    for (const name of ["PATH", "SystemRoot"]) {
+      const value = process.env[name];
+      if (value !== undefined) env[name] = value;
+    }
+    const result = spawnSync("npm run dev:bootstrap", [], {
+      shell: true, cwd: root, encoding: "utf8", timeout: 30_000, env,
     });
     assert.ifError(result.error);
     assert.doesNotMatch(result.stdout + result.stderr, /example\.invalid/);
