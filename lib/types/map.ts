@@ -7,6 +7,7 @@ export type FacilityMapItem = {
   readonly id: string;
   readonly name: string;
   readonly code?: string;
+  readonly slug?: string;
   readonly description?: string;
   readonly category?: FacilityCategory;
   readonly hasRooms?: boolean;

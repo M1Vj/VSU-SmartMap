@@ -48,3 +48,19 @@ test("groupMatchedRoomsByFacility groups normalized room matches and deduplicate
 
   assert.equal(groupMatchedRoomsByFacility(rooms, "i").size, 0);
 });
+
+test("matches the same main-library aliases as the header without aliasing other cards", () => {
+  const library = {
+    name: "VSU Library",
+    category: "library" as const,
+    slug: "vsu-library",
+  };
+  for (const query of ["Learning Commons", "University Learning Commons"]) {
+    assert.equal(facilityMatchesDirectorySearch(library, query), true);
+    assert.equal(facilityMatchesDirectorySearch({ ...library, code: "LIB", slug: "legacy" }, query), true);
+    assert.equal(facilityMatchesDirectorySearch({ ...library, code: "L-I-B" }, query), false);
+    assert.equal(facilityMatchesDirectorySearch({ ...library, slug: "old-library" }, query), false);
+    assert.equal(facilityMatchesDirectorySearch({ ...library, name: "IHS Library" }, query), false);
+    assert.equal(facilityMatchesDirectorySearch({ ...library, category: "academic" }, query), false);
+  }
+});

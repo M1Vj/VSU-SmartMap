@@ -1,4 +1,6 @@
 import {
+  boundSearchQuery,
+  matchesMainLibraryAlias,
   normalizeSearchCode,
   roomMatchesSearch,
   type RoomSearchSource,
@@ -26,7 +28,8 @@ export function hasActiveDirectoryFilters(
 }
 
 export function facilityMatchesDirectorySearch(
-  facility: Pick<Facility, "name" | "code" | "description">,
+  facility: Pick<Facility, "name" | "code" | "description"> &
+    Partial<Pick<Facility, "category" | "slug">>,
   searchQuery: string,
 ): boolean {
   const trimmed = searchQuery.trim();
@@ -36,7 +39,8 @@ export function facilityMatchesDirectorySearch(
   if (
     facility.name.toLowerCase().includes(searchLower) ||
     facility.code?.toLowerCase().includes(searchLower) ||
-    facility.description?.toLowerCase().includes(searchLower)
+    facility.description?.toLowerCase().includes(searchLower) ||
+    matchesMainLibraryAlias(facility, boundSearchQuery(trimmed).toLowerCase())
   ) {
     return true;
   }
