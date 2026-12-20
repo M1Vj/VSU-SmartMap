@@ -1,0 +1,92 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import {
+  copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+
+const key = "NEXT_PUBLIC_SUPABASE_URL=";
+const local = key + "http://localhost:57321";
+const hosted = key + "https://example.invalid:57321";
+const script = JSON.parse(readFileSync("package.json", "utf8")).scripts["dev:bootstrap"];
+const envDirectory = Symbol("directory");
+const refusal = "Cannot bootstrap: check that .env.local is readable and NEXT_PUBLIC_SUPABASE_URL " +
+  "points to local Supabase on port 57321. This command did not start or reset the local database.";
+
+// Use the actual entry point, never the real database commands or seeder.
+function runFixture(envFile: string | null | typeof envDirectory, fail = "") {
+  const safeSteps = new Set([
+    "node tools/dev/bootstrap-preflight.mjs", "npm run db:start",
+    "npm run db:reset", "node tools/dev/bootstrap-local.mjs",
+  ]);
+  for (const step of script.split(" && ")) assert.ok(safeSteps.has(step));
+  const root = mkdtempSync(join(tmpdir(), "smartmap-preflight-"));
+  try {
+    const tools = join(root, "tools/dev");
+    mkdirSync(tools, { recursive: true });
+    for (const file of ["bootstrap-preflight.mjs", "bootstrap-env.mjs", "local-supabase.mjs"]) {
+      copyFileSync(join("tools/dev", file), join(tools, file));
+    }
+    writeFileSync(join(root, "package.json"), JSON.stringify({
+      private: true,
+      scripts: {
+        "dev:bootstrap": script,
+        "db:start": "node mark.mjs start",
+        "db:reset": "node mark.mjs reset",
+      },
+    }));
+    writeFileSync(join(root, "mark.mjs"), [
+      'import { appendFileSync } from "node:fs";',
+      'const step = process.argv[2] || "seed";',
+      'appendFileSync("steps", step + "\\n");',
+      'if (step === process.env.FAIL_STEP) process.exitCode = 1;',
+    ].join("\n"));
+    copyFileSync(join(root, "mark.mjs"), join(tools, "bootstrap-local.mjs"));
+    const envPath = join(root, ".env.local");
+    if (envFile === envDirectory) mkdirSync(envPath);
+    else if (envFile !== null) writeFileSync(envPath, envFile);
+    const result = spawnSync("npm run dev:bootstrap", {
+      shell: true, cwd: root, encoding: "utf8", timeout: 30_000,
+      env: {
+        PATH: process.env.PATH, SystemRoot: process.env.SystemRoot,
+        HOME: root, USERPROFILE: root, npm_config_offline: "true",
+        npm_config_update_notifier: "false", FAIL_STEP: fail,
+      },
+    });
+    assert.ifError(result.error);
+    assert.doesNotMatch(result.stdout + result.stderr, /example\.invalid/);
+    if (envFile === envDirectory) assert.deepEqual(readdirSync(envPath), []);
+    else assert.equal(existsSync(envPath) ? readFileSync(envPath, "utf8") : null, envFile);
+    const steps = join(root, "steps");
+    return {
+      status: result.status,
+      diagnostic: result.stderr.split(/\r?\n/).find((line) => line.startsWith("Cannot bootstrap:")) ?? null,
+      markers: existsSync(steps) ? readFileSync(steps, "utf8").trim().split("\n") : [],
+    };
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+test("an unusable .env.local stops bootstrap before any stack command", () => {
+  const inputs: Array<string | typeof envDirectory> = [hosted, "OTHER=fixture", key + "bad-url",
+    key + "http://127.0.0.1:54321", local + "\n" + hosted];
+  if (process.platform === "linux") inputs.push(envDirectory);
+  for (const input of inputs) {
+    assert.deepEqual(runFixture(input), { status: 1, diagnostic: refusal, markers: [] });
+  }
+});
+
+test("absent and accepted files keep the launch order and last-key-wins parsing", () => {
+  for (const input of [null, local, key + '"http://127.0.0.1:57321"',
+    hosted + "\r\n" + key + "'http://[::1]:57321'\r\n"]) {
+    assert.deepEqual(runFixture(input), { status: 0, diagnostic: null, markers: ["start", "reset", "seed"] });
+  }
+});
+
+test("a failed lifecycle step still stops the remaining commands", () => {
+  assert.deepEqual(runFixture(local, "start"), { status: 1, diagnostic: null, markers: ["start"] });
+  assert.deepEqual(runFixture(local, "reset"), { status: 1, diagnostic: null, markers: ["start", "reset"] });
+});

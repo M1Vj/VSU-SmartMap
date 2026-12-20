@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join, resolve } from "node:path";
 import { createClient } from "@supabase/supabase-js";
@@ -10,6 +10,7 @@ import {
   retrySupabaseOperation,
   waitForSupabaseAuthReady,
 } from "./bootstrap-readiness.mjs";
+import { checkExistingLocalEnv } from "./bootstrap-env.mjs";
 import { assertLocalSupabaseUrl, parseSupabaseEnv } from "./local-supabase.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -39,30 +40,8 @@ function statusEnvironment() {
   return { url, anonKey, serviceKey };
 }
 
-function parseDotEnv(raw) {
-  const values = {};
-  for (const line of raw.split(/\r?\n/)) {
-    const match = line.match(/^([A-Z][A-Z0-9_]*)=(.*)$/);
-    if (match) values[match[1]] = match[2].replace(/^(["'])(.*)\1$/, "$2");
-  }
-  return values;
-}
-
 function ensureLocalEnv({ url, anonKey, serviceKey }) {
-  if (existsSync(ENV_PATH)) {
-    const current = parseDotEnv(readFileSync(ENV_PATH, "utf8"));
-    if (current.NEXT_PUBLIC_SUPABASE_URL) {
-      try {
-        assertLocalSupabaseUrl(current.NEXT_PUBLIC_SUPABASE_URL);
-        return;
-      } catch {
-        throw new Error(
-          ".env.local already targets a non-local project; it was left untouched. Move it aside before local bootstrap.",
-        );
-      }
-    }
-    throw new Error(".env.local already exists without a local Supabase URL; it was left untouched.");
-  }
+  if (checkExistingLocalEnv(ENV_PATH)) return;
 
   const pepper = randomBytes(32).toString("hex");
   const contents = [

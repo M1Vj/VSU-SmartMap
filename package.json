@@ -16,7 +16,7 @@
     "start": "next start",
     "db:start": "npx --yes supabase@2.107.0 start",
     "db:reset": "npx --yes supabase@2.107.0 db reset --local",
-    "dev:bootstrap": "npm run db:start && npm run db:reset && node tools/dev/bootstrap-local.mjs",
+    "dev:bootstrap": "node tools/dev/bootstrap-preflight.mjs && npm run db:start && npm run db:reset && node tools/dev/bootstrap-local.mjs",
     "qa:seed": "node tools/qa/seed-boarding-houses.mjs",
     "perf:pages": "node tools/qa/benchmark-pages.mjs",
     "qa:rls": "node tools/qa/rls-boarding-houses.mjs",
