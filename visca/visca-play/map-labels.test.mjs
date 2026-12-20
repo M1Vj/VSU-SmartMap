@@ -1,10 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { compactLabel, createMapLabels, layoutMapLabels } from './map-labels.js';
+import { compactLabel, createMapLabels, layoutMapLabels, sanitizePinColor } from './map-labels.js';
 
 const options = { width: 800, height: 600, project: (x, z) => [x, z], focusX: 400, focusZ: 300 };
-const facility = (id, x, z, name = 'Hall') => ({ id, x, z, name });
+const facility = (id, x, z, name = 'Hall', color) =>
+  color === undefined ? { id, x, z, name } : { id, x, z, name, color };
 
 test('compact titles retain subjects, supplied acronyms, and numbered building distinctions', () => {
   const fits = text => text.length <= 21;
@@ -90,8 +91,14 @@ function labelFixture(onSelect) {
     createElement() {
       const listeners = new Map();
       const classes = new Set();
+      const customProps = new Map();
+      const style = {
+        setProperty(name, value) { customProps.set(name, String(value)); },
+        removeProperty(name) { customProps.delete(name); },
+        getPropertyValue(name) { return customProps.get(name) ?? ''; },
+      };
       return {
-        ownerDocument: doc, style: {}, dataset: {}, attributes: {}, children: [],
+        ownerDocument: doc, style, dataset: {}, attributes: {}, children: [],
         classList: {
           toggle(key, value) { if (value) classes.add(key); else classes.delete(key); },
           contains(key) { return classes.has(key); },
@@ -489,6 +496,8 @@ function instrumentedFixture(onSelect) {
     hidden: 0,
     classToggle: 0,
     setAttr: 0,
+    setProperty: 0,
+    removeProperty: 0,
     measureText: 0,
     activeElement: 0,
   };
@@ -498,6 +507,7 @@ function instrumentedFixture(onSelect) {
       counts.createElement++;
       const listeners = new Map();
       const classes = new Set();
+      const customProps = new Map();
       let _t = '', _w = '', _l = '', _h = false;
       const style = {
         get transform() { return _t; },
@@ -506,6 +516,9 @@ function instrumentedFixture(onSelect) {
         set width(v) { counts.width++; _w = v; },
         get left() { return _l; },
         set left(v) { counts.left++; _l = v; },
+        setProperty(name, value) { counts.setProperty++; customProps.set(name, String(value)); },
+        removeProperty(name) { counts.removeProperty++; customProps.delete(name); },
+        getPropertyValue(name) { return customProps.get(name) ?? ''; },
       };
       return {
         tagName: String(tag || '').toUpperCase(),
@@ -685,10 +698,58 @@ test('short landscape pills clear measured cutouts, the rail and the raised Walk
     layoutMapLabels(places, { ...base, leftInset: undefined, rightInset: 0 }).map(l => [l.id, l.box]),
   );
   const css = await readFile(new URL('./map-mode.css', import.meta.url), 'utf8');
-  const landscape = css.slice(css.indexOf('@media (min-width: 768px) and (max-height: 500px)'));
-  assert.match(landscape, /padding-left: calc\(var\(--campus-stack-left, var\(--vm-safe-left\)\) \+ 52px\)/);
-  assert.match(landscape, /padding-right: var\(--vm-safe-right\)/);
-  assert.match(landscape, /padding-bottom: var\(--vm-pad-bottom\)/);
+  const wideStart = css.indexOf('@media (min-width: 768px) and (max-height: 500px)');
+  const sharedStart = css.indexOf('@media (max-height: 500px) and (orientation: landscape)');
+  const blurStart = css.indexOf('@media (max-width: 767px), (max-height: 500px)');
+  assert.ok(wideStart > 0 && sharedStart > wideStart && blurStart > sharedStart,
+    'wide pad, shared short-landscape insets and blur override must stay in order');
+  const wideShort = css.slice(wideStart, sharedStart);
+  const sharedLandscape = css.slice(sharedStart, blurStart);
+  // The wide-only raised pad keeps its bottom inset; horizontal insets are shared.
+  assert.match(wideShort, /padding-bottom: var\(--vm-pad-bottom\)/);
+  assert.doesNotMatch(wideShort, /padding-left|padding-right/);
+  assert.match(sharedLandscape, /padding-left: calc\(var\(--campus-stack-left, var\(--vm-safe-left\)\) \+ 52px\)/);
+  assert.match(sharedLandscape, /padding-right: var\(--vm-safe-right\)/);
+  assert.doesNotMatch(sharedLandscape, /padding-(?:top|bottom)/);
+});
+
+test('667x375 narrow landscape keeps the rail pin and clears asymmetric 47px insets', () => {
+  const base = { width: 667, height: 375, project: (x, z) => [x, z], focusX: 333.5, focusZ: 187.5 };
+  const sides = [
+    {
+      // 47px cutout on the left: rail at x=59..103, 52px pill clearance, 12px safe right.
+      places: [facility('rail', 110, 200, 'VSU Main Library'), facility('mid', 340, 200, 'Administration')],
+      opts: { ...base, leftInset: 59 + 52, rightInset: 12, selectedId: 'rail' },
+      pinned: 'rail',
+    },
+    {
+      // 47px cutout on the right: 12px safe left, 52px pill clearance before the rail.
+      places: [facility('edge', 600, 200, 'Student Services Center'), facility('mid', 340, 200, 'Administration')],
+      opts: { ...base, leftInset: 12 + 52, rightInset: 59, selectedId: 'edge' },
+      pinned: 'edge',
+    },
+  ];
+  for (const { places, opts, pinned } of sides) {
+    const labels = layoutMapLabels(places, opts);
+    assert.deepEqual(labels.map(l => l.id), ['mid'], 'a pill must not cover the rail or cutout');
+    for (const { box, x, y } of labels) {
+      assert.ok(box.left >= opts.leftInset && box.right <= 667 - opts.rightInset);
+      assert.ok(box.left < x && x < box.right && box.top < y && y < box.bottom);
+    }
+    // The facility at the rail keeps its selected pin instead of drawing a covering pill.
+    const { slots, update } = labelFixture();
+    update(places, opts);
+    const pin = slots.find(s => s.id === pinned);
+    assert.ok(pin && !pin.btn.hidden, 'the facility beside the rail must keep its pin');
+    assert.equal(pin.btn.classList.contains('is-marker'), true);
+    assert.equal(pin.btn.classList.contains('is-selected'), true);
+    assert.equal(pin.btn.attributes['aria-current'], 'true');
+    assert.deepEqual(
+      slots.filter(s => !s.btn.hidden && !s.btn.classList.contains('is-marker')).map(s => s.id),
+      ['mid'],
+      'only the clear facility renders a pill',
+    );
+  }
 });
 
 test('short landscape keeps stable pills across small pans and honors a larger measured inset', () => {
@@ -708,4 +769,107 @@ test('short landscape keeps stable pills across small pans and honors a larger m
   update(places, { ...moved, leftInset: 140 });
   assert.equal(visible().length, 5);
   assert.ok(slots.find(s => s.id === '140').btn.classList.contains('is-marker'));
+});
+
+test('category colors apply to pills and dots, update reused slots by id, sanitize unsafe inputs, and avoid per-frame churn', () => {
+  assert.equal(sanitizePinColor('#EF4444'), '#ef4444');
+  assert.equal(sanitizePinColor(' #059669 '), '#059669');
+  assert.equal(sanitizePinColor('#0f0'), '#0f0');
+  for (const bad of ['', 'red', 'var(--vm-ink)', 'url(x)', '#10b981;color:red', '#12345678', '#1234', null, 42]) {
+    assert.equal(sanitizePinColor(bad), null);
+  }
+
+  const { slots, update, counts, resetCounts } = instrumentedFixture();
+  const initial = [
+    facility('med', 320, 260, 'VSU Hospital', '#EF4444'),
+    facility('bh', 480, 260, 'Green Gate BH', '#059669'),
+    facility('dot-dining', 20, 20, 'Canteen', '#f97316'),
+    facility('fallback', 640, 260, 'Unnamed Category'),
+    facility('unsafe', 20, 560, 'Injected', '#10b981; background: url(evil)'),
+  ];
+
+  // layoutMapLabels preserves validated hex colors and omits invalid/missing colors.
+  const laid = layoutMapLabels(initial, options);
+  assert.equal(laid.find(l => l.id === 'med').color, '#ef4444');
+  assert.equal(laid.find(l => l.id === 'bh').color, '#059669');
+  assert.equal('color' in laid.find(l => l.id === 'fallback'), false);
+
+  update(initial, { ...options, selectedId: 'med' });
+  const slotOf = id => slots.find(s => s.id === id);
+  const medSlot = slotOf('med');
+  const bhSlot = slotOf('bh');
+  const dotSlot = slotOf('dot-dining');
+  const fallbackSlot = slotOf('fallback');
+  const unsafeSlot = slotOf('unsafe');
+
+  assert.equal(medSlot.btn.classList.contains('is-marker'), false);
+  assert.equal(medSlot.btn.classList.contains('is-selected'), true);
+  assert.equal(medSlot.btn.style.getPropertyValue('--pin-color'), '#ef4444');
+  assert.equal(bhSlot.btn.style.getPropertyValue('--pin-color'), '#059669');
+  assert.equal(dotSlot.btn.classList.contains('is-marker'), true);
+  assert.equal(dotSlot.btn.style.getPropertyValue('--pin-color'), '#f97316');
+  assert.equal(fallbackSlot.btn.style.getPropertyValue('--pin-color'), '');
+  assert.equal(unsafeSlot.btn.style.getPropertyValue('--pin-color'), '');
+
+  // Panning with unchanged colors must not write --pin-color on any frame (zero per-frame churn).
+  resetCounts();
+  for (let step = 1; step <= 4; step++) {
+    const d = step * 2;
+    update(initial, { ...options, selectedId: 'med', project: (x, z) => [x + d, z] });
+  }
+  assert.equal(counts.setProperty, 0);
+  assert.equal(counts.removeProperty, 0);
+
+  // Updating colors for reused slots by id updates BOTH pills and dot markers in-place,
+  // and clearing/invalidating a color removes --pin-color back to the CSS fallback.
+  const updated = [
+    facility('med', 320, 260, 'VSU Hospital', '#8b5cf6'),
+    facility('bh', 480, 260, 'Green Gate BH'),
+    facility('dot-dining', 20, 20, 'Canteen', '#eab308'),
+    facility('fallback', 640, 260, 'Unnamed Category', '#3b82f6'),
+    facility('unsafe', 20, 560, 'Injected', '#06b6d4'),
+  ];
+  resetCounts();
+  update(updated, { ...options, selectedId: 'dot-dining' });
+  assert.equal(slotOf('med'), medSlot, 'pill slot should be reused by id');
+  assert.equal(slotOf('dot-dining'), dotSlot, 'marker slot should be reused by id');
+  assert.equal(medSlot.btn.style.getPropertyValue('--pin-color'), '#8b5cf6');
+  assert.equal(bhSlot.btn.style.getPropertyValue('--pin-color'), '');
+  assert.equal(dotSlot.btn.style.getPropertyValue('--pin-color'), '#eab308');
+  assert.equal(dotSlot.btn.classList.contains('is-selected'), true);
+  assert.equal(dotSlot.btn.attributes['aria-current'], 'true');
+  assert.equal(fallbackSlot.btn.style.getPropertyValue('--pin-color'), '#3b82f6');
+  assert.equal(unsafeSlot.btn.style.getPropertyValue('--pin-color'), '#06b6d4');
+  assert.equal(counts.setProperty, 4);
+  assert.equal(counts.removeProperty, 1);
+
+  // Recycling a freed colored slot for a new fallback facility must clear stale --pin-color.
+  update([], options);
+  update([facility('fresh-fallback', 400, 300, 'Plain Hall')], options);
+  const fresh = slotOf('fresh-fallback');
+  assert.equal(fresh.btn.style.getPropertyValue('--pin-color'), '');
+});
+
+test('selection CSS preserves high-contrast text with category ring/halo and forced-colors legibility', async () => {
+  const css = await readFile(new URL('./map-labels.css', import.meta.url), 'utf8');
+  const narrowStart = css.indexOf('@media (max-width: 767px)');
+  const forcedStart = css.indexOf('@media (forced-colors: active)');
+  const desktopCss = css.slice(0, narrowStart);
+  const narrowCss = css.slice(narrowStart, forcedStart);
+  const forcedCss = css.slice(forcedStart);
+
+  // Fallback default stays --vm-emerald; category dot, stem, foot, and marker dot read --pin-color.
+  assert.match(desktopCss, /--pin-color:\s*var\(--vm-emerald\);/);
+  // Selected pill keeps high-contrast --vm-ink on --vm-surface with --pin-color ring + --vm-surface halo.
+  assert.match(desktopCss, /\.vm-labels \.vm-label\.is-selected\s*\{[^}]*color:\s*var\(--vm-ink\);/);
+  assert.match(desktopCss, /\.vm-label\.is-selected \.vm-label-text\s*\{[^}]*background:\s*var\(--vm-surface\);[^}]*border-color:\s*var\(--pin-color\);[^}]*box-shadow:[^;]*var\(--pin-color\)[^;]*var\(--vm-surface\)/);
+  assert.match(desktopCss, /\.vm-label\.is-selected \.vm-label-text::before\s*\{[^}]*background:\s*var\(--pin-color\);/);
+  // Selected markers use category outline while keyboard focus retains --vm-ring.
+  assert.match(desktopCss, /\.vm-labels \.is-marker\.is-selected::before,\s*\.vm-labels \.is-marker:hover::before\s*\{[^}]*outline:\s*2px solid var\(--pin-color\);/);
+  assert.match(desktopCss, /\.vm-labels \.is-marker:focus-visible::before\s*\{[^}]*outline:\s*2px solid var\(--vm-ring\);/);
+  // Narrow viewport keeps lightweight category ring/halo without heavy blur.
+  assert.match(narrowCss, /\.vm-label\.is-selected \.vm-label-text\s*\{[^}]*box-shadow:[^;]*var\(--pin-color\)[^;]*var\(--vm-surface\)/);
+  // Forced colors preserve ButtonText/Highlight rules for pills, markers, and focus.
+  assert.match(forcedCss, /\.vm-label\.is-selected \.vm-label-text\s*\{[^}]*border-color:\s*Highlight;[^}]*text-decoration:\s*underline;/);
+  assert.match(forcedCss, /\.vm-labels \.is-marker\.is-selected::before,\s*\.vm-labels \.is-marker:focus-visible::before\s*\{[^}]*outline-color:\s*Highlight;/);
 });

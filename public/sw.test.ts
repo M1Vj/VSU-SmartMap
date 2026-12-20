@@ -156,6 +156,7 @@ function createViscaSwHarness(options: {
   fetchImpl: (request: Request | FakeRequest) => Promise<Response>;
   openOverride?: (name: string, defaultOpen: (n: string) => Promise<FakeCache>) => Promise<FakeCache>;
   initialCacheNames?: string[];
+  hasActiveWorker?: boolean;
 }) {
   const workerUrl = new URL(options.workerUrl ?? "https://smartmap.test/sw.js");
   const listeners = new Map<string, (event: unknown) => void>();
@@ -258,7 +259,10 @@ function createViscaSwHarness(options: {
       },
       skipWaiting: () => Promise.resolve(),
       clients: { claim: () => Promise.resolve() },
-      registration: { unregister: () => Promise.resolve(true) },
+      registration: {
+        unregister: () => Promise.resolve(true),
+        active: options.hasActiveWorker ? { state: "activated" } : null,
+      },
     },
   });
 
@@ -916,6 +920,108 @@ test("invalidates stale Visca bundle caches on digest change and protects agains
   assert.equal(converged.response?.status, 200);
   assert.equal(await converged.response!.text(), newBody);
   assert.equal((await harness.openCache(newCacheName)).entries.size, 1);
+});
+
+test("failed Visca upgrade never retires a verified previous offline 3D bundle", async () => {
+  const oldBody = "/*! Visca 3D Map v1 */\nself.__v = 1;";
+  const newBody = "/*! Visca 3D Map v2 */\nself.__v = 2;";
+  const oldDigest = sha256(oldBody);
+  const newDigest = sha256(newBody);
+  const oldCacheName = `vsu-smartmap-visca-${oldDigest}`;
+  const newCacheName = `vsu-smartmap-visca-${newDigest}`;
+  const bundleKey = "https://smartmap.test/visca-play/game.js";
+  const jsHeaders = { "Content-Type": "application/javascript; charset=utf-8" };
+
+  const failures: Array<{ name: string; handler: () => Promise<Response> }> = [
+    { name: "network error", handler: async () => { throw new Error("offline"); } },
+    { name: "HTTP 503", handler: async () => new Response("down", { status: 503 }) },
+    {
+      name: "stale deploy digest mismatch",
+      handler: async () => new Response(oldBody, { status: 200, headers: jsHeaders }),
+    },
+    { name: "hung request", handler: () => new Promise<Response>(() => undefined) },
+  ];
+
+  const seedLegacy = async (
+    harness: ReturnType<typeof createViscaSwHarness>,
+    body: string,
+    cacheName = oldCacheName,
+  ) => {
+    const legacy = await harness.openCache(cacheName);
+    await legacy.put(bundleKey, new Response(body, { status: 200, headers: jsHeaders }));
+    return legacy;
+  };
+
+  for (const scenario of failures) {
+    const harness = createViscaSwHarness({
+      swCode: withViscaBundleDigest(source, newDigest),
+      hasActiveWorker: true,
+      fetchImpl: makeShellFetchMock(scenario.handler),
+    });
+    const legacy = await seedLegacy(harness, oldBody);
+
+    await assert.rejects(
+      harness.runInstall(),
+      /3D map bundle/,
+      `upgrade must reject when new bundle is uncached and a verified previous bundle exists (${scenario.name})`,
+    );
+    assert.equal(harness.cacheMap.has(oldCacheName), true, scenario.name);
+    assert.equal(legacy.entries.size, 1, scenario.name);
+    assert.equal(harness.deletedCaches.includes(oldCacheName), false, scenario.name);
+    assert.equal((await harness.openCache(newCacheName)).entries.size, 0, scenario.name);
+  }
+
+  const succeeding = createViscaSwHarness({
+    swCode: withViscaBundleDigest(source, newDigest),
+    hasActiveWorker: true,
+    fetchImpl: makeShellFetchMock(async () =>
+      new Response(newBody, { status: 200, headers: jsHeaders })),
+  });
+  await seedLegacy(succeeding, oldBody);
+  await succeeding.runInstall();
+  assert.equal((await succeeding.openCache(newCacheName)).entries.size, 1);
+  await succeeding.runActivate();
+  assert.deepEqual(succeeding.deletedCaches, [oldCacheName]);
+
+  const tolerated: Array<{
+    name: string;
+    hasActiveWorker: boolean;
+    seed?: (harness: ReturnType<typeof createViscaSwHarness>) => Promise<unknown>;
+  }> = [
+    { name: "initial install with leftover verified bundle", hasActiveWorker: false, seed: (h) => seedLegacy(h, oldBody) },
+    { name: "upgrade without previous 3D cache", hasActiveWorker: true },
+    {
+      name: "upgrade with corrupt previous bundle",
+      hasActiveWorker: true,
+      seed: (h) => seedLegacy(h, "/*! tampered */"),
+    },
+    {
+      name: "upgrade with HTML previous bundle",
+      hasActiveWorker: true,
+      seed: async (h) => {
+        const legacy = await h.openCache(oldCacheName);
+        await legacy.put(bundleKey, new Response("<html></html>", { status: 200, headers: jsHeaders }));
+      },
+    },
+    {
+      name: "upgrade with non-digest-named cache",
+      hasActiveWorker: true,
+      seed: (h) => seedLegacy(h, oldBody, "vsu-smartmap-visca-legacy"),
+    },
+  ];
+
+  for (const scenario of tolerated) {
+    const harness = createViscaSwHarness({
+      swCode: withViscaBundleDigest(source, newDigest),
+      hasActiveWorker: scenario.hasActiveWorker,
+      fetchImpl: makeShellFetchMock(async () => { throw new Error("offline"); }),
+    });
+    await scenario.seed?.(harness);
+    await harness.runInstall();
+    const htmlCache = await harness.openCache("vsu-smartmap-html-v18");
+    assert.ok(htmlCache.entries.has("https://smartmap.test/"), scenario.name);
+    assert.equal((await harness.openCache(newCacheName)).entries.size, 0, scenario.name);
+  }
 });
 
 test("local development mode leaves /visca-play/game.js uncached and passes through to network", async () => {

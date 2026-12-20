@@ -16,6 +16,7 @@ import type { Facility, FacilityCategory } from "@/lib/types/facility";
 import type { TransportMode } from "@/lib/types/graph";
 import { FACILITY_CATEGORY_META } from "@/lib/constants/facilities";
 import { useMapStyle } from "@/lib/context/map-style-context";
+import { scheduleFacilityUrlSync } from "@/lib/context/facility-url-sync";
 import { createFacilityNavigationRequest } from "@/lib/navigation/facility-navigation";
 import {
   readLocalStorage,
@@ -325,7 +326,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
     if (!isFacilityFilterRoute(pathname)) return;
 
-    const handler = setTimeout(() => {
+    return scheduleFacilityUrlSync(() => {
       const params = new URLSearchParams(searchParams.toString());
 
       if (debouncedQuery.trim()) {
@@ -363,9 +364,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       lastSyncedSearch.current = debouncedQuery.trim();
       const newUrl = nextQueryString ? `${pathname}?${nextQueryString}` : pathname;
       router.replace(newUrl, { scroll: false });
-    }, DEBOUNCE_MS);
-
-    return () => clearTimeout(handler);
+    }, () => isNavigating.current, DEBOUNCE_MS);
   }, [debouncedQuery, selectedCategories, currentFacilityId, pathname, router, searchParams]);
 
   useEffect(() => {
