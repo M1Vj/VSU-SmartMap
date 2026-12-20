@@ -51,8 +51,9 @@ Project policies: [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) ·
 
 **Before resetting:** Use a disposable Docker environment with no existing
 SmartMap stack. A separate checkout is not enough. `dev:bootstrap` resets the
-local database before checking `.env.local`, so that later check cannot protect
-existing local data. See the [contributor setup guide](CONTRIBUTING.md#development).
+local database. Do not rely on `.env.local` checks to protect local data: even an
+accepted local URL does not prove the stack is disposable. See the
+[contributor setup guide](CONTRIBUTING.md#development).
 
 1. Install the locked dependencies.
    ```bash

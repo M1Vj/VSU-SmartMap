@@ -9,9 +9,9 @@ data.
 **Before running `npm run dev:bootstrap`:** Use a disposable Docker environment
 with no existing SmartMap stack. A separate checkout is not enough: the project
 uses a fixed local Supabase project ID and ports. Bootstrap resets the local
-database and can erase existing local data before it checks `.env.local`. If
-`.env.local` points to a hosted project, the script refuses to overwrite it,
-but that refusal does not prevent the earlier local reset.
+database and can erase existing local data. Do not rely on `.env.local` checks
+to protect the database: even an accepted local URL does not prove the stack
+is disposable.
 
 1. Fork and clone the repository.
 2. Run `npm ci`.
