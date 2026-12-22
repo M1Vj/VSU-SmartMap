@@ -83,21 +83,28 @@ export function resolveSuggestionUploadTarget(
   };
 }
 
-export async function inspectSuggestionImage(file: File) {
-  if (file.size > MAX_IMAGE_BYTES) throw new UploadPolicyError("Image is too large.", 413);
+export const SHARP_IMAGE_INPUT_OPTIONS = {
+  failOn: "warning" as const,
+  limitInputPixels: MAX_IMAGE_PIXELS,
+  pages: 1,
+};
+
+export async function validateSourceImage(
+  file: File,
+  options?: { maxInputBytes?: number; tooLargeMessage?: string },
+) {
+  const maxInputBytes = options?.maxInputBytes ?? MAX_IMAGE_BYTES;
+  const tooLargeMessage = options?.tooLargeMessage ?? "Image is too large.";
+  if (file.size > maxInputBytes) throw new UploadPolicyError(tooLargeMessage, 413);
 
   const bytes = Buffer.from(await file.arrayBuffer());
-  if (bytes.byteLength > MAX_IMAGE_BYTES) {
-    throw new UploadPolicyError("Image is too large.", 413);
+  if (bytes.byteLength > maxInputBytes) {
+    throw new UploadPolicyError(tooLargeMessage, 413);
   }
 
   let metadata: Awaited<ReturnType<ReturnType<typeof sharp>["metadata"]>>;
   try {
-    metadata = await sharp(bytes, {
-      failOn: "warning",
-      limitInputPixels: MAX_IMAGE_PIXELS,
-      pages: 1,
-    }).metadata();
+    metadata = await sharp(bytes, SHARP_IMAGE_INPUT_OPTIONS).metadata();
   } catch (error) {
     if (error instanceof Error && error.message.toLowerCase().includes("pixel limit")) {
       throw new UploadPolicyError("Image dimensions are too large.");
@@ -126,13 +133,15 @@ export async function inspectSuggestionImage(file: File) {
     throw new UploadPolicyError("Image dimensions are too large.");
   }
 
+  return { bytes, sourceFormat, width, height };
+}
+
+export async function inspectSuggestionImage(file: File) {
+  const { bytes, sourceFormat, width, height } = await validateSourceImage(file);
+
   let normalizedBytes: Buffer;
   try {
-    normalizedBytes = await sharp(bytes, {
-      failOn: "warning",
-      limitInputPixels: MAX_IMAGE_PIXELS,
-      pages: 1,
-    })
+    normalizedBytes = await sharp(bytes, SHARP_IMAGE_INPUT_OPTIONS)
       .rotate()
       .webp({ quality: 82, effort: 4 })
       .toBuffer();
@@ -160,15 +169,24 @@ export async function inspectSuggestionImage(file: File) {
   };
 }
 
-export async function readBoundedRequestBody(request: Request): Promise<Uint8Array> {
+export async function readBoundedRequestBody(
+  request: Request,
+  maxBytes = MAX_MULTIPART_BYTES,
+  tooLargeMessage = "Upload body is too large.",
+): Promise<Uint8Array> {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) {
+    throw new UploadPolicyError("Invalid upload size limit.", 500);
+  }
+
   const declaredLength = request.headers.get("content-length");
   if (declaredLength !== null) {
-    const parsedLength = Number(declaredLength);
+    const trimmedLength = declaredLength.trim();
+    const parsedLength = /^\d+$/.test(trimmedLength) ? Number(trimmedLength) : Number.NaN;
     if (!Number.isSafeInteger(parsedLength) || parsedLength < 0) {
       throw new UploadPolicyError("Invalid content length.");
     }
-    if (parsedLength > MAX_MULTIPART_BYTES) {
-      throw new UploadPolicyError("Upload body is too large.", 413);
+    if (parsedLength > maxBytes) {
+      throw new UploadPolicyError(tooLargeMessage, 413);
     }
   }
 
@@ -181,10 +199,11 @@ export async function readBoundedRequestBody(request: Request): Promise<Uint8Arr
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
+      if (!value || value.byteLength === 0) continue;
       total += value.byteLength;
-      if (total > MAX_MULTIPART_BYTES) {
-        await reader.cancel();
-        throw new UploadPolicyError("Upload body is too large.", 413);
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        throw new UploadPolicyError(tooLargeMessage, 413);
       }
       chunks.push(value);
     }

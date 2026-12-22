@@ -64,3 +64,15 @@ test("areFacilityMarkerListsEquivalent detects marker-visible changes", () => {
 
   assert.equal(areFacilityMarkerListsEquivalent(facilities, movedFacility), false);
 });
+
+test("marker equivalence tracks the alias identity for a facility without a code", () => {
+  const library: Facility = {
+    ...facilities[1],
+    name: "VSU Library",
+    slug: "other-library",
+  };
+  const updated = { ...library, slug: "vsu-library" };
+  assert.equal(areFacilityMarkerListsEquivalent([library], [updated]), false);
+  assert.deepEqual(getVisibleFacilitiesForMapLoad([library], "Learning Commons", ["library"]), []);
+  assert.deepEqual(getVisibleFacilitiesForMapLoad([updated], "Learning Commons", ["library"]), [updated]);
+});

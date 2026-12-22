@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { ScrollArea } from "@/components/ui/scroll-area";
+import { OfflineCampusPack } from "@/components/map/offline-campus-pack";
 import { Github } from "lucide-react";
 
 export const metadata: Metadata = {
@@ -90,9 +91,10 @@ export default function InfoPage() {
                 <div className="space-y-2">
                   <h3 className="font-semibold text-foreground">Can I use the map offline?</h3>
                   <p className="text-sm text-muted-foreground">
-                    Yes! Campus SmartMap for VSU is a Progressive Web App (PWA). Once you visit the site, map tiles and
-                    facility data for recent areas are cached for offline use.
+                    Yes! Campus SmartMap for VSU is a Progressive Web App (PWA). Once you visit the site, map tiles,
+                    facility data for recent areas, and optionally the 3D campus map bundle can be cached for offline use.
                   </p>
+                  <OfflineCampusPack />
                 </div>
 
                 <div className="space-y-2">

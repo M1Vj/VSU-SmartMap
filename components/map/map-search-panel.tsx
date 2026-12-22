@@ -99,15 +99,17 @@ export function MapSearchPanel({
   }, [matchCount, onMatchCountChange]);
 
   return (
-    <div className="flex items-center w-full gap-2">
-        <CategoryFilters
+    <div className="flex items-center justify-end gap-2">
+      <CategoryFilters
         value={selectedCategories}
         onChange={setCategories}
         onToggle={toggleCategory}
+        contentAlign="end"
+        contentClassName="max-w-[calc(100vw-1.5rem)]"
         showBoardingHouses={showBoardingHouses}
         onToggleBoardingHouses={onToggleBoardingHouses}
         boardingHousesLoading={boardingHousesLoading}
-        />
+      />
     </div>
   );
 }

@@ -273,6 +273,13 @@ select:focus-visible,
   color: hsl(var(--accent));
 }
 
+/* Change only the two overlays that differ in 3D. Updating the whole student
+   map here would re-render its marker and navigation trees on every tilt. */
+[data-campus-viewport]:not(:has([data-campus3d-active])) > [data-campus-boarding],
+[data-campus-viewport]:has([data-campus3d-active]) > [data-campus-no-results] {
+  display: none;
+}
+
 .leaflet-marker-icon {
   contain: layout style paint;
   will-change: transform;
@@ -280,6 +287,95 @@ select:focus-visible,
 
 .leaflet-marker-pane {
   contain: layout style;
+}
+
+/* Keep Leaflet tooltips upright and anchored to the marker ground point when
+   the map pane is rotated by -var(--campus-bearing). Never rotate
+   .leaflet-tooltip itself: Leaflet owns its inline translate3d() position and
+   zoom animation, and CSS applies individual rotate outside transform. */
+.leaflet-container[data-campus-bearing] .leaflet-tooltip {
+  padding: 0;
+  background-color: transparent;
+  border: 0;
+  box-shadow: none;
+}
+
+.leaflet-container[data-campus-bearing] .leaflet-tooltip::before {
+  display: none;
+}
+
+.leaflet-container[data-campus-bearing] .leaflet-tooltip > div {
+  position: relative;
+  padding: 6px;
+  background-color: #fff;
+  border: 1px solid #fff;
+  border-radius: 3px;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.4);
+  rotate: var(--campus-bearing);
+  transform-origin: center;
+}
+
+.leaflet-container[data-campus-bearing] .leaflet-tooltip-top > div {
+  transform-origin: 50% calc(100% + var(--vsu-tooltip-anchor-y, 16px));
+}
+
+.leaflet-container[data-campus-bearing] .leaflet-tooltip-bottom > div {
+  transform-origin: 50% calc(0% - var(--vsu-tooltip-anchor-y, 6px));
+}
+
+.leaflet-container[data-campus-bearing] .leaflet-tooltip-left > div {
+  transform-origin: calc(100% + var(--vsu-tooltip-anchor-x, 6px)) 50%;
+}
+
+.leaflet-container[data-campus-bearing] .leaflet-tooltip-right > div {
+  transform-origin: calc(0% - var(--vsu-tooltip-anchor-x, 6px)) 50%;
+}
+
+.leaflet-container[data-campus-bearing] .leaflet-tooltip-top > div::before,
+.leaflet-container[data-campus-bearing] .leaflet-tooltip-bottom > div::before,
+.leaflet-container[data-campus-bearing] .leaflet-tooltip-left > div::before,
+.leaflet-container[data-campus-bearing] .leaflet-tooltip-right > div::before {
+  position: absolute;
+  pointer-events: none;
+  border: 6px solid transparent;
+  background: transparent;
+  content: "";
+}
+
+.leaflet-container[data-campus-bearing] .leaflet-tooltip-top > div::before,
+.leaflet-container[data-campus-bearing] .leaflet-tooltip-bottom > div::before {
+  left: 50%;
+  margin-left: -6px;
+}
+
+.leaflet-container[data-campus-bearing] .leaflet-tooltip-top > div::before {
+  bottom: 0;
+  margin-bottom: -12px;
+  border-top-color: #fff;
+}
+
+.leaflet-container[data-campus-bearing] .leaflet-tooltip-bottom > div::before {
+  top: 0;
+  margin-top: -12px;
+  border-bottom-color: #fff;
+}
+
+.leaflet-container[data-campus-bearing] .leaflet-tooltip-left > div::before,
+.leaflet-container[data-campus-bearing] .leaflet-tooltip-right > div::before {
+  top: 50%;
+  margin-top: -6px;
+}
+
+.leaflet-container[data-campus-bearing] .leaflet-tooltip-left > div::before {
+  right: 0;
+  margin-right: -12px;
+  border-left-color: #fff;
+}
+
+.leaflet-container[data-campus-bearing] .leaflet-tooltip-right > div::before {
+  left: 0;
+  margin-left: -12px;
+  border-right-color: #fff;
 }
 
 /* User Location Marker Styles */

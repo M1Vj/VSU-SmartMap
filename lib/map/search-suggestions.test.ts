@@ -189,3 +189,53 @@ test("getSearchSuggestions caps results at eight", () => {
 
   assert.equal(suggestions.length, 8);
 });
+
+
+test("official Learning Commons queries match only the main library", () => {
+  const rows = [
+    facility({ id: "lib", name: "VSU Library", code: "LIB", category: "library" }),
+    facility({ id: "lookalike", name: "VSU Library", code: "L-I-B", category: "library" }),
+    facility({ id: "ihs", name: "IHS Library", code: "IHSLIB", category: "library" }),
+    facility({ id: "old", name: "Old Library", code: "OLDLIB", category: "library" }),
+  ];
+  for (const query of ["Learning Commons", "  VSU LEARNING COMMONS  ", "University Learning Commons"]) {
+    const result = getSearchSuggestions({ facilities: rows, query });
+    assert.deepEqual(result.map(({ facility, matchType }) => [facility.id, matchType]), [["lib", "alias"]]);
+  }
+  assert.deepEqual(getSearchSuggestions({ facilities: rows, query: "IHS Library" }).map((x) => x.facility.id), ["ihs"]);
+  assert.deepEqual(getSearchSuggestions({ facilities: rows, query: "Old Library" }).map((x) => x.facility.id), ["old"]);
+});
+
+test("alias requires the main library name and category independently", () => {
+  const rows = [
+    facility({ id: "new-lib", name: "VSU New Library", code: "LIB", category: "library" }),
+    facility({ id: "wrong-name", name: "Other Library", code: "LIB", category: "library" }),
+    facility({ id: "wrong-category", name: "VSU Library", code: "LIB", category: "academic" }),
+  ];
+  assert.deepEqual(
+    getSearchSuggestions({ facilities: rows, query: "University Learning Commons" }).map(
+      ({ facility: { id } }) => id,
+    ),
+    ["new-lib"],
+  );
+});
+
+test("uses the canonical main-library slug only when its code is missing", () => {
+  const library = {
+    ...facility({ id: "uncoded", name: "VSU Library", category: "library" }),
+    slug: "vsu-library",
+  };
+  const rows = [
+    library,
+    { ...library, id: "other-slug", slug: "other-library" },
+    { ...library, id: "lookalike", code: "L-I-B" },
+    { ...library, id: "old-library", name: "Old Library" },
+    { ...library, id: "wrong-category", category: "academic" as const },
+  ];
+  for (const query of ["Learning Commons", "University Learning Commons"]) {
+    assert.deepEqual(
+      getSearchSuggestions({ facilities: rows, query }).map(({ facility, matchType }) => [facility.id, matchType]),
+      [["uncoded", "alias"]],
+    );
+  }
+});

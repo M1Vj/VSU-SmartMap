@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import test from "node:test";
+import vm from "node:vm";
 import Dexie from "dexie";
 import { IDBKeyRange, indexedDB } from "fake-indexeddb";
 
@@ -7,6 +11,8 @@ import { VSUDatabase } from "../db";
 import {
   clearOfflineMapCaches,
   getOfflineCacheSummary,
+  inspectViscaBundleCache,
+  isViscaBundleCacheName,
 } from "./offline-cache-summary";
 import {
   getOfflineStorageEstimate,
@@ -173,6 +179,8 @@ test("bulkPut caches, getCachedRoomsByFacility, navigation cache_meta, and clear
   assert.equal(summary.hasCachedMapData, true);
   assert.equal(summary.tileCacheEntries, 2);
   assert.equal(summary.pageCacheEntries, 1);
+  assert.equal(summary.hasCachedViscaBundle, false);
+  assert.equal(summary.viscaBundleCacheEntries, 0);
 
   // Clear offline map caches
   await clearOfflineMapCaches(database);
@@ -185,6 +193,8 @@ test("bulkPut caches, getCachedRoomsByFacility, navigation cache_meta, and clear
   assert.equal(afterSummary.updatedAt.navigation, null);
   assert.equal(afterSummary.tileCacheEntries, 0);
   assert.equal(afterSummary.pageCacheEntries, 0);
+  assert.equal(afterSummary.hasCachedViscaBundle, false);
+  assert.equal(afterSummary.viscaBundleCacheEntries, 0);
   assert.ok(fakeCacheStore.has("unrelated-cache"));
 
   // Verify ALL student schedule tables and offline_queue are untouched!
@@ -268,4 +278,316 @@ test("requestPersistentStorage and getOfflineStorageEstimate handle supported an
     percentUsed: 5,
     persisted: false,
   });
+});
+
+test("digest-keyed Visca bundle cache is validated via controlling SW across stale-only, corrupt, timeout/no-controller, and valid states", async (t) => {
+  await Dexie.delete("VSUSmartMapDB");
+  const database = new VSUDatabase();
+
+  const swSource = readFileSync(
+    path.resolve(import.meta.dirname, "../../public/sw.js"),
+    "utf8",
+  );
+  const sha256 = (value: string) => createHash("sha256").update(value).digest("hex");
+  const withDigest = (digest: string) =>
+    swSource.replace(
+      /const VISCA_BUNDLE_SHA256 = ['"][a-f0-9]{64}['"];/,
+      `const VISCA_BUNDLE_SHA256 = '${digest}';`,
+    );
+
+  const origin = "https://smartmap.test";
+  const validBody = "/*! visca v2 */\nself.__bundle = 2;";
+  const validDigest = sha256(validBody);
+  const viscaCacheName = `vsu-smartmap-visca-${validDigest}`;
+  const staleBody = "/*! visca v1 */\nself.__bundle = 1;";
+  const staleDigest = sha256(staleBody);
+  const staleCacheName = `vsu-smartmap-visca-${staleDigest}`;
+
+  assert.equal(isViscaBundleCacheName(viscaCacheName), true);
+  assert.equal(isViscaBundleCacheName("vsu-smartmap-visca-dev"), false);
+  assert.equal(isViscaBundleCacheName("vsu-smartmap-v18"), false);
+
+  const prevWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const prevNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  const prevCaches = Object.getOwnPropertyDescriptor(globalThis, "caches");
+  const setGlobal = (key: string, value: unknown) => {
+    Object.defineProperty(globalThis, key, {
+      configurable: true,
+      writable: true,
+      value,
+    });
+  };
+
+  const store = new Map<string, Map<string, Response>>();
+  let swFetchCalls = 0;
+  let cachePutCalls = 0;
+  let cacheDeleteCalls = 0;
+  const seedEntry = (cacheName: string, url: string, response: Response) => {
+    let entries = store.get(cacheName);
+    if (!entries) {
+      entries = new Map();
+      store.set(cacheName, entries);
+    }
+    entries.set(url, response);
+  };
+
+  const fakeCaches = {
+    keys: async () => [...store.keys()],
+    open: async (name: string) => {
+      let entries = store.get(name);
+      if (!entries) {
+        entries = new Map();
+        store.set(name, entries);
+      }
+      const cacheEntries = entries;
+      return {
+        keys: async () => [...cacheEntries.keys()].map((url) => new Request(url)),
+        match: async (request: Request | string) => {
+          const key = typeof request === "string" ? request : request.url;
+          const found = cacheEntries.get(new URL(key, origin).toString());
+          return found ? found.clone() : undefined;
+        },
+        put: async (request: Request | string, response: Response) => {
+          cachePutCalls += 1;
+          const key = typeof request === "string" ? request : request.url;
+          cacheEntries.set(new URL(key, origin).toString(), response.clone());
+        },
+        delete: async (request: Request | string) => {
+          cacheDeleteCalls += 1;
+          const key = typeof request === "string" ? request : request.url;
+          return cacheEntries.delete(new URL(key, origin).toString());
+        },
+      };
+    },
+    delete: async (name: string) => store.delete(name),
+  };
+
+  const workerUrl = new URL(`${origin}/sw.js`);
+  const listeners = new Map<string, (event: unknown) => void>();
+  class WorkerRequest extends Request {
+    constructor(input: RequestInfo | URL, init?: RequestInit) {
+      super(
+        typeof input === "string" ? new URL(input, workerUrl.origin) : input,
+        init,
+      );
+    }
+  }
+  const swContext = vm.createContext({
+    URL,
+    Request: WorkerRequest,
+    Response,
+    Headers,
+    AbortController,
+    crypto: globalThis.crypto,
+    setTimeout,
+    clearTimeout,
+    console: { warn: () => undefined, error: () => undefined },
+    fetch: async () => {
+      swFetchCalls += 1;
+      throw new Error("summary inspection must never fetch");
+    },
+    caches: fakeCaches,
+    self: {
+      location: workerUrl,
+      skipWaiting: async () => undefined,
+      clients: { claim: async () => undefined },
+      registration: { unregister: async () => true },
+      addEventListener: (type: string, handler: (event: unknown) => void) => {
+        listeners.set(type, handler);
+      },
+    },
+  });
+  vm.runInContext(withDigest(validDigest), swContext, { filename: "public/sw.js" });
+
+  const activeController = {
+    state: "activated",
+    scriptURL: `${origin}/sw.js`,
+    postMessage(data: unknown, transfer?: Transferable[]) {
+      listeners.get("message")?.({
+        data,
+        origin,
+        ports: (transfer ?? []) as unknown as MessagePort[],
+        waitUntil: () => undefined,
+      });
+    },
+  };
+
+  setGlobal("window", { location: { origin } });
+  setGlobal("caches", fakeCaches);
+  setGlobal("navigator", { serviceWorker: { controller: activeController } });
+
+  t.after(async () => {
+    database.close();
+    await Dexie.delete("VSUSmartMapDB");
+    const restore = (key: string, desc: PropertyDescriptor | undefined) => {
+      if (desc) Object.defineProperty(globalThis, key, desc);
+      else delete (globalThis as Record<string, unknown>)[key];
+    };
+    restore("window", prevWindow);
+    restore("navigator", prevNavigator);
+    restore("caches", prevCaches);
+  });
+
+  // 1. Stale-only cache fails closed without creating current cache or fetching
+  seedEntry(
+    staleCacheName,
+    `${origin}/visca-play/game.js`,
+    new Response(staleBody, {
+      status: 200,
+      headers: { "Content-Type": "application/javascript; charset=utf-8" },
+    }),
+  );
+  assert.deepEqual(await inspectViscaBundleCache(), {
+    hasCachedViscaBundle: false,
+    viscaBundleCacheEntries: 0,
+  });
+  assert.equal(store.has(viscaCacheName), false);
+  assert.equal(swFetchCalls, 0);
+  assert.equal(cachePutCalls, 0);
+  assert.equal(cacheDeleteCalls, 0);
+
+  // 2. Rejects empty cache, non-canonical URLs, cross-origin, 503, HTML, sensitive headers, and corrupt bodies
+  store.set(viscaCacheName, new Map());
+  assert.deepEqual(await inspectViscaBundleCache(), {
+    hasCachedViscaBundle: false,
+    viscaBundleCacheEntries: 0,
+  });
+
+  seedEntry(
+    viscaCacheName,
+    `${origin}/visca-play/game.js?v=2`,
+    new Response(validBody, {
+      status: 200,
+      headers: { "Content-Type": "application/javascript; charset=utf-8" },
+    }),
+  );
+  seedEntry(
+    viscaCacheName,
+    "https://other.example/visca-play/game.js",
+    new Response(validBody, {
+      status: 200,
+      headers: { "Content-Type": "application/javascript; charset=utf-8" },
+    }),
+  );
+  seedEntry(
+    viscaCacheName,
+    `${origin}/visca-play/game.js`,
+    new Response("throw new Error('offline');", {
+      status: 503,
+      headers: {
+        "Content-Type": "application/javascript; charset=utf-8",
+        "Cache-Control": "no-store",
+      },
+    }),
+  );
+  assert.deepEqual(await inspectViscaBundleCache(), {
+    hasCachedViscaBundle: false,
+    viscaBundleCacheEntries: 0,
+  });
+
+  seedEntry(
+    viscaCacheName,
+    `${origin}/visca-play/game.js`,
+    new Response("<html>login</html>", {
+      status: 200,
+      headers: { "Content-Type": "application/javascript; charset=utf-8" },
+    }),
+  );
+  assert.equal((await inspectViscaBundleCache()).hasCachedViscaBundle, false);
+
+  seedEntry(
+    viscaCacheName,
+    `${origin}/visca-play/game.js`,
+    new Response("/*! corrupt digest */", {
+      status: 200,
+      headers: { "Content-Type": "application/javascript; charset=utf-8" },
+    }),
+  );
+  assert.equal((await inspectViscaBundleCache()).hasCachedViscaBundle, false);
+
+  seedEntry(
+    viscaCacheName,
+    `${origin}/visca-play/game.js`,
+    new Response(validBody, {
+      status: 200,
+      headers: {
+        "Content-Type": "application/javascript; charset=utf-8",
+        "Cache-Control": "private, max-age=60",
+      },
+    }),
+  );
+  assert.equal((await inspectViscaBundleCache()).hasCachedViscaBundle, false);
+  assert.equal(swFetchCalls, 0);
+  assert.equal(cachePutCalls, 0);
+  assert.equal(cacheDeleteCalls, 0);
+
+  // 3. Valid 200 JS bundle matching SHA-256 is reported separately from pageCacheEntries
+  seedEntry(
+    viscaCacheName,
+    `${origin}/visca-play/game.js`,
+    new Response(validBody, {
+      status: 200,
+      headers: {
+        "Content-Type": "application/javascript; charset=utf-8",
+        Vary: "Accept-Encoding",
+      },
+    }),
+  );
+  seedEntry(
+    "vsu-smartmap-html-v18",
+    `${origin}/`,
+    new Response("<html></html>", {
+      status: 200,
+      headers: { "Content-Type": "text/html" },
+    }),
+  );
+  seedEntry(
+    "unrelated-cache",
+    "https://example.test/keep",
+    new Response("ok", { status: 200 }),
+  );
+
+  const summary = await getOfflineCacheSummary(database);
+  assert.equal(summary.hasCachedViscaBundle, true);
+  assert.equal(summary.viscaBundleCacheEntries, 1);
+  assert.equal(summary.pageCacheEntries, 1);
+  assert.equal(swFetchCalls, 0);
+  assert.equal(cachePutCalls, 0);
+  assert.equal(cacheDeleteCalls, 0);
+
+  // 4. Old/unresponsive SW times out cleanly and fails closed even with valid cache present
+  let unresponsiveMessages = 0;
+  setGlobal("navigator", {
+    serviceWorker: {
+      controller: {
+        state: "activated",
+        scriptURL: `${origin}/sw.js`,
+        postMessage() {
+          unresponsiveMessages += 1;
+          // Old SW ignores unknown message type and never replies.
+        },
+      },
+    },
+  });
+  const timedOutSummary = await getOfflineCacheSummary(database, { timeoutMs: 20 });
+  assert.equal(unresponsiveMessages, 1);
+  assert.equal(timedOutSummary.hasCachedViscaBundle, false);
+  assert.equal(timedOutSummary.viscaBundleCacheEntries, 0);
+
+  // 5. Missing controller fails closed immediately even with valid cache present
+  setGlobal("navigator", { serviceWorker: { controller: null } });
+  const noControllerSummary = await getOfflineCacheSummary(database);
+  assert.equal(noControllerSummary.hasCachedViscaBundle, false);
+  assert.equal(noControllerSummary.viscaBundleCacheEntries, 0);
+
+  // 6. clearOfflineMapCaches removes both current and stale Visca caches while keeping unrelated caches
+  setGlobal("navigator", { serviceWorker: { controller: activeController } });
+  await clearOfflineMapCaches(database);
+  const after = await getOfflineCacheSummary(database);
+  assert.equal(after.hasCachedViscaBundle, false);
+  assert.equal(after.viscaBundleCacheEntries, 0);
+  assert.equal(after.pageCacheEntries, 0);
+  assert.equal(store.has(viscaCacheName), false);
+  assert.equal(store.has(staleCacheName), false);
+  assert.equal(store.has("unrelated-cache"), true);
 });

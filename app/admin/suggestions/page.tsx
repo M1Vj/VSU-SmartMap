@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import { AdminBreadcrumbs } from "@/components/admin/admin-breadcrumbs";
+import { CampusPhotoReview } from "@/components/admin/campus-photo-review";
 import { SuggestionsTable } from "@/components/admin/suggestions/suggestions-table";
 import { requireAdminSession } from "@/lib/auth/server";
 import { getFacilitiesByIds } from "@/lib/supabase/queries/facilities";
@@ -49,6 +50,7 @@ export default async function SuggestionsPage() {
         </div>
       </div>
 
+      <CampusPhotoReview />
       <SuggestionsTable suggestions={suggestions ?? []} facilityNames={facilityNames} />
     </div>
   );

@@ -2,13 +2,15 @@ import { updateSession } from "@/lib/supabase/middleware";
 import { NextRequest } from "next/server";
 
 function buildContentSecurityPolicy(nonce: string): string {
+  // React reconstructs server component stacks with eval in next dev only.
+  const debugSources = process.env.NODE_ENV === "development" ? " 'unsafe-eval'" : "";
   return [
     "default-src 'self'",
     "base-uri 'self'",
     "form-action 'self'",
     "frame-ancestors 'none'",
     "object-src 'none'",
-    `script-src 'self' 'nonce-${nonce}' https://challenges.cloudflare.com https://va.vercel-scripts.com`,
+    `script-src 'self' 'nonce-${nonce}'${debugSources} https://challenges.cloudflare.com https://va.vercel-scripts.com`,
     "style-src 'self' 'unsafe-inline'",
     "img-src 'self' blob: data: https:",
     "font-src 'self' data:",

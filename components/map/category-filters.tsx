@@ -1,5 +1,6 @@
 "use client";
 
+import type { ComponentProps } from "react";
 import { FACILITY_CATEGORIES, type FacilityCategory } from "@/lib/types/facility";
 import { FACILITY_CATEGORY_META } from "@/lib/constants/facilities";
 import { Button } from "@/components/ui/button";
@@ -14,6 +15,7 @@ type CategoryFiltersProps = {
   onToggle: (value: FacilityCategory) => void;
   triggerClassName?: string;
   contentClassName?: string;
+  contentAlign?: ComponentProps<typeof PopoverContent>["align"];
   title?: string;
   ariaLabelPrefix?: string;
   showBoardingHouses?: boolean;
@@ -27,6 +29,7 @@ export function CategoryFilters({
   onToggle,
   triggerClassName,
   contentClassName,
+  contentAlign = "start",
   title = "Map filters",
   ariaLabelPrefix = "Filter map categories",
   showBoardingHouses,
@@ -72,7 +75,7 @@ export function CategoryFilters({
           <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" />
         </Button>
       </PopoverTrigger>
-      <PopoverContent align="start" className={cn("w-80 p-0 shadow-lg", contentClassName)}>
+      <PopoverContent align={contentAlign} className={cn("w-80 p-0 shadow-lg", contentClassName)}>
         <div className="border-b px-3 py-2">
           <div className="flex items-center justify-between gap-2">
             <div>

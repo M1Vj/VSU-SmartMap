@@ -114,10 +114,24 @@ export const uploadSuggestionImageClient = async (
     return { data: null, error: compressionResult.error };
   }
 
+  return uploadPreparedSuggestionImage(tempId, compressionResult.data!, turnstile);
+};
+
+// The guest form already compresses its preview. Upload the same bytes the
+// contributor saw without a second lossy encode on mobile.
+export const uploadPreparedSuggestionImage = async (
+  tempId: string,
+  file: File,
+  turnstile: TurnstileToken,
+): Promise<StorageResult<{ uploadId: string; path: string }>> => {
+  const issue = validateSuggestionFile(file);
+  if (issue || !file.size || file.size > MAX_COMPRESSED_BYTES) {
+    return { data: null, error: { message: issue ?? "Choose a smaller, valid photo." } };
+  }
   return uploadPendingSuggestion(
     "map-suggestion-image",
     tempId,
-    compressionResult.data!,
+    file,
     turnstile,
     "Unable to upload image",
   );

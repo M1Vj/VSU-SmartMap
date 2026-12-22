@@ -5,7 +5,9 @@ import dynamic from "next/dynamic";
 import { useState, useEffect } from "react";
 import { useSearchParams } from "next/navigation";
 import { useTheme } from "next-themes";
-import { Settings, Moon, Sun, Laptop, Bug, Info, Globe, Map, Footprints, Car, Navigation, Route, HelpCircle, PanelTop, ChevronDown } from "lucide-react";
+import { usePinLaunch } from "@/components/map/play-from-pin";
+import { setPlayerPin, usePlayerPin } from "@/components/map/player-pin";
+import { Gamepad2, Settings, Moon, Sun, Laptop, Bug, Info, Globe, Map, Footprints, Car, Navigation, Route, HelpCircle, PanelTop, ChevronDown } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import {
@@ -79,6 +81,8 @@ function NavigationTabItems({
 }
 
 export function SettingsDropdown() {
+  const launchPlay = usePinLaunch();
+  const showPin = usePlayerPin();
   const [mounted, setMounted] = useState(false);
   const [isCompactSettings, setIsCompactSettings] = useState(false);
   const [mobileNavigationTabsOpen, setMobileNavigationTabsOpen] = useState(false);
@@ -134,6 +138,23 @@ export function SettingsDropdown() {
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end" className="w-56">
           <DropdownMenuLabel>Settings</DropdownMenuLabel>
+          {launchPlay && (
+            <>
+              {isCompactSettings && (
+                <DropdownMenuItem data-map-control="visca-play" data-visca-launch="settings" onSelect={() => launchPlay()}>
+                  <Gamepad2 aria-hidden="true" />
+                  Play
+                </DropdownMenuItem>
+              )}
+              <DropdownMenuCheckboxItem
+                checked={showPin}
+                onCheckedChange={setPlayerPin}
+                onSelect={(event) => event.preventDefault()}
+              >
+                Show player pin
+              </DropdownMenuCheckboxItem>
+            </>
+          )}
           <DropdownMenuSeparator />
 
           <DropdownMenuSub>

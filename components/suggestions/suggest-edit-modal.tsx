@@ -61,7 +61,7 @@ export function SuggestEditModal({ facility, open, onOpenChange }: SuggestEditMo
 
   const handleSubmit = async (
     values: UnifiedFacilityFormValues,
-    options?: { file?: File | null; clearImage?: boolean },
+    options?: { file?: File | null; clearImage?: boolean; photoPermission?: boolean },
   ) => {
     if (!facility) return;
     setMessage(null);
@@ -78,16 +78,19 @@ export function SuggestEditModal({ facility, open, onOpenChange }: SuggestEditMo
       setMessage("Please complete the captcha verification.");
       return;
     }
+    // Take the proof once. Storage or network errors can occur after the
+    // server has verified it, so retries always need a fresh challenge.
+    resetTurnstile();
     let uploadId: string | undefined;
 
     if (file) {
       const tempId = crypto.randomUUID();
       const upload = await uploadSuggestionImageClient(tempId, file, turnstilePayload);
-      if (upload.error) {
-        setMessage(upload.error.message);
+      if (upload.error || !upload.data?.uploadId) {
+        setMessage(upload.error?.message || "Couldn’t confirm the photo upload. Please try again.");
         return;
       }
-      uploadId = upload.data?.uploadId;
+      uploadId = upload.data.uploadId;
     }
 
     const payload: UnifiedFacilityFormValues = {
@@ -100,13 +103,12 @@ export function SuggestEditModal({ facility, open, onOpenChange }: SuggestEditMo
       targetId: facility.id,
       payload,
       uploadId,
+      photoPermission: options?.photoPermission,
       ...(!uploadId ? {
         turnstileToken: turnstilePayload.token,
         turnstileIdempotencyKey: turnstilePayload.idempotencyKey,
       } : {}),
     });
-
-    resetTurnstile();
 
     if (result.error) {
       setMessage(result.error);
@@ -143,6 +145,7 @@ export function SuggestEditModal({ facility, open, onOpenChange }: SuggestEditMo
     <FacilityDialog
       open={open}
       mode="edit"
+      requirePhotoPermission
       facility={facility ?? undefined}
       onOpenChange={onOpenChange}
       onSubmit={handleSubmit}

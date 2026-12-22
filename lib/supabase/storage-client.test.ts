@@ -126,6 +126,25 @@ test("explains which facility hero formats are supported", async () => {
   assert.equal(uploadCalls.length, 0);
 });
 
+test("guest photo sends prepared preview bytes once and blocks empty or oversized uploads", async (t) => {
+  const { uploadPreparedSuggestionImage } = await storageClientModule;
+  const token = { token: "challenge", idempotencyKey: "once" };
+  const photo = (size: number) => new File([new Uint8Array(size)], "photo.webp", { type: "image/webp" });
+  const sent: File[] = [];
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    sent.push((init.body as FormData).get("file") as File);
+    return Response.json({ uploadId: "photo-id", path: "photo.webp" }, { status: 201 });
+  });
+  const prepared = photo(512);
+  assert.equal((await uploadPreparedSuggestionImage("id", prepared, token)).error, null);
+  for (const size of [0, MIB + 1]) {
+    assert.ok((await uploadPreparedSuggestionImage("id", photo(size), token)).error);
+  }
+  assert.equal(sent.length, 1);
+  assert.deepEqual(await sent[0].arrayBuffer(), await prepared.arrayBuffer());
+  assert.equal(compressionCalls.length, 0);
+});
+
 test("accepts a room image source up to 30 MB and uploads a WebP no larger than 1 MB", async () => {
   const { uploadRoomImageClient } = await storageClientModule;
   const source = new File(

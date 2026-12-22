@@ -156,7 +156,7 @@ async function makeRequest(overrides?: {
 
   const request = new Request("https://example.test/api/upload-suggestion-image", {
     method: "POST",
-    headers: { "x-forwarded-for": "203.0.113.8" },
+    headers: { "x-forwarded-for": "203.0.113.8", origin: "https://example.test" },
     body: form,
   });
   if (overrides?.contentLength !== undefined) {
@@ -202,7 +202,17 @@ test("rejects oversized content-length before CAPTCHA and form parsing", async (
   assert.equal(verifyCalls.length, 0);
 });
 
-test("requires and verifies CAPTCHA exactly once before privileged access", async () => {
+test("cross-origin requests never parse the image, consume quota or verify a challenge", async () => {
+  const { POST } = await routeModule;
+  const request = await makeRequest();
+  request.headers.set("origin", "https://other.test");
+  assert.equal((await POST(request)).status, 403);
+  assert.equal(request.bodyUsed, false);
+  assert.equal(quotaCalls.length, 0);
+  assert.equal(verifyCalls.length, 0);
+});
+
+test("requires and verifies CAPTCHA exactly once before storing a pending upload", async () => {
   const { POST } = await routeModule;
   assert.equal((await POST(await makeRequest({ token: null }))).status, 400);
   assert.equal(pendingInserts.length, 0);
@@ -240,6 +250,7 @@ test("rejects denied uploads before Sharp inspects the file", async () => {
 
   assert.equal(response.status, 429);
   assert.equal(response.headers.get("retry-after"), "41");
+  assert.equal(verifyCalls.length, 0);
   assert.equal(quotaCalls[0]?.costBytes, 9);
   assert.equal(storageUploads.length, 0);
 });

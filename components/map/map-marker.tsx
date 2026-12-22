@@ -41,6 +41,8 @@ import {
 } from "@/lib/map/map-popup-clearance";
 
 const useIsomorphicLayoutEffect = typeof window === "undefined" ? useEffect : useLayoutEffect;
+const TOOLTIP_OFFSET: [number, number] = [0, -10];
+const LEAFLET_TOP_TOOLTIP_MARGIN_PX = 6;
 
 export type MapMarkerActivationHandler = (
   item: MapItem,
@@ -82,36 +84,34 @@ export const MapMarker = memo(function MapMarker({
   const showSideLabel = zoom >= 18.5 && !isSelected && !forceMinimized;
   const hideTooltip = showSideLabel || isSelected;
 
-  const icon: DivIcon = useMemo(() => {
-    if (item.kind === "boarding_house") {
-      const pin = getBoardingHousePinAsset({
-        priceMin: item.summary.priceMin,
-        name: item.name,
-        selected: isSelected,
-        minimized: isMinimized,
-      });
-      return divIcon({
+  const { icon, tooltipAnchorY }: { icon: DivIcon; tooltipAnchorY: number } = useMemo(() => {
+    const pin =
+      item.kind === "boarding_house"
+        ? getBoardingHousePinAsset({
+            priceMin: item.summary.priceMin,
+            name: item.name,
+            selected: isSelected,
+            minimized: isMinimized,
+          })
+        : getPinAssetForCategory(item.category ?? "academic", {
+            selected: isSelected,
+            minimized: isMinimized,
+            label: showSideLabel ? item.name : undefined,
+          });
+
+    return {
+      icon: divIcon({
         html: pin.html,
         className: pin.className,
         iconSize: pin.iconSize,
         iconAnchor: pin.iconAnchor,
         tooltipAnchor: pin.tooltipAnchor,
-      });
-    }
-
-    const category = item.category ?? "academic";
-    const pin = getPinAssetForCategory(category, {
-      selected: isSelected,
-      minimized: isMinimized,
-      label: showSideLabel ? item.name : undefined
-    });
-    return divIcon({
-      html: pin.html,
-      className: pin.className,
-      iconSize: pin.iconSize,
-      iconAnchor: pin.iconAnchor,
-      tooltipAnchor: pin.tooltipAnchor,
-    });
+      }),
+      tooltipAnchorY: Math.max(
+        0,
+        -(pin.tooltipAnchor[1] + TOOLTIP_OFFSET[1]) + LEAFLET_TOP_TOOLTIP_MARGIN_PX,
+      ),
+    };
   }, [item, isSelected, isMinimized, showSideLabel]);
 
   const position: [number, number] = [item.coordinates.lat, item.coordinates.lng];
@@ -218,6 +218,7 @@ export const MapMarker = memo(function MapMarker({
     const openAfterAcceptedSelection = () => {
       popupOpenFrameRef.current = null;
       if (popupOpenGenerationRef.current !== generation) return;
+      if (map.getContainer().dataset.campus3dActive === "true") return;
       if (!selectedRef.current || onMarkerTapOverride || popupRef.current?.isOpen()) return;
       marker.closeTooltip();
       popupRef.current?.setLatLng(marker.getLatLng()).openOn(map);
@@ -266,6 +267,27 @@ export const MapMarker = memo(function MapMarker({
       if (element.dataset.mapItemId === item.id) delete element.dataset.mapItemId;
     };
   }, [item.id, readyMarker]);
+
+  const syncTooltipAnchor = useCallback(
+    (marker: LeafletMarker | null | undefined, updateIfOpen = false) => {
+      const tooltip = marker?.getTooltip();
+      if (!tooltip) return;
+      const value = `${tooltipAnchorY}px`;
+      const content = tooltip.getContent();
+      if (content && typeof content !== "string" && "style" in content) {
+        content.style.setProperty("--vsu-tooltip-anchor-y", value);
+      }
+      tooltip.getElement()?.style.setProperty("--vsu-tooltip-anchor-y", value);
+      if (updateIfOpen && tooltip.isOpen()) {
+        tooltip.update();
+      }
+    },
+    [tooltipAnchorY],
+  );
+
+  useEffect(() => {
+    syncTooltipAnchor(readyMarker, true);
+  }, [item.name, readyMarker, syncTooltipAnchor]);
 
   useEffect(() => {
     if (hideTooltip) {
@@ -581,6 +603,9 @@ export const MapMarker = memo(function MapMarker({
         mouseout: () => {
           markerRef.current?.closeTooltip();
         },
+        tooltipopen: () => {
+          syncTooltipAnchor(markerRef.current);
+        },
         popupopen: () => {
           markerRef.current?.closeTooltip();
           if (onMarkerTapOverride) {
@@ -609,7 +634,7 @@ export const MapMarker = memo(function MapMarker({
       {item.name && (
         <Tooltip
           direction="top"
-          offset={[0, -10]}
+          offset={TOOLTIP_OFFSET}
           opacity={hideTooltip ? 0 : 1}
           className={hideTooltip ? "hidden" : undefined}
         >

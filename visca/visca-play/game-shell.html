@@ -1,0 +1,55 @@
+
+<div id="fieldPage" hidden></div>
+<canvas id="world" tabindex="0" aria-label="Visca campus. Move with WASD or arrow keys. Drag to turn. Press H for help."></canvas>
+<div id="labels"></div>
+<main id="hud" hidden>
+  <button id="hudUpload" class="plate uploadCTA" type="button" hidden>Upload photo</button>
+  <header>
+    <button id="profile" title="Customize player" class="plate">
+      <canvas id="portrait" width="128" height="128" aria-hidden="true"></canvas><span><b id="name"></b><small id="level"></small><i><u id="xp"></u></i></span>
+    </button>
+    <button id="coins" class="plate" title="Collected sun tokens"><span data-icon="coin"></span><b id="total">0</b></button>
+  </header>
+  <div id="place"><span data-icon="pin"></span><span id="location"></span></div>
+  <button id="exitGame" class="plate" hidden>← SmartMap</button>
+  <nav>
+    <button id="friends" class="plate" aria-label="Friends and rooms"><span data-icon="people"></span><b id="count">1</b></button>
+    <button id="audio" class="plate round" aria-label="Toggle sound"></button>
+    <button id="help" class="plate round" aria-label="Settings and controls" data-icon="gear"></button>
+  </nav>
+  <button id="quest" class="plate"><span class="badge" data-icon="book"></span><span><small id="questType"></small><b id="goal"></b><span id="subgoal"></span></span><span data-icon="next"></span></button>
+  <div id="aim" hidden></div>
+  <button id="map" aria-label="Open campus map"><canvas id="radar" width="360" height="360"></canvas><b>N</b><span data-icon="expand"></span></button>
+  <div id="tips"><kbd>W A S D</kbd> Move <kbd>Shift</kbd> Run <kbd>Space</kbd> Jump <kbd>Drag</kbd> Look</div>
+  <div id="actions">
+    <button id="chat" class="plate round" data-icon="chat" aria-label="Nearby chat"></button>
+    <button id="wave" class="plate round" data-icon="wave" aria-label="Wave"></button>
+    <button id="games" class="plate primary"><span data-icon="pad"></span>Games</button>
+    <button id="jump" class="plate round" data-icon="jump" aria-label="Jump"></button>
+  </div>
+  <div id="touch" hidden><i></i></div>
+  <div id="notice" role="status" hidden></div>
+  <div id="race" hidden></div>
+  <div id="bubble" hidden></div>
+</main>
+<section id="tour" hidden aria-label="Campus tour">
+  <aside><button id="tourName" class="plate" title="All buildings"></button>
+    <button id="tourExit" class="plate" hidden>← SmartMap</button>
+    <button id="sideView" class="plate" hidden>Covered walk</button>
+    <button id="photos" class="plate uploadCTA" hidden>Upload photo</button>
+    <a id="compare" target="_blank" rel="noopener noreferrer" hidden>VSU photo ↗</a></aside>
+  <p id="estimate" hidden>Estimated exterior · Help verify the entrance and roof</p>
+  <section id="bearing" hidden>
+    <canvas id="compass" width="800" height="110" aria-label="View direction"></canvas>
+    <button id="recenter">Center the ridge</button>
+    <p>Drag the view to look around</p>
+  </section>
+  <div><button id="previous" aria-label="Previous building" class="plate">‹</button>
+    <button id="walk" class="plate primary">Walk here</button>
+    <button id="next" aria-label="Next building" class="plate">›</button></div>
+</section>
+<dialog id="modal" aria-labelledby="title">
+  <div class="head"><h1 id="title"></h1><button id="close" aria-label="Close" data-icon="close"></button></div>
+  <section id="content"></section>
+</dialog>
+<div id="load"><img src="pip.svg" alt=""><strong>Visca Play</strong><span id="loading">Waking up the campus…</span></div>

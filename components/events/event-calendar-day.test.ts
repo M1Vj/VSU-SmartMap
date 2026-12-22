@@ -22,9 +22,10 @@ test("day view preserves date navigation and uses the latest event list for keyb
   };
   const dom = new JSDOM("<main></main>", { pretendToBeVisual: true });
   t.after(() => dom.window.close());
-  for (const key of ["window", "document", "navigator", "Element", "HTMLElement", "DocumentFragment", "MutationObserver", "Node", "NodeFilter"] as const) {
+  for (const key of ["window", "document", "navigator", "Element", "HTMLElement", "HTMLFormElement", "DocumentFragment", "MutationObserver", "Node", "NodeFilter"] as const) {
     Object.defineProperty(globalThis, key, { value: dom.window[key], configurable: true });
   }
+  Object.defineProperty(globalThis, "getComputedStyle", { value: dom.window.getComputedStyle.bind(dom.window), configurable: true });
   Object.defineProperty(globalThis, "IS_REACT_ACT_ENVIRONMENT", { value: true, configurable: true });
   t.mock.timers.enable({ apis: ["Date"], now: new Date(2027, 3, 10, 12) });
 

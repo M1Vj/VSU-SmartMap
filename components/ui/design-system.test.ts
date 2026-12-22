@@ -201,5 +201,14 @@ test("student detail/info pages and sheets preserve landmark, heading, and close
     new URL("../../components/facility/facility-sheet.tsx", import.meta.url),
     "utf8",
   );
-  assert.match(facilitySheet, /\bpr-12\b/);
+  const header = readFileSync(
+    new URL("../../components/facility/facility-header.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.match(header, /\bpr-12\b/);
+  assert.match(header, /<DialogTitle\b/);
+  assert.match(facilitySheet, /\[&>button\]:size-11/);
+  assert.ok(facilitySheet.indexOf("<ActionButtons ") > facilitySheet.indexOf("<FacilityHeader "));
+  assert.ok(facilitySheet.indexOf("<CampusPhotos ") > facilitySheet.indexOf("<ActionButtons "));
+  assert.doesNotMatch(facilitySheet + header, /Upload photo|onAddPhoto|requestUpload/);
 });
