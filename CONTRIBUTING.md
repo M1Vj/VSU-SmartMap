@@ -6,16 +6,26 @@ data.
 
 ## Development
 
+**Before running `npm run dev:bootstrap`:** Use a disposable Docker environment
+with no existing SmartMap stack. A separate checkout is not enough: the project
+uses a fixed local Supabase project ID and ports. Bootstrap resets the local
+database and can erase existing local data. Do not rely on `.env.local` checks
+to protect the database: even an accepted local URL does not prove the stack
+is disposable.
+
 1. Fork and clone the repository.
 2. Run `npm ci`.
-3. Run `npm run dev:bootstrap` to create an isolated local Supabase stack and
+3. Run `npm run dev:bootstrap` to set up the local Supabase database and
    synthetic fixture accounts.
 4. Run `npm run dev` and make a focused change on a branch from `main`.
 
-The bootstrap refuses hosted Supabase URLs. Never include `.env.local`, raw
-source documents, personal exports, credentials, or generated tool state.
+Never include `.env.local`, raw source documents, personal exports, credentials,
+or generated tool state in a pull request.
 
 ## Before a pull request
+
+Run the database checks below only in the disposable Docker environment
+described above. `npm run db:reset` discards existing local database state.
 
 Run:
 
