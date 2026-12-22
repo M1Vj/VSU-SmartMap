@@ -1,25 +1,22 @@
 import { lstatSync, readFileSync } from "node:fs";
 
-import { assertLocalSupabaseUrl } from "./local-supabase.mjs";
+import { parse as parseDotEnv } from "dotenv";
 
-function parseDotEnv(raw) {
-  const values = {};
-  for (const line of raw.split(/\r?\n/)) {
-    const match = line.match(/^([A-Z][A-Z0-9_]*)=(.*)$/);
-    if (match) values[match[1]] = match[2].replace(/^(["'])(.*)\1$/, "$2");
-  }
-  return values;
-}
+import { assertLocalSupabaseUrl } from "./local-supabase.mjs";
 
 // False means the file is absent. An existing, unusable file must stop setup.
 export function checkExistingLocalEnv(path) {
   if (!lstatSync(path, { throwIfNoEntry: false })) return false;
-  const current = parseDotEnv(readFileSync(path, "utf8"));
-  if (!current.NEXT_PUBLIC_SUPABASE_URL) {
+  const current = parseDotEnv(readFileSync(path));
+  const url = current.NEXT_PUBLIC_SUPABASE_URL;
+  if (!url) {
     throw new Error(".env.local already exists without a local Supabase URL; it was left untouched.");
   }
   try {
-    assertLocalSupabaseUrl(current.NEXT_PUBLIC_SUPABASE_URL);
+    // Match Next’s pinned dotenv file syntax and last-assignment precedence.
+    // Never expand variables from files or the parent environment in this guard.
+    if (/[$\u0000\r\n]/.test(url)) throw new Error("Expected a static Supabase URL.");
+    assertLocalSupabaseUrl(url);
   } catch {
     throw new Error(".env.local already targets a non-local project; it was left untouched.");
   }

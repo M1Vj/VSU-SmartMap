@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
-  copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync,
+  copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync,
 } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test from "node:test";
 
 const key = "NEXT_PUBLIC_SUPABASE_URL=";
@@ -12,6 +13,7 @@ const local = key + "http://localhost:57321";
 const hosted = key + "https://example.invalid:57321";
 const script = JSON.parse(readFileSync("package.json", "utf8")).scripts["dev:bootstrap"];
 const envDirectory = Symbol("directory");
+const dotenvRoot = dirname(createRequire(import.meta.url).resolve("dotenv/package.json"));
 const refusal = "Cannot bootstrap: check that .env.local is readable and NEXT_PUBLIC_SUPABASE_URL " +
   "points to local Supabase on port 57321. This command did not start or reset the local database.";
 
@@ -26,6 +28,7 @@ function runFixture(envFile: string | null | typeof envDirectory, fail = "") {
   try {
     const tools = join(root, "tools/dev");
     mkdirSync(tools, { recursive: true });
+    cpSync(dotenvRoot, join(root, "node_modules/dotenv"), { recursive: true });
     for (const file of ["bootstrap-preflight.mjs", "bootstrap-env.mjs", "local-supabase.mjs"]) {
       copyFileSync(join("tools/dev", file), join(tools, file));
     }
@@ -76,6 +79,17 @@ function runFixture(envFile: string | null | typeof envDirectory, fail = "") {
 test("an unusable .env.local stops bootstrap before any stack command", () => {
   const inputs: Array<string | typeof envDirectory> = [hosted, "OTHER=fixture", key + "bad-url",
     key + "http://127.0.0.1:54321", local + "\n" + hosted];
+  const urlName = key.slice(0, -1);
+  // Treat every supported spelling as the same setting and refuse indirection.
+  inputs.push(
+    local + "\nexport " + hosted,
+    local + "\n  " + urlName + " = https://example.invalid:57321",
+    local + "\r" + urlName + ": https://example.invalid:57321",
+    key + "$OTHER_URL\nOTHER_URL=http://localhost:57321",
+    key + '"http://localhost:57321/${SYNTHETIC_SUFFIX}"',
+    key + "`https://example.invalid:57321`",
+    'UNRELATED="first line\n' + local + '\nlast line"\n' + hosted,
+  );
   if (process.platform === "linux") inputs.push(envDirectory);
   for (const input of inputs) {
     assert.deepEqual(runFixture(input), { status: 1, diagnostic: refusal, markers: [] });
@@ -84,7 +98,11 @@ test("an unusable .env.local stops bootstrap before any stack command", () => {
 
 test("absent and accepted files keep the launch order and last-key-wins parsing", () => {
   for (const input of [null, local, key + '"http://127.0.0.1:57321"',
-    hosted + "\r\n" + key + "'http://[::1]:57321'\r\n"]) {
+    hosted + "\r\n" + key + "'http://[::1]:57321'\r\n",
+    "UNRELATED=\nDISPLAY_NAME=\"Dev work\"\nexport " + key + "\"http://localhost:57321\" # loopback",
+    hosted + "\n  " + key.slice(0, -1) + " = http://127.0.0.1:57321",
+    hosted + "\r" + key.slice(0, -1) + ": http://127.0.0.1:57321",
+    "DISPLAY_NAME=\x22multi\nline\x22\n" + key + "`http://localhost:57321`"]) {
     assert.deepEqual(runFixture(input), { status: 0, diagnostic: null, markers: ["start", "reset", "seed"] });
   }
 });
