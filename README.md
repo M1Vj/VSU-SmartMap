@@ -161,7 +161,7 @@ through whichever gate minimizes total detour.
 - `npm run start` — serve production build
 - `npm run lint` — ESLint
 - `npm test` — unit tests across `app/`, `components/`, `hooks/`, `lib/`, and `tools/` (`node:test` via `tsx`)
-- `npm run test:map-e2e` — Playwright map smoke suite against a deployed app (`MAP_E2E_BASE_URL`, fails closed when unset)
+- `npm run test:map-e2e` — [isolated map smoke tests](#isolated-map-smoke-tests) against an already-running app in Google Chrome
 - `npm run qa:rls` — adversarial boarding-house RLS smoke test against loopback Supabase
 - `npm run qa:rls:schedules` — adversarial student-schedule RLS smoke test against loopback Supabase
 - `npm run eval:chat` — 2-stage offline chat evaluation (12 golden fixtures + 8 production pipeline checks) without calling Gemini
@@ -221,6 +221,24 @@ Live answers in the local app still require server-only `GEMINI_API_KEYS`.
   - Suggest add/edit and server-backed bug/route report flows with admin review/triage
   - Admin CRUD (facilities, rooms, images, history), boarding-house moderation, AI knowledge cache refresh, and Chat Ops review/export
   - Offline & PWA: visit `/offline`, toggle network to confirm cached tiles/data, verify `"App update ready"` toast and PWA install/shortcuts
+
+
+### Isolated map smoke tests
+
+Install Google Chrome separately. The Playwright command does not start the app
+or Supabase. Use the [disposable local setup](#getting-started) with fictional
+data and no production credentials, and start the app before running the tests.
+Do not point this command at production or a shared environment.
+
+In a POSIX shell, replace the address below if your isolated app uses a different port:
+
+```bash
+MAP_E2E_BASE_URL=http://127.0.0.1:3000 npm run test:map-e2e
+```
+
+This runs the map interaction and vector-style recovery specs. The repository's
+hosted Quality workflow does not run this browser suite, so green Quality checks
+do not establish a pass here.
 
 ## Deployment Notes
 - Ensure env vars are set in the hosting platform (Supabase + Gemini; routing key optional)
