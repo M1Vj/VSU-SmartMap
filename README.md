@@ -48,6 +48,13 @@ Project policies: [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) ·
 - Map tiles need no key (OpenFreeMap + OSM/CARTO/Esri public endpoints)
 
 ## Getting Started
+
+**Before resetting:** Use a disposable Docker environment with no existing
+SmartMap stack. A separate checkout is not enough. `dev:bootstrap` resets the
+local database. Do not rely on `.env.local` checks to protect local data: even an
+accepted local URL does not prove the stack is disposable. See the
+[contributor setup guide](CONTRIBUTING.md#development).
+
 1. Install the locked dependencies.
    ```bash
    npm ci
@@ -62,13 +69,14 @@ Project policies: [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) ·
    npm run dev
    ```
 
-The bootstrap refuses non-loopback Supabase URLs and never needs maintainer or
-hosted-project credentials. If `.env.local` already targets a hosted project,
-move it aside before bootstrapping; the script will not overwrite it.
+Bootstrap does not need maintainer or hosted-project credentials. If your
+checkout uses a hosted `.env.local`, leave it untouched and use a separate checkout
+in the disposable Docker environment.
 
 ## Supabase Setup
 - Local configuration is committed in `supabase/config.toml` and uses PostgreSQL 17.
-- `npm run db:reset` applies every migration and `supabase/seed.sql` only to the local stack.
+- `npm run db:reset` discards existing local database state before applying migrations
+  and `supabase/seed.sql`. Run it only in the disposable environment above.
 - `npm run qa:seed` refreshes synthetic boarding-house fixtures; it refuses hosted Supabase URLs.
 - See `docs/storage-bucket.md` for the exact public/private bucket contract.
 
@@ -146,9 +154,9 @@ through whichever gate minimizes total detour.
 
 ## Scripts
 - `npm run dev` — start Next.js (Turbopack)
-- `npm run db:start` — start the isolated local Supabase stack
-- `npm run db:reset` — reset only the local database and apply migrations/seeds
-- `npm run dev:bootstrap` — start/reset local Supabase and create safe fixtures
+- `npm run db:start` — start the local Supabase stack
+- `npm run db:reset` — discard local database state and apply migrations/seeds
+- `npm run dev:bootstrap` — start/reset local Supabase and create synthetic fixtures
 - `npm run build` — production build
 - `npm run start` — serve production build
 - `npm run lint` — ESLint
