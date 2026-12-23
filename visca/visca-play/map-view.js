@@ -69,6 +69,7 @@ const GATE_LANDMARK_MESH_NAMES = new Set([
 const LANDMARK_DETAIL_LOD_NAMES = new Set([
   'Search for Truth and Upper Amphitheater',
   'Upper courts structures',
+  'Lower courts structures',
 ]);
 
 const SLOW_DOWNGRADE_MS = [24, 36];
@@ -724,8 +725,8 @@ function buildUltraBlobProxy() {
     [-0.03, -0.68, 0.02],
     rim,
     [-0.03, 0.08, -0.03],
-    [0x6c9b43, 0x54833a, 0x80aa49],
-    [0x24482e, 0x295535, 0x305c36],
+    [0x718841, 0x637a3a, 0x7d9447],
+    [0x4a663b, 0x4c683c, 0x4e6a3d],
   );
 }
 
@@ -740,8 +741,8 @@ function buildUltraRainProxy() {
     [0.02, 0.54, 0],
     rim,
     [0.01, 0.74, -0.01],
-    [0x567c37, 0x628641, 0x476e31, 0x567c37],
-    [0x294824, 0x365b29],
+    [0x5e853c, 0x678e42, 0x557c37, 0x5e853c],
+    [0x41683a, 0x49703b],
   );
 }
 
@@ -1639,10 +1640,10 @@ export function makeMapView(canvas, signal, options = {}) {
     buildings.update(lodFrame);
     updateSun(st.x, st.z, st.viewSpan, interacting, wideViewLod, compactViewport);
 
-    trees?.update(dt, time, st.x, st.z);
     const canopyReach = compactViewport && interacting
       ? Math.max(480, st.viewSpan * 0.95)
       : Math.max(720, st.viewSpan * 1.15);
+    trees?.update(dt, time, st.x, st.z, canopyReach);
     for (let i = 0; i < rainTreeCrowns.length; i++) {
       const m = rainTreeCrowns[i];
       const { center, radius } = m.geometry.boundingSphere;

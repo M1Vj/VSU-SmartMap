@@ -1,4 +1,4 @@
-import * as THREE from 'three';
+import { plantGeometry } from './grove.js';
 
 const TAU = Math.PI * 2;
 const EMPTY_FRAME = Object.freeze({});
@@ -10,16 +10,20 @@ export const MAP_FOLIAGE_THRESHOLDS = Object.freeze({
   hysteresis: 12,
 });
 
-function buildLowPolyGeometry(draw) {
-  const points = [];
-  const colors = [];
-  const color = new THREE.Color();
-  const tri = (a, b, c, rgb) => {
-    color.setHex(rgb);
-    points.push(a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2]);
-    colors.push(color.r, color.g, color.b, color.r, color.g, color.b, color.r, color.g, color.b);
-  };
-  const faceOut = (a, b, c, ref, rgb) => {
+const CLUMP = Object.freeze({ hub: [0, -0.3, 0], dome: 0.3 });
+const SPREAD = Object.freeze({ hub: [0, 0.32, 0], dome: 0.3 });
+const FRONDS = Object.freeze({ hub: [0, -1.7, 0], dome: 0.42 });
+
+// Share the close prototypes' soft normals and grading so a pan keeps their tone.
+function buildLowPolyGeometry(draw, light = null) {
+  const geo = plantGeometry((tri) => draw(tri, outward(tri)), undefined, light);
+  geo.computeBoundingBox();
+  geo.computeBoundingSphere();
+  return geo;
+}
+
+function outward(tri) {
+  return (a, b, c, ref, rgb) => {
     const e1x = b[0] - a[0];
     const e1y = b[1] - a[1];
     const e1z = b[2] - a[2];
@@ -35,14 +39,6 @@ function buildLowPolyGeometry(draw) {
     if (nx * cx + ny * cy + nz * cz >= 0) tri(a, b, c, rgb);
     else tri(a, c, b, rgb);
   };
-  draw(tri, faceOut);
-  const geo = new THREE.BufferGeometry();
-  geo.setAttribute('position', new THREE.Float32BufferAttribute(points, 3));
-  geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
-  geo.computeVertexNormals();
-  geo.computeBoundingBox();
-  geo.computeBoundingSphere();
-  return geo;
 }
 
 function addPrismBand(faceOut, lower, upper, ref, palette) {
@@ -60,13 +56,13 @@ function buildBlobLow() {
     const ref = [-0.03, 0.08, -0.03];
     const top = [0.05, 0.85, -0.04];
     const bot = [-0.04, -0.68, 0.02];
-    const lit = [0x6c9b43, 0x54833a, 0x80aa49, 0x467339, 0x5e8d3e];
-    const shade = [0x24482e, 0x295535, 0x305c36, 0x203f2b, 0x2c5632];
+    const lit = [0x7f9348, 0x68853f, 0x8c9b4c, 0x5f7e3d, 0x748b43];
+    const shade = [0x2a4c3a, 0x31573c, 0x36603d, 0x274739, 0x33593d];
     const rim = [];
     for (let i = 0; i < 5; i++) {
-      const a = (TAU * i) / 5 + 0.35;
-      const r = 0.84 + 0.04 * Math.sin(i * 2.1 + 0.4);
-      const y = 0.08 + 0.14 * Math.cos(i * 1.9 + 0.3);
+      const a = (TAU * i) / 5 + 0.35 + 0.16 * Math.sin(i * 2.7);
+      const r = 0.85 + 0.05 * Math.sin(i * 2.1 + 0.4);
+      const y = 0.06 + 0.17 * Math.cos(i * 1.9 + 0.3);
       rim.push([-0.03 + r * Math.cos(a), y, -0.03 + r * Math.sin(a)]);
     }
     for (let i = 0; i < 5; i++) {
@@ -74,7 +70,7 @@ function buildBlobLow() {
       faceOut(top, rim[j], rim[i], ref, lit[i]);
       faceOut(rim[i], rim[j], bot, ref, shade[i]);
     }
-  });
+  }, CLUMP);
 }
 
 function buildRainLow() {
@@ -92,13 +88,13 @@ function buildRainLow() {
     const ref = [0.01, 0.74, -0.01];
     const top = [0.01, 0.99, -0.01];
     const bot = [0.02, 0.54, 0];
-    const upperHues = [0x567c37, 0x628641, 0x476e31, 0x567c37, 0x628641, 0x476e31, 0x365b29, 0x567c37];
-    const lowerHues = [0x294824, 0x365b29];
+    const upperHues = [0x618b3d, 0x6c9348, 0x557f3f, 0x618b3d, 0x6c9348, 0x557f3f, 0x4a7136, 0x618b3d];
+    const lowerHues = [0x35593a, 0x426c3a];
     const rim = [];
     for (let i = 0; i < 8; i++) {
       const a = (TAU * i) / 8 + 0.25;
-      const r = 0.84 + 0.045 * Math.sin(i * 2.3 + 0.7);
-      const y = 0.71 + 0.04 * Math.cos(i * 2.1);
+      const r = 0.84 + 0.06 * Math.sin(i * 2.3 + 0.7);
+      const y = 0.71 + 0.05 * Math.cos(i * 2.1);
       rim.push([0.01 + r * Math.cos(a), y, -0.01 + r * Math.sin(a)]);
     }
     for (let i = 0; i < 8; i++) {
@@ -106,7 +102,7 @@ function buildRainLow() {
       faceOut(top, rim[j], rim[i], ref, upperHues[i]);
       faceOut(rim[i], rim[j], bot, ref, lowerHues[i & 1]);
     }
-  });
+  }, SPREAD);
 }
 
 function buildTrunkLow() {
@@ -128,13 +124,13 @@ function buildParasolLow() {
     const ref = [0, 0.04, 0.02];
     const top = [0.05, 0.59, -0.03];
     const bot = [-0.03, -0.48, 0.02];
-    const upper = [0x45764b, 0x4d8050, 0x568653];
-    const lower = [0x264b35, 0x2d5839, 0x345f3c];
+    const upper = [0x5d7d44, 0x6c8948, 0x7c944c];
+    const lower = [0x2c5140, 0x3b6440, 0x466f43];
     const rim = [];
     for (let i = 0; i < 6; i++) {
       const a = (TAU * i) / 6 + 0.15;
-      const r = 0.84 + 0.04 * Math.sin(i * 2.5 + 0.4);
-      const y = 0.02 + 0.06 * Math.cos(i * 2.0);
+      const r = 0.82 + 0.05 * Math.sin(i * 2.5 + 0.4);
+      const y = 0.02 + 0.08 * Math.cos(i * 2.0);
       rim.push([r * Math.cos(a), y, 0.02 + r * Math.sin(a)]);
     }
     for (let i = 0; i < 6; i++) {
@@ -142,14 +138,14 @@ function buildParasolLow() {
       faceOut(top, rim[j], rim[i], ref, upper[i % 3]);
       faceOut(rim[i], rim[j], bot, ref, lower[i % 3]);
     }
-  });
+  }, CLUMP);
 }
 
 function buildPalmCrownLow() {
   return buildLowPolyGeometry((tri) => {
     const root = [0, 0.16, 0];
-    const upperGreens = [0x649647, 0x5c9141, 0x65943c];
-    const lowerGreens = [0x487d36, 0x397039, 0x507b37];
+    const upperGreens = [0x6b8740, 0x5e8442, 0x6c8c46];
+    const lowerGreens = [0x587639, 0x4d7338, 0x647c3b];
     const addFrond = (a, length, archY, tipY, halfW, idx) => {
       const co = Math.cos(a);
       const si = Math.sin(a);
@@ -162,13 +158,13 @@ function buildPalmCrownLow() {
     };
     for (let i = 0; i < 5; i++) {
       const a = (TAU * i) / 5 + 0.14 + 0.08 * Math.sin(i * 2.2);
-      addFrond(a, 2.85, 0.78, -1.42, 0.46, i);
+      addFrond(a, 2.85 + 0.14 * Math.sin(i * 2.4), 0.80, -1.46 - 0.16 * Math.sin(i * 1.7), 0.46, i);
     }
     for (let i = 0; i < 3; i++) {
       const a = (TAU * i) / 3 + 0.62;
-      addFrond(a, 2.15, 1.18, -0.58, 0.38, i + 1);
+      addFrond(a, 2.15, 1.18, -0.62, 0.38, i + 1);
     }
-  });
+  }, FRONDS);
 }
 
 function buildPalmTrunkLow(bend) {

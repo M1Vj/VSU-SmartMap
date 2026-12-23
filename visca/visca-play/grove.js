@@ -1,59 +1,186 @@
 import * as THREE from 'three';
 
-// Build the seven prototypes once. Instance transforms supply scale, wind,
-// orientation and tint. Hard edges separate the lit folds from the underside.
-export function plantGeometry(draw, bend) {
+const SHELTER = [.68, .78, .90], EXPOSED = [1.34, 1.25, 1];
+const MASSED = {hub:[0,.32,0], dome:.34};
+const LIGHT = new Map([
+  [crown, {hub:[0,-.3,0], dome:.38}],
+  [parasol, {hub:[0,-.45,0], dome:.34}],
+  [coconut, {hub:[0,-1.7,0], dome:.42}],
+  [shrub, {flat:true}],
+  [fern, {flat:true}],
+  [wood, null],
+  [stem, null]
+]);
+
+// Build each prototype once. Instance transforms supply scale, wind,
+// orientation and tint. Foliage light is baked into the normals and colors, so
+// soft clumps cost the same vertices and shader work as hard facets.
+export function plantGeometry(draw, bend, light = LIGHT.has(draw) ? LIGHT.get(draw) : MASSED) {
   const points=[], colors=[], color=new THREE.Color();
   draw((a,b,c,rgb)=>{
     color.setHex(rgb);
     points.push(...a,...b,...c);
     for(let i=0;i<3;i++)colors.push(color.r,color.g,color.b);
   },bend);
+  const normals = light && shadeFoliage(points, colors, light);
   const g=new THREE.BufferGeometry();
   g.setAttribute('position',new THREE.Float32BufferAttribute(points,3));
   g.setAttribute('color',new THREE.Float32BufferAttribute(colors,3));
-  g.computeVertexNormals();
+  if (normals) g.setAttribute('normal',new THREE.Float32BufferAttribute(normals,3));
+  else g.computeVertexNormals();
   return g;
 }
 
+// Bark is much redder than any leaf, including the dry ones.
+const isBark = (colors, i) => colors[i] > 1.5 * colors[i + 1];
+
+function shadeFoliage(points, colors, {flat = false, hub = [0, 0, 0], dome = 0}) {
+  const count = points.length / 3, normals = new Array(points.length).fill(0);
+  const at = i => [points[3 * i], points[3 * i + 1], points[3 * i + 2]];
+  const less = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+  const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  const unit = a => { const n = Math.hypot(...a) || 1; return a.map(v => v / n); };
+  const face = i => {
+    const a = at(i), u = less(at(i + 1), a), v = less(at(i + 2), a);
+    return [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+  };
+
+  // Weld by position to find each connected clump without indexing the mesh.
+  const ids = new Map(), weld = [], parent = [];
+  const find = i => { while (parent[i] !== i) i = parent[i] = parent[parent[i]]; return i; };
+  for (let i = 0; i < count; i++) {
+    if (isBark(colors, 3 * (i - i % 3))) { weld.push(-1); continue; }
+    const key = at(i).map(v => Math.round(v * 1e5)).join();
+    if (!ids.has(key)) { ids.set(key, parent.length); parent.push(parent.length); }
+    weld.push(ids.get(key));
+    if (i % 3) parent[find(weld[i])] = find(weld[i - i % 3]);
+  }
+  const clumps = new Map();
+  const seen = new Set();
+  for (let i = 0; i < count; i++) {
+    if (weld[i] < 0) continue;
+    const root = find(weld[i]);
+    if (!clumps.has(root)) clumps.set(root, {sum: [0, 0, 0], verts: 0, corners: 0});
+    const clump = clumps.get(root);
+    clump.corners++;
+    if (seen.has(weld[i])) continue;
+    seen.add(weld[i]);
+    clump.verts++;
+    at(i).forEach((v, k) => { clump.sum[k] += v; });
+  }
+  for (const clump of clumps.values()) {
+    // A closed triangulated clump has F = 2V - 4. Open leaves face off the hub.
+    clump.closed = clump.corners / 3 === 2 * clump.verts - 4;
+    clump.center = clump.closed ? clump.sum.map(v => v / clump.verts) : hub;
+  }
+
+  const soft = parent.map(() => [0, 0, 0]), blend = parent.map(() => [0, 0, 0, 0]);
+  let low = Infinity, high = -Infinity, reach = 0;
+  for (let i = 0; i < count; i += 3) {
+    let n = face(i);
+    if (weld[i] >= 0) {
+      const mid = [0, 1, 2].map(k => (points[3 * i + k] + points[3 * i + 3 + k] + points[3 * i + 6 + k]) / 3);
+      if (!flat && dot(n, less(mid, clumps.get(find(weld[i])).center)) < 0) {
+        for (let k = 0; k < 3; k++) {
+          const v = points[3 * i + 3 + k];
+          points[3 * i + 3 + k] = points[3 * i + 6 + k];
+          points[3 * i + 6 + k] = v;
+        }
+        const w = weld[i + 1];
+        weld[i + 1] = weld[i + 2];
+        weld[i + 2] = w;
+        n = n.map(v => -v);
+      }
+      for (let j = i; j < i + 3; j++) {
+        const p = at(j), sum = soft[weld[j]], hue = blend[weld[j]];
+        for (let k = 0; k < 3; k++) { sum[k] += n[k]; hue[k] += colors[3 * i + k]; }
+        hue[3]++;
+        low = Math.min(low, p[1]);
+        high = Math.max(high, p[1]);
+        reach = Math.max(reach, Math.hypot(...less(p, hub)));
+      }
+    }
+    n = unit(n);
+    for (let j = 0; j < 9; j++) normals[3 * i + j] = n[j % 3];
+  }
+
+  for (let i = 0; i < count; i++) {
+    if (weld[i] < 0) continue;
+    const o = 3 * i, p = at(i), hard = normals.slice(o, o + 3);
+    const out = less(p, hub);
+    let n = hard;
+    if (!flat) {
+      const s = unit(soft[weld[i]]), d = unit(out);
+      n = unit(s.map((v, k) => v + dome * (d[k] - v)));
+      // DoubleSide lighting flips by winding, so never cross the face plane.
+      const facing = dot(n, hard);
+      if (facing < .2) n = unit(n.map((v, k) => v + (.25 - facing) * hard[k]));
+      for (let k = 0; k < 3; k++) normals[o + k] = n[k];
+    }
+    // Cool sheltered interiors rise to warm olive on exposed upper leaves.
+    const t = .45 * (p[1] - low) / (high - low || 1) + .30 * (.5 + .5 * n[1])
+      + .25 * Math.min(1, Math.hypot(...out) / reach);
+    const e = Math.max(0, Math.min(1, (t - .22) / .62)), sun = e * e * (3 - 2 * e);
+    const hue = blend[weld[i]], mottle = clumps.get(find(weld[i])).closed && !flat ? .78 : 0;
+    for (let k = 0; k < 3; k++) {
+      const base = colors[o + k] + mottle * (hue[k] / hue[3] - colors[o + k]);
+      colors[o + k] = base * (SHELTER[k] + sun * (EXPOSED[k] - SHELTER[k]));
+    }
+  }
+  return normals;
+}
+
+// Four offset clumps in uneven tiers, broken by drooping leaf sprays. The top
+// stays at .87 because scenery divides mapped crown heights by it.
 export function crown(tri) {
+  const turn = 2 * Math.PI, n = 5;
   const lobes = [
-    [.08, .06, .08, .71, .77, .73],
-    [-.49, -.13, .12, .44, .61, .54],
-    [.19, .19, -.43, .55, .68, .48]
+    /* x, y, z, rx, ry, rz, underside depth */
+    [.08, .20, .02, .65, .67, .66, 1.24],
+    [-.43, -.05, .21, .43, .50, .51, .98],
+    [.21, .03, -.43, .56, .47, .43, 1],
+    [.35, -.25, .41, .47, .43, .44, 1.08]
   ];
-  const lit = [0x6c9b43, 0x54833a, 0x80aa49, 0x467339];
-  const mid = [0x366638, 0x3f713b, 0x4c7e3d, 0x2c5632];
-  const shade = [0x24482e, 0x295535, 0x305c36, 0x203f2b];
-  const turn = 2 * Math.PI;
-  for (let k = 0; k < lobes.length; k++) {
-    const [x, y, z, rx, ry, rz] = lobes[k];
-    const point = (a, r, h) => [x + rx * r * Math.cos(a), y + ry * h, z + rz * r * Math.sin(a)];
-    const rim = [], tucked = [];
-    for (let i = 0; i < 6; i++) {
-      const a = k * .73 + i * turn / 6;
-      rim.push(point(a, .96 + .08 * Math.sin(i * 2.1 + k), .16 + .22 * Math.cos(i * 2 + k)));
-      tucked.push(point(a + .23, .63 + .09 * Math.cos(i * 1.9 + k), -.45 + .12 * Math.sin(i * 2.3 + k)));
+  const lit = [0x7f9348, 0x68853f, 0x94a24f, 0x597a3c];
+  const mid = [0x40633a, 0x4b6c3c, 0x385b3a, 0x55743f];
+  const shade = [0x21433a, 0x284c3f, 0x1d3b35, 0x2d5240];
+  const point = ([x, y, z, rx, ry, rz], a, r, h) =>
+    [x + rx * r * Math.cos(a), y + ry * h, z + rz * r * Math.sin(a)];
+  lobes.forEach((lobe, k) => {
+    const shoulder = [], skirt = [];
+    for (let i = 0; i < n; i++) {
+      const a = k * 1.13 + i * turn / n + .16 * Math.sin(i * 2.7 + k);
+      shoulder.push(point(lobe, a, .64 + .10 * Math.sin(i * 2.2 + 1.7 * k), .60 + .10 * Math.cos(i * 1.9 + k)));
+      skirt.push(point(lobe, a + turn / (2 * n), .98 + .13 * Math.cos(i * 2.5 + 1.3 * k), -.18 + .17 * Math.sin(i * 2.1 + k)));
     }
-    const top = point(.8 + k, .23, 1), base = point(2 + k, .15, -.96);
-    for (let i = 0; i < 6; i++) {
-      const j = (i + 1) % 6, c = (i + 2 * k) % 4;
-      tri(top, rim[j], rim[i], lit[c]);
-      tri(rim[i], rim[j], tucked[i], mid[c]);
-      tri(rim[j], tucked[j], tucked[i], mid[(c + 1) % 4]);
-      tri(tucked[i], tucked[j], base, shade[c]);
+    const top = point(lobe, .8 + k, .17, 1), base = point(lobe, 2 + k, .15, -lobe[6]);
+    for (let i = 0; i < n; i++) {
+      const j = (i + 1) % n, c = (i + 2 * k) % 4;
+      tri(top, shoulder[j], shoulder[i], lit[c]);
+      tri(shoulder[i], shoulder[j], skirt[i], mid[c]);
+      tri(shoulder[j], skirt[j], skirt[i], mid[(c + 1) % 4]);
+      tri(skirt[i], skirt[j], base, shade[c]);
     }
-    for (let i = 0; i < 7; i++) {
-      const a = k * .89 + i * turn / 7 + .10 * Math.sin(2 * i + k);
-      const h = [.56, .21, -.08, .64, .31, -.24, .44][i];
-      const r = 1.04 + .07 * Math.cos(i * 2.7 + k);
-      const start = point(a - .16, .54, h - .11);
-      const tip = point(a + .08, r, h + ((i % 3) - 1) * .19);
-      const left = point(a + .30, .81, h - .04);
-      const right = point(a - .31, .86, h - .19);
-      tri(start, tip, left, lit[(i + k + 1) % 4]);
-      tri(start, right, tip, mid[(i + k) % 4]);
-    }
+  });
+  const sprays = [
+    /* clump, azimuth, height, length, half width, droop, tone */
+    [0, .35, .52, .50, .25, .16, 2], [0, 1.52, .38, .54, .23, .22, 0], [0, 2.63, .60, .47, .26, .13, 1],
+    [0, 3.88, .33, .53, .22, .24, 2], [0, 5.18, .55, .49, .24, .17, 3],
+    [1, 1.92, .26, .52, .27, .30, 0], [1, 2.71, -.06, .57, .24, .36, 3], [1, 3.36, .42, .50, .28, .20, 2],
+    [1, 4.18, .02, .55, .25, .33, 4],
+    [2, 3.72, .16, .52, .25, .27, 1], [2, 4.42, .44, .54, .27, .19, 2], [2, 5.12, -.02, .56, .23, .34, 3],
+    [2, 5.90, .30, .51, .26, .24, 0],
+    [3, -.18, .24, .54, .26, .27, 1], [3, .52, -.08, .57, .24, .36, 3], [3, 1.18, .38, .51, .28, .21, 2],
+    [3, 1.93, .04, .54, .24, .31, 0]
+  ];
+  const leaf = [...lit, 0x877648];
+  for (const [k, a, h, long, wide, droop, tone] of sprays) {
+    const root = point(lobes[k], a, .62, h + .08);
+    const tip = point(lobes[k], a + .11 * Math.sin(7 * a), .62 + long, h - droop);
+    const left = point(lobes[k], a + wide, .66 + .48 * long, h - .02);
+    const right = point(lobes[k], a - .82 * wide, .66 + .58 * long, h - .10);
+    tri(root, tip, left, leaf[tone]);
+    tri(root, right, tip, tone < 4 ? mid[(tone + k) % 4] : 0x746b41);
   }
 }
 export function coconut(tri) {
@@ -79,10 +206,11 @@ export function coconut(tri) {
       tri(bot, q, p, i % 2 ? 0x666b36 : 0x766d36);
     }
   }
-  const greens = [0x487d36, 0x5c9141, 0x397039, 0x649647, 0x507b37];
+  const greens = [0x47733a, 0x5e8442, 0x39623b, 0x6c8c46, 0x52763b];
+  const dry = [0x84744a, 0x77693f, 0x8f7d4e, 0x6f653e, 0x7f7145];
   for (let i = 0; i < 14; i++) {
     const low = i < 9, k = low ? i : i - 9;
-    const a = tau * k / (low ? 9 : 5) + (low ? .07 : .55) + .12 * Math.sin(2.4 * i);
+    const a = tau * k / (low ? 9 : 5) + (low ? .07 : .55) + .17 * Math.sin(2.4 * i);
     const co = Math.cos(a), si = Math.sin(a), L = (low ? 2.95 : 2.05) + .29 * Math.sin(i * 2.38 + .7);
     const pt = (r, y, s) => [co * r - si * s, y, si * r + co * s];
     const nodes = [];
@@ -104,16 +232,17 @@ export function coconut(tri) {
       const d = pt(q[0], q[1] - .28 * v, q[2] - v);
       if (j < 2) {
         const m = at(p, 0), n = at(q, 0);
-        tri(a, m, n, 0x739d43);
-        tri(a, n, d, 0x739d43);
-        tri(m, b, c, 0x4f8337);
-        tri(m, c, n, 0x4f8337);
+        tri(a, m, n, 0x829349);
+        tri(a, n, d, 0x829349);
+        tri(m, b, c, 0x567439);
+        tri(m, c, n, 0x567439);
       }
       else {
-        tri(a, b, c, 0x65943c);
-        tri(a, c, d, 0x59893a);
+        tri(a, b, c, 0x71873f);
+        tri(a, c, d, 0x647c3b);
       }
     }
+    const leaves = i === 4 ? dry : greens;
     const pairs = low ? 7 : 6;
     for (let j = 0; j < pairs; j++)
       for (const s of [-1, 1]) {
@@ -125,11 +254,11 @@ export function coconut(tri) {
         const sweep = .10 + len * (.51 + .16 * t), w = .045 + .125 * bell;
         const [r, y, h] = p;
         const root = at(p, s * (.044 - .035 * t) * .8);
-        const tip = pt(r + sweep, y - len * (low ? .48 : .30), h + s * len);
+        const tip = pt(r + sweep, y - len * (low ? .34 + .36 * t : .22 + .26 * t), h + s * len);
         const A = pt(r + sweep * .49 - w, y - len * .14, h + s * len * .47);
         const B = pt(r + sweep * .54 + w, y - len * .27, h + s * len * .52);
-        tri(root, A, tip, greens[(j + i) % 5]);
-        tri(root, tip, B, greens[(j + i + 2 + (s > 0 ? 1 : 0)) % 5]);
+        tri(root, A, tip, leaves[(j + i) % 5]);
+        tri(root, tip, B, leaves[(j + i + 2 + (s > 0 ? 1 : 0)) % 5]);
       }
   }
 }
@@ -238,9 +367,9 @@ export function shrub(tri) {
   limb(crown, forkA, [-.04, -.06, .04], .058, 0x785e42, 0x56422f);
   limb(crown, forkB, [.05, -.05, -.04], .054, 0x826749, 0x5c4632);
   limb(forkA, nodeA1, [-.04, -.07, .05], .042, 0x7b6144, 0x584430);
-  limb(forkA, nodeA2, [-.04, .04, -.04], .036, 0x68763c, 0x4e5c30);
+  limb(forkA, nodeA2, [-.04, .04, -.04], .036, 0x6a703c, 0x4d5a30);
   limb(forkB, nodeB1, [.04, -.04, -.04], .040, 0x866b4c, 0x5f4934);
-  limb(forkB, nodeB2, [.05, -.06, .04], .040, 0x6a783d, 0x505e31);
+  limb(forkB, nodeB2, [.05, -.06, .04], .040, 0x6c713d, 0x4f5b31);
   /* Three offset, overlapping low dense irregular foliage masses with darker sheltered undersides. */
   const mound = (c, rx, ry, rz, phase, n, hi, lo) => {
     const rim = [];
@@ -259,14 +388,14 @@ export function shrub(tri) {
     }
   };
   mound([-.14, -.12, .13], .43, .38, .38, .35, 5,
-    [0x437a41, 0x538945, 0x3b703d, 0x5c9247, 0x4a8042],
-    [0x224a31, 0x295536, 0x1f432e, 0x305e3a, 0x254f34]);
+    [0x497340, 0x5c7f44, 0x3e6b3b, 0x678647, 0x517841],
+    [0x224a33, 0x295436, 0x1f4331, 0x305b38, 0x254e35]);
   mound([.20, .08, -.12], .38, .38, .34, 1.48, 4,
-    [0x538a45, 0x649949, 0x487f42, 0x5a9147],
-    [0x285436, 0x31603b, 0x234c32, 0x2c5a38]);
+    [0x5c8044, 0x708c49, 0x4f7741, 0x648547],
+    [0x285336, 0x315d39, 0x234c34, 0x2c5837]);
   mound([-.08, -.26, -.22], .39, .33, .34, 2.72, 4,
-    [0x396e3c, 0x477d41, 0x326439, 0x518744],
-    [0x1e412c, 0x264f33, 0x214830, 0x2b5837]);
+    [0x3a6939, 0x4e7540, 0x326136, 0x5a7d43],
+    [0x1e412f, 0x264e34, 0x214832, 0x2b5636]);
   /* Curled tapering sprays and brighter emerging shoots breaking every contour. */
   const spray = (o, a, len, w, arch, droop, bend, roll, cBase, cShade, cMid, cTip) => {
     const fx = Math.cos(a), fz = Math.sin(a), rx = -fz, rz = fx;
@@ -281,66 +410,74 @@ export function shrub(tri) {
     tri(M, R, T, cMid);
   };
   /* Low draping sheltered skirting sprays hugging toward the ground. */
-  spray(nodeA1, 2.38, .44, .18, .04, .44, .09, .24, 0x2d5c38, 0x224a31, 0x3c713e, 0x4c8242);
-  spray(nodeB2, .72, .45, .18, .06, .42, -.10, -.22, 0x31623a, 0x254f34, 0x427840, 0x558b45);
-  spray([-.20, -.28, -.25], 4.02, .45, .18, .03, .38, .09, .18, 0x275234, 0x1f432e, 0x376b3b, 0x487e41);
-  spray([.16, -.22, -.20], 5.38, .47, .18, .04, .42, -.09, -.24, 0x2b5a37, 0x224b32, 0x3e733f, 0x508644);
+  spray(nodeA1, 2.38, .44, .18, .04, .44, .09, .24, 0x2d5a37, 0x224a33, 0x3f6b3c, 0x547941);
+  spray(nodeB2, .72, .45, .18, .06, .42, -.10, -.22, 0x315f37, 0x254e35, 0x48713f, 0x5e8145);
+  spray([-.20, -.28, -.25], 4.02, .45, .18, .03, .38, .09, .18, 0x275135, 0x1f4331, 0x376737, 0x4f7640);
+  spray([.16, -.22, -.20], 5.38, .47, .18, .04, .42, -.09, -.24, 0x2b5836, 0x224b34, 0x426d3d, 0x587d43);
   /* Mid-tier asymmetric overlapping sprays. */
-  spray(nodeA1, 1.62, .48, .19, .22, .30, -.11, -.26, 0x427840, 0x32623a, 0x599046, 0x73a74b);
-  spray(nodeA2, 3.24, .49, .18, .20, .30, .11, .22, 0x3f753f, 0x2f5e38, 0x548b45, 0x6ea24a);
-  spray(nodeB1, 5.92, .46, .18, .21, .31, .11, .24, 0x4b8243, 0x386a3c, 0x639948, 0x7db14d);
-  spray(nodeB2, -.12, .47, .18, .22, .29, -.09, -.20, 0x477d41, 0x35663b, 0x5e9447, 0x77ac4c);
-  spray([-.02, -.02, .24], 1.18, .45, .17, .26, .24, .09, .18, 0x4d8444, 0x396c3c, 0x659b49, 0x7fb34e);
+  spray(nodeA1, 1.62, .48, .19, .22, .30, -.11, -.26, 0x48713f, 0x325f37, 0x638546, 0x81964b);
+  spray(nodeA2, 3.24, .49, .18, .20, .30, .11, .22, 0x456f3e, 0x2f5b36, 0x5d8145, 0x7b924a);
+  spray(nodeB1, 5.92, .46, .18, .21, .31, .11, .24, 0x537942, 0x386638, 0x6f8c48, 0x8d9e4d);
+  spray(nodeB2, -.12, .47, .18, .22, .29, -.09, -.20, 0x4e7540, 0x356237, 0x698847, 0x869a4c);
+  spray([-.02, -.02, .24], 1.18, .45, .17, .26, .24, .09, .18, 0x557b43, 0x3a6739, 0x718d49, 0x90a04e);
   /* Brighter sunlit new-growth shoots rising unevenly from upper petioles. */
-  spray(nodeA2, 2.55, .42, .14, .42, .08, -.08, -.18, 0x639948, 0x4c8243, 0x86ba50, 0xa2d05e);
-  spray(nodeB1, 4.92, .43, .14, .46, .09, .09, .20, 0x6ba04a, 0x538945, 0x8fc153, 0xacd766);
-  spray([.07, .23, .05], .42, .40, .13, .49, .05, -.07, -.16, 0x6ea34b, 0x568c46, 0x94c656, 0xb3dc6e);
-  spray([-.15, .15, .16], 3.78, .38, .13, .40, .07, .08, .16, 0x5f9547, 0x487f42, 0x81b54e, 0x9ccb5b);
+  spray(nodeA2, 2.55, .42, .14, .42, .08, -.08, -.18, 0x6f8c48, 0x547942, 0x9ba84d, 0xb2be53);
+  spray(nodeB1, 4.92, .43, .14, .46, .09, .09, .20, 0x78914a, 0x5c7f44, 0xa5b04c, 0xb9c559);
+  spray([.07, .23, .05], .42, .40, .13, .49, .05, -.07, -.16, 0x7c934b, 0x5f8145, 0xaab64d, 0xbeca5f);
+  spray([-.15, .15, .16], 3.78, .38, .13, .40, .07, .08, .16, 0x6a8947, 0x4f7741, 0x93a24d, 0xaeba51);
 }
 export function parasol(tri) {
-  const N = 16, T = 2 * Math.PI;
+  const N = 12, T = 2 * Math.PI;
   const P = (a, r, y, w = 0) => [r * Math.cos(a) - w * Math.sin(a), y, r * Math.sin(a) + w * Math.cos(a)];
   const rings = [];
-  const rr = [.46, .81, .56], yy = [-.28, -.035, .34];
+  const rr = [.45, .77, .53], yy = [-.28, -.045, .33];
   for (let j = 0; j < 3; j++) {
     const ring = [];
     for (let i = 0; i < N; i++) {
-      const a = T * i / N + .035 * Math.sin(i * 2.3) + .045 * j;
-      const wave = .038 * Math.sin(a * 3 + .7) + .027 * Math.cos(a * 5 - .6);
-      const scallop = j === 1 ? .046 * Math.sin(5 * a + .65) + .026 * Math.cos(7 * a - .4) : 0;
-      const y = yy[j] + .057 * Math.sin(3 * a + j * .65) + .032 * Math.cos(5 * a - .6);
+      const a = T * i / N + .09 * Math.sin(i * 2.3) + .13 * j;
+      const wave = .045 * Math.sin(a * 2 + .7) + .035 * Math.cos(a * 5 - .6);
+      const scallop = j === 1 ? .060 * Math.sin(5 * a + .65) + .030 * Math.cos(3 * a - .4) : 0;
+      const y = yy[j] + .060 * Math.sin(3 * a + j * .65) + .040 * Math.cos(5 * a - .6);
       ring.push(P(a, rr[j] + wave + scallop, y));
     }
     rings.push(ring);
   }
-  /* Dark interior, shaded outer shoulder and small sunny facets. */
-  const hues = [[0x264b35, 0x2d5839, 0x345f3c], [0x376744, 0x407348, 0x46774a],
-    [0x45764b, 0x4d8050, 0x568653]];
+  /* Blue-green interior, shaded shoulder and muted olive top. */
+  const hues = [[0x213f38, 0x28493d, 0x2e5240], [0x38603f, 0x426b41, 0x4a7343],
+    [0x5d7d44, 0x6c8948, 0x7c944c]];
   for (let i = 0; i < N; i++) {
     const k = (i + 1) % N, v = (i * 5 + Math.floor(i / 3)) % 3;
     tri([-.035, -.50, .022], rings[0][i], rings[0][k], hues[0][v]);
     for (let j = 0; j < 2; j++) {
       const a = rings[j][i], b = rings[j][k], c = rings[j + 1][k], d = rings[j + 1][i];
       tri(a, d, b, hues[j][(v + 1) % 3]);
-      tri(b, d, c, hues[j][v]);
+      tri(b, d, c, hues[j + (j === 1 && v === 2 ? 1 : 0)][v]);
     }
     tri([.08, .60, -.055], rings[2][k], rings[2][i], hues[2][v]);
   }
-  /* Folded leaf sprays break the skirt silhouette in two overlapping tiers. */
-  for (let i = 0; i < 16; i++) {
-    const a = T * i / 16 + .071 * Math.sin(i * 2.15) + .08;
-    const lower = i % 3 === 1;
-    const y = (lower ? -.17 : .048) + .065 * Math.sin(i * 1.71);
-    const r = .885 + .065 * Math.sin(i * 2.57 + .4), bias = .044 * Math.cos(i * 1.94);
-    const root = P(a, .61, y + .075);
-    const mid = P(a, r - .109, y + .072, bias * .50);
-    const tip = P(a, r, y - .079 - (lower ? .042 : 0), bias);
-    const left = P(a, r - .132, y, -.062 + bias * .32);
-    const right = P(a, r - .086, y - .013, .049 + bias * .47);
-    tri(root, left, mid, lower ? 0x366542 : 0x4f8050);
-    tri(left, tip, mid, lower ? 0x407248 : 0x578755);
-    tri(mid, tip, right, lower ? 0x2b573c : 0x3d7046);
-  }
+  /* Folded sprays overlap in three uneven tiers and droop past the skirt. */
+  const tiers = [
+    /* count, phase, root radius, length, height, droop, half width */
+    [8, .31, .55, .33, -.15, .15, .115],
+    [10, .08, .57, .32, .075, .13, .105],
+    [6, .52, .28, .32, .41, .10, .120]
+  ];
+  const faces = [[0x3b6440, 0x466f43, 0x2c5140], [0x5f8045, 0x70894a, 0x456c42], [0x7f964e, 0x8f9f53, 0x5f7f46]];
+  tiers.forEach(([count, phase, start, long, height, droop, half], t) => {
+    for (let i = 0; i < count; i++) {
+      const a = T * i / count + phase + .15 * Math.sin(i * 2.15 + t);
+      const len = long * (.88 + .12 * Math.sin(i * 2.57 + t));
+      const y = height + .055 * Math.sin(i * 1.71 + t), bias = .07 * Math.cos(i * 1.94 + t);
+      const root = P(a, start, y + .05), mid = P(a, start + len * .56, y + .075, bias * .4);
+      const tip = P(a, start + len, y - droop, bias);
+      const left = P(a, start + len * .48, y - .01, -half + bias * .3);
+      const right = P(a, start + len * .62, y - .03, half * .86 + bias * .5);
+      const dry = t === 1 && i === 6;
+      tri(root, mid, left, dry ? 0x807246 : faces[t][0]);
+      tri(left, mid, tip, dry ? 0x8b7a4a : faces[t][1]);
+      tri(mid, right, tip, dry ? 0x716840 : faces[t][2]);
+    }
+  });
 }
 
 export function stem(tri, bend) {
@@ -378,7 +515,7 @@ export function stem(tri, bend) {
 export function fern(tri) {
   /* Low grounded mossy rhizome collar anchoring the rosette below soil level. */
   const crown = [.008, .026, -.006], rhiz = [];
-  const rootHues = [0x362d21, 0x284327, 0x443928, 0x2e4c2a, 0x3b3224];
+  const rootHues = [0x362d21, 0x27432a, 0x443928, 0x2a4b2a, 0x3b3224];
   for (let i = 0; i < 5; i++) {
     const a = i * 2 * Math.PI / 5 + .22 * Math.sin(i * 2.1);
     const r = .112 + .022 * Math.cos(i * 2.7);
@@ -400,12 +537,12 @@ export function fern(tri) {
     [4.58, .40, .49, 1.82, .052, -.038, .04, false],
   ];
   const outerTones = [
-    [0x245532, 0x1d472d], [0x346b38, 0x275933], [0x47803d, 0x356b38],
-    [0x599242, 0x447b3d], [0x6da247, 0x558c41],
+    [0x245437, 0x1d4733], [0x34673a, 0x275837], [0x46793d, 0x35673a],
+    [0x598842, 0x43753d], [0x6d9548, 0x548341],
   ];
   const innerTones = [
-    [0x3c753a, 0x2f6136], [0x518b40, 0x40763c],
-    [0x68a045, 0x548c41], [0x7eb24a, 0x679c45],
+    [0x3a703a, 0x2f5f39], [0x508340, 0x3e713c],
+    [0x689446, 0x538341], [0x7ea24b, 0x679046],
   ];
   for (let i = 0; i < fronds.length; i++) {
     const [a, L, rise, arch, curl, bend, roll, outer] = fronds[i];
@@ -421,9 +558,9 @@ export function fern(tri) {
     const l1 = p(.26, -.018), r1 = p(.26, .018);
     const l1b = p(.22, -.016), r1b = p(.22, .016);
     const l2 = p(.69, -.042), r2 = p(.69, .042);
-    tri(base, r1, l1, outer ? 0x44532b : 0x526931);
-    tri(l1b, r1b, p(.76, 0), outer ? 0x5b7e3a : 0x6d9340);
-    tri(l2, r2, tip, outer ? 0x76a646 : 0x89ba4f);
+    tri(base, r1, l1, outer ? 0x40522b : 0x4d6631);
+    tri(l1b, r1b, p(.76, 0), outer ? 0x57783a : 0x6a8941);
+    tri(l2, r2, tip, outer ? 0x759847 : 0x8aab4d);
     /* Staggered, forward-swept feathery pinnae tapering toward the curled tip. */
     const spans = outer ? [.092, .148, .162, .126, .074] : [.082, .124, .112, .064];
     const tones = outer ? outerTones : innerTones;
@@ -451,7 +588,7 @@ export function fern(tri) {
     const l = pt(L * .50, -w + bend * .4, h * .77);
     const r = pt(L * .54, w + bend * .4, h * .81);
     const tip = pt(L, bend, h - .036);
-    tri(base, r, l, 0x7eb349);
-    tri(l, r, tip, 0x9dcc5a);
+    tri(base, r, l, 0x7ea34b);
+    tri(l, r, tip, 0xa1bd53);
   }
 }

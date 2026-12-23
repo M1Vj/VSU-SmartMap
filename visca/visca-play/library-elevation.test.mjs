@@ -609,7 +609,7 @@ test('front-right wing (edge 1) has 3 floors with 4 grouped short inset window s
   }
 });
 
-test('ARIC render buffers remain unchanged on a flat forecourt datum', () => {
+test('ARIC render buffers match the remodelled street face on a flat forecourt datum', () => {
   const flat = new Block();
   assert.equal(learning({
     block: flat,
@@ -623,9 +623,18 @@ test('ARIC render buffers remain unchanged on a flat forecourt datum', () => {
   const digest = crypto.createHash('sha256')
     .update(JSON.stringify([flat.positions.map(Math.fround), flat.colors.map(Math.fround), flat.indices]))
     .digest('hex');
-  assert.equal(digest, 'd6f6323dc0d84acd94ec0162b510bdca00a3e1c8b168061894d4c2ca33d7a16d');
-  assert.equal(flat.positions.length / 3, 6184);
-  assert.equal(flat.indices.length / 3, 3086);
+  assert.equal(digest, '899503eaaa75836c3284465ab897a22a8a0e41cb82129a0b61d148ecbffe5636');
+  assert.equal(flat.positions.length / 3, 7276);
+  assert.equal(flat.indices.length / 3, 3632);
+  assert.ok(flat.positions.every(Number.isFinite) && flat.colors.every(Number.isFinite));
+  const point = i => new T.Vector3().fromArray(flat.positions, 3 * flat.indices[i]);
+  for (let i = 0; i < flat.indices.length; i += 3) {
+    const a = point(i);
+    assert.ok(point(i + 1).sub(a).cross(point(i + 2).sub(a)).length() > 1e-9, `degenerate ARIC triangle ${i / 3}`);
+  }
+  const heights = flat.positions.filter((_, i) => i % 3 === 1);
+  assert.equal(Math.min(...heights), 9);
+  assert.ok(Math.abs(Math.max(...heights) - 24.24) < 1e-6);
   const pos = aric.mesh.geometry.attributes.position;
   assert.ok(pos.array.every(Number.isFinite));
   const corners = new Set();

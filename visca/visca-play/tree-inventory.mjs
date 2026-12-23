@@ -419,6 +419,16 @@ function buildExcludedModulesReport(mappedNodes, sceneStems) {
       reason: 'Rendered by buildAnimalGate() as Animal Science gateway palms mesh outside scenery.js.',
     },
     {
+      module: 'gateway.js',
+      includedInSceneryCounts: false,
+      category: 'gateway_ornamental_palms',
+      authoredPrimitiveCounts: {
+        upperGatePalms: 4,
+      },
+      isFieldCensus: false,
+      reason: 'Rendered by buildGateway() inside the merged scenery:gate:planting mesh, so scenery.js stem counts omit them.',
+    },
+    {
       module: 'plantings.js',
       includedInSceneryCounts: false,
       category: 'building_garden_palms_and_crops',
@@ -433,7 +443,7 @@ function buildExcludedModulesReport(mappedNodes, sceneStems) {
     {
       module: 'architectural_planters_hedges_and_crops',
       modules: [
-        'centennial.js',
+        'gateway.js',
         'forecourts.js',
         'agronomy.js',
         'carabao-center.js',

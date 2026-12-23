@@ -1,5 +1,6 @@
 import {frontage} from './model-kit.js';
 import {conventionEntry} from './frontages.js';
+import {marketFront} from './market-lab.js';
 import * as THREE from 'three';
 
 // CCW vertex numbers refer to vsu_campus_data.js after buildings.js normalizes
@@ -242,13 +243,12 @@ function market(block, p, sides, floor) {
   // Three emerald sheds and an open court as in landmarks3d.js 10H.
   // Interpolate both ends independently to retain the slight survey taper.
   const at = (u, v) => mix(mix(p[0], p[1], u), mix(p[3], p[2], u), v);
-  function shed(a, b, c, d) {
+  function shed(a, b, c, d, street = false) {
     const h = 3.45;
     pitched(block, [b, c, d, a], 2, floor + h, 1.65, 0x226d55);
     for (const [l, r, back, start] of [[a, b, c, d], [c, d, a, b]]) {
-      const { width: w, panel, box, point } = wall(block, l, r, floor);
+      const side = wall(block, l, r, floor), { width: w, panel, box, point } = side;
       const bays = Math.round(w / 4.8);
-      block.face(cream, point(0, h), point(w, h), point(w, h, -0.7), point(0, h, -0.7));
       // Raised seams break up the weathered sheet metal at game scale.
       const ridgeL = mix(l, start), ridgeR = mix(r, back);
       const strip = (t, v) => {
@@ -259,6 +259,11 @@ function market(block, p, sides, floor) {
         const t = j / (bays * 4), u = t + 0.065 / w;
         block.face(0x388666, strip(t, 0), strip(t, 1), strip(u, 1), strip(u, 0));
       }
+      if (street && l === a) {
+        marketFront(block, side, h);
+        continue;
+      }
+      block.face(cream, point(0, h), point(w, h), point(w, h, -0.7), point(0, h, -0.7));
       panel(cream, 0, w, 0, h, -0.68);
       panel(green, 0, w, h - 0.25, h, 0.02);
       for (let j = 0; j <= bays; j++) {
@@ -274,7 +279,7 @@ function market(block, p, sides, floor) {
     }
     for (const [l, r] of [[b, c], [d, a]]) wall(block, l, r, floor).panel(cream, 0, l.distanceTo(r), 0, h);
   }
-  shed(p[0], p[1], at(1, 0.37), at(0, 0.37));
+  shed(p[0], p[1], at(1, 0.37), at(0, 0.37), true);
   shed(at(0.09, 0.71), at(1, 0.71), p[2], at(0.09, 1));
   shed(at(1, 0.37), at(1, 0.71), at(0.82, 0.71), at(0.82, 0.37));
   const court = wall(block, at(0.18, 0.42), at(0.76, 0.42), floor);

@@ -9,17 +9,18 @@ import {
   LIBRARY_PLAN,
   libraryStairMetrics,
 } from './library-plan.js';
+import {aricStreetFace} from './exterior-details.js';
 import * as THREE from 'three';
 
 const ivory = 0xfff9e9, stone = 0xa99c8a, silver = 0xabc4ca;
 const gold = 0xe9ce7a, taupe = 0x9e8d7c;
 const steel = 0x384e5b, glass = 0x56808b, sky = 0x93b4bc;
-const cream = 0xf4ecd8, creamShade = 0xd7cdb6, creamDeepShade = 0xc2b79e, pale = 0xf7f2e3, white = 0xfaf8f0;
+const putty = 0xede5d2, cream = 0xf4ecd8, creamShade = 0xd7cdb6, creamDeepShade = 0xc2b79e, pale = 0xf7f2e3, white = 0xfaf8f0;
 const slatWhite = 0xf4f3eb, slatTop = 0xeceae0, slatShade = 0xdad7cc;
-const bladeBody = 0x0d6b4b, bladeRibA = 0x168a60, bladeRibB = 0x0f7752, bladeFrame = 0x164135;
-const medallionBlue = 0x181a3e, medallionBezel = 0x202348, medallionGold = 0xb59c56, medallionGreen = 0x2d734a;
+const bladeBody = 0x0a5a3e, bladeRibA = 0x117350, bladeRibB = 0x0c6446, bladeFrame = 0x164135;
+const medallionBlue = 0x181a3e, medallionBezel = 0x202348, medallionGold = 0xc2a44e, medallionGreen = 0x2d734a;
 const marqueeTop = 0xf7f5ed, marqueeEdge = 0xfaf8f0, marqueeSoffit = 0xe4dfd1, marqueeReveal = 0xcbc5b6;
-const roofSheet = 0xb1c1c7, roofTrim = 0xcfd9dd;
+const roofSheet = 0xb5bbbd, roofTrim = 0xf3f0e6;
 const libGlass = 0x385e6b, libGlassDeep = 0x26414b, libGlassSky = 0x5d8591;
 const apronSlabs = [0xd4cbb8, 0xcfc6b3, 0xd8d0be], apronJoint = 0x9b9282, apronCurb = 0xc5bba6;
 
@@ -134,17 +135,17 @@ function libraryRoof(block, walls, floor, height, frontA, frontB, rightA, rightB
       // to their dedicated recessed-opening builders so openings inset cleanly behind surveyed faces.
       if (!seam && onFront(a, b)) continue;
       if (!seam) {
-        band(block, a, b, () => floor, top, cream);
+        band(block, a, b, () => floor, top, putty);
       } else if (side > 0) {
         // Short raised clerestory wall + ribbon glazing facing left (-right) at right of midline.
         const edge = elevation(block, a, b, floor);
         const w = edge.width;
         const y0 = lower(a) - floor, y1 = upper(a) - floor;
         const sill = y0 + 0.56, head = y1 - 0.22, pad = 0.65;
-        edge.rect(cream, 0, w, y0, sill, 0);
-        edge.rect(cream, 0, w, head, y1, 0);
-        edge.rect(cream, 0, pad, sill, head, 0);
-        edge.rect(cream, w - pad, w, sill, head, 0);
+        edge.rect(putty, 0, w, y0, sill, 0);
+        edge.rect(putty, 0, w, head, y1, 0);
+        edge.rect(putty, 0, pad, sill, head, 0);
+        edge.rect(putty, w - pad, w, sill, head, 0);
         edge.rect(libGlassDeep, pad, w - pad, sill, head, 0.02);
         edge.rect(libGlassSky, pad, w - pad, head - 0.38, head, 0.03);
         edge.rect(white, pad, w - pad, sill, sill + 0.06, 0.06);
@@ -337,14 +338,14 @@ function libraryFrontWall(block, a, b, floor, bottom, libRoof, ground) {
   const l = 0.85, r = uLeft - 0.75, span = r - l;
   const lTop = 1.35, rTop = r - 0.50;
   // Solid cream corner & dividing piers keeping exact surveyed vertex ring[4] at x = 0, d = 0.
-  shape(cream, [[0, 0], [l, 0], [l, lowerAt(l)], [0, lowerAt(0)]], 0);
-  shape(cream, [[r, 0], [uLeft, 0], [uLeft, lowerAt(uLeft)], [r, lowerAt(r)]], 0);
+  shape(putty, [[0, 0], [l, 0], [l, lowerAt(l)], [0, lowerAt(0)]], 0);
+  shape(putty, [[r, 0], [uLeft, 0], [uLeft, lowerAt(uLeft)], [r, lowerAt(r)]], 0);
   // Cream spandrels between floors + narrower top-row cheeks + sloped upper gable.
-  rect(cream, l, r, 4.22, 4.92, 0);
-  rect(cream, l, r, 7.62, 9.28, 0);
-  rect(cream, l, lTop, 9.28, 11.12, 0);
-  rect(cream, rTop, r, 9.28, 11.12, 0);
-  shape(cream, [[l, 11.12], [r, 11.12], [r, lowerAt(r)], [l, lowerAt(l)]], 0);
+  rect(putty, l, r, 4.22, 4.92, 0);
+  rect(putty, l, r, 7.62, 9.28, 0);
+  rect(putty, l, lTop, 9.28, 11.12, 0);
+  rect(putty, rTop, r, 9.28, 11.12, 0);
+  shape(putty, [[l, 11.12], [r, 11.12], [r, lowerAt(r)], [l, lowerAt(l)]], 0);
   // Projecting pale horizontal slab bands framing each floor on the left wing.
   for (const [y0, y1, proj] of [[4.22, 4.52, 0.36], [8.05, 8.36, 0.38], [11.85, 12.16, 0.38]]) {
     rect(pale, 0, uLeft, y0, y1, proj, 0);
@@ -371,7 +372,7 @@ function libraryFrontWall(block, a, b, floor, bottom, libRoof, ground) {
   }
   // Floor 2 (2nd storey): 3 separate rectangular gridded glazed bays with pale white fine horizontal slats.
   const pier2 = 0.19;
-  for (const cx of colCenters) rect(cream, cx - pier2, cx + pier2, 4.92, 7.62, 0);
+  for (const cx of colCenters) rect(putty, cx - pier2, cx + pier2, 4.92, 7.62, 0);
   const f2Edges = [l, ...colCenters.flatMap(cx => [cx - pier2, cx + pier2]), r];
   for (let i = 0; i < 3; i++) {
     const bl = f2Edges[2 * i], br = f2Edges[2 * i + 1];
@@ -392,7 +393,7 @@ function libraryFrontWall(block, a, b, floor, bottom, libRoof, ground) {
   }
   // Floor 3 (top row): smaller height (1.84 m), narrower inset span, and deeper recess.
   const pier3 = 0.22;
-  for (const cx of colCenters) rect(cream, cx - pier3, cx + pier3, 9.28, 11.12, 0);
+  for (const cx of colCenters) rect(putty, cx - pier3, cx + pier3, 9.28, 11.12, 0);
   const f3Edges = [lTop, ...colCenters.flatMap(cx => [cx - pier3, cx + pier3]), rTop];
   for (let i = 0; i < 3; i++) {
     const bl = f3Edges[2 * i], br = f3Edges[2 * i + 1];
@@ -415,11 +416,11 @@ function libraryFrontWall(block, a, b, floor, bottom, libRoof, ground) {
 
   // --- Entrance bay (x = uLeft..uRight = 9.20..19.60 m) & right corner pier (19.60..w) ---
   // Solid cream right corner pier keeping exact surveyed vertex ring[3] at x = w, d = 0.
-  shape(cream, [[uRight, 0], [w, 0], [w, upperAt(w)], [uRight, upperAt(uRight)]], 0);
+  shape(putty, [[uRight, 0], [w, 0], [w, upperAt(w)], [uRight, upperAt(uRight)]], 0);
   // Solid cream upper wall behind/above the entrance and green blade (zero fake windows),
   // stepping cleanly at roof split x = splitU.
-  shape(cream, [[uLeft, 4.22], [splitU, 4.22], [splitU, lowerAt(splitU)], [uLeft, lowerAt(uLeft)]], 0);
-  shape(cream, [[splitU, 4.22], [uRight, 4.22], [uRight, upperAt(uRight)], [splitU, upperAt(splitU)]], 0);
+  shape(putty, [[uLeft, 4.22], [splitU, 4.22], [splitU, lowerAt(splitU)], [uLeft, lowerAt(uLeft)]], 0);
+  shape(putty, [[splitU, 4.22], [uRight, 4.22], [uRight, upperAt(uRight)], [splitU, upperAt(splitU)]], 0);
   rect(pale, uRight, w, 4.22, 4.52, 0.34, 0);
   rect(pale, uLeft, w, 8.05, 8.36, 0.34, 0);
   rect(pale, uLeft, w, 11.85, 12.16, 0.34, 0);
@@ -433,6 +434,8 @@ function libraryFrontWall(block, a, b, floor, bottom, libRoof, ground) {
   const entryFront = elevation(block, entryR, entryL, floor);
   const wE = entryFront.width;
   libraryEntry(frontage(block, entryR, entryL, floor, 11, doorRecess));
+  // Green panel on the lower right of the entrance, clear of the door leaves.
+  entryFront.rect(bladeBody, wE - 2.62, wE - 0.36, 0.28, 2.6, doorRecess + 0.12, doorRecess - 0.1);
 
   // Ground-fitted broad entrance stairs descending cleanly toward foreground walkway sm-394-0/sm-403-0.
   const stair = libraryStairMetrics(ground);
@@ -519,17 +522,18 @@ function libraryRightWall(block, a, b, floor, upper, ground) {
   }
   piers.push([w - pad, w]);
   for (const [pl, pr] of piers) {
-    shape(cream, [[pl, 0], [pr, 0], [pr, topAt(pr)], [pl, topAt(pl)]], 0);
+    shape(putty, [[pl, 0], [pr, 0], [pr, topAt(pr)], [pl, topAt(pl)]], 0);
   }
   // Solid cream spandrels & sloped top gable around the 4 columns of short inset window sets.
   for (let bIdx = 0; bIdx < count; bIdx++) {
     const l = pad + bIdx * (bw + gap), r = l + bw;
-    rect(cream, l, r, 0, floors[0][0], 0);
-    rect(cream, l, r, floors[0][1], floors[1][0], 0);
-    rect(cream, l, r, floors[1][1], floors[2][0], 0);
-    shape(cream, [[l, floors[2][1]], [r, floors[2][1]], [r, topAt(r)], [l, topAt(l)]], 0);
+    rect(putty, l, r, 0, floors[0][0], 0);
+    rect(putty, l, r, floors[0][1], floors[1][0], 0);
+    rect(putty, l, r, floors[1][1], floors[2][0], 0);
+    shape(putty, [[l, floors[2][1]], [r, floors[2][1]], [r, topAt(r)], [l, topAt(l)]], 0);
     for (const [low, high] of floors) {
       insetWindowSet(block, edge, l, r, low, high);
+      rect(white, l - 0.12, r + 0.12, high + 0.07, high + 0.19, 0.42, 0);
     }
   }
   // Projecting pale horizontal slab bands framing the 3 floors.
@@ -610,10 +614,10 @@ function libraryBlade(block, front, y0, y1, backD, frontD = -0.24) {
     return [cx + rad * Math.cos(a), cy + rad * Math.sin(a)];
   });
   const outer = ringPts(0.98), rim = ringPts(0.89), trim = ringPts(0.85), inner = ringPts(0.82);
-  shape(medallionBezel, outer, frontD + 0.145, frontD + 0.08);
+  shape(medallionGold, outer, frontD + 0.145, frontD + 0.08);
   for (let i = 0; i < N; i++) {
     const j = (i + 1) % N;
-    shape(medallionBezel, [rim[i], outer[i], outer[j], rim[j]], frontD + 0.149);
+    shape(medallionGold, [rim[i], outer[i], outer[j], rim[j]], frontD + 0.149);
     shape(medallionGold, [trim[i], rim[i], rim[j], trim[j]], frontD + 0.153);
     shape(medallionBezel, [inner[i], trim[i], trim[j], inner[j]], frontD + 0.155);
   }
@@ -693,6 +697,7 @@ function porch(block, ring, entry, floor, bottom, ground) {
     band(block, a, b, () => floor + soffit, () => floor + top, 0xf3eee7);
   }
   front.rect(ivory, 0, w, top - 0.13, top, 0.08, 0);
+  front.rect(0x2a3135, w / 2 - 2.7, w / 2 + 2.7, soffit + 0.13, top - 0.17, 0.06, 0);
   for (const x of [0.18, w - 1.04]) {
     front.rect(ivory, x, x + 0.86, -rise, soffit, -0.12, -0.98);
     front.rect(taupe, x, x + 0.86, 0, soffit, -6.3, -7.12);
@@ -734,7 +739,6 @@ export function learning({ block, building, ring, axis, floor, bottom, ground })
     return true;
   }
 
-  // ARIC (b-1058619381): keep original geometry unchanged.
   const entry = 4;
   const walls = ring.filter((_, i) => i !== entry && i !== entry + 1);
   porch(block, ring, entry, floor, bottom, ground);
@@ -746,6 +750,7 @@ export function learning({ block, building, ring, axis, floor, bottom, ground })
     aricWall(edge, i, h);
   }
   aricFront(frontage(block,ring[2],ring[7],floor,62,.18));
+  aricStreetFace({ block, ...elevation(block, ring[2], ring[7], floor) }, ground);
   slab(block, walls, () => floor + h, 0xd2d4c8);
   for (const [i, b] of walls.entries()) {
     const a = walls.at(i - 1);

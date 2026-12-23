@@ -1,5 +1,6 @@
 import {lowerTrees} from './walk-sites.js';
 import {parasol} from './grove.js';
+import {buildLowerMedian} from './lower-median.js';
 import * as THREE from 'three';
 import { VSU_GATES,inField } from './sites.js';
 import {crownHeight} from './crowns.js';
@@ -238,7 +239,7 @@ const lower=lowerTrees.map(([e,s,t,scale])=>{
   return {x,z,scale};
 });
 export function buildCanopies(scene, ground) {
-  const groups=[grove(scene,ground,trees,'Upper Avenue'),grove(scene,ground,lower,'Lower Campus')];
+  const groups=[grove(scene,ground,trees,'Upper Avenue'),grove(scene,ground,lower,'Lower Campus'),buildLowerMedian(scene,ground)];
   return {
     update(...args){for(const group of groups)group.update(...args)},
     dispose(){for(const group of groups)group.dispose()}

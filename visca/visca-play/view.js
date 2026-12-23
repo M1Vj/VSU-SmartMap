@@ -2,6 +2,7 @@ import * as T from 'three';
 import {circuitArches} from './arches.js';
 import {buildForecourts} from './forecourts.js';
 import {buildUpperCourts} from './upper-courts.js';
+import {buildLowerEquipment} from './lower-equipment.js';
 import {buildStreetlights} from './streetlights.js';
 import {buildAnimalGate} from './animal-gate.js';
 import {buildStudents} from './students.js';
@@ -85,6 +86,7 @@ export function buildCampusWorld(scene,{includeStudents=true}={}){
   buildTerraces(scene,ground);
   buildForecourts(scene,ground);
   buildUpperCourts(scene,ground);
+  buildLowerEquipment(scene,ground);
   buildAnimalGate(scene,ground);
   buildStreetlights(scene,ground);
   const students=includeStudents?buildStudents(scene,ground):null;
