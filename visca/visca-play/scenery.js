@@ -1,7 +1,8 @@
 import {plantGeometry,crown,wood,shrub,coconut,stem,parasol,fern} from './grove.js';
 import {inRainTreeGrove} from './canopies.js';
 import {rainTree} from './rain-tree.js';
-import {buildEntrance} from './centennial.js';
+import {buildGateway,GATEWAY} from './gateway.js';
+import {plantAlumni} from './alumni-planting.js';
 import {campusRoutes} from './paths.js';
 import * as THREE from 'three';
 import { VSU_ZONES, VSU_LANDMARKS, getCoastlineX } from '../campus-3d-command/vsu_campus_data.js';
@@ -421,6 +422,8 @@ function buildBlocker() {
     // Protect the open PCC gateway and the landscaped IHK passage from
     // inferred trees. Their own planters are part of the building meshes.
     if (Math.hypot(x-581,z-307)<13+clear || Math.hypot(x-498.75,z-72.7)<4+clear) return true;
+    // MULB porch, where a canopy-height cell put a tree against the steps.
+    if (Math.hypot(x-459.17,z-13.67)<5+clear) return true;
     for (const box of entryBoxes) {
       if (Math.abs(x - box.cx) > box.rad + clear || Math.abs(z - box.cz) > box.rad + clear) continue;
       const [s, t] = box.frame.local(x, z);
@@ -1239,7 +1242,7 @@ export function buildScenery(scene, ground, options = {}) {
       estimatedRows: { sourceRows: rows.length, rendered: 0 },
       namedPlantings: {
         rendered: 0,
-        bySite: { aric: 0, library: 0, seafront: 0, mabolo: 0, conventionCenter: 0 },
+        bySite: { aric: 0, library: 0, seafront: 0, mabolo: 0, conventionCenter: 0, balayAlumni: 0 },
       },
       canopyInferred: { rendered: 0, photoGuided: 0, chmPeaks: 0, chmRecovery: 0 },
       renderedStemsTotal: 0,
@@ -1461,9 +1464,9 @@ export function buildScenery(scene, ground, options = {}) {
   const gateMats = {
     ...Object.fromEntries(Object.entries({
       iron:0x283239,brass:0xa78d52,glasslight:0xffefad,cell:0x405c73,trim:0xbac0bb,
-      drive:0x656e70,joint:0x727b70,sandstone:0xd6cca9,myrtle:0x658838,juniper:0x214e31,
-      ixora:0xd94724,flax:0xaec22b,leaf:0x6b9e23,lemon:0xefd556,plaster:0xe4e5d9
+      drive:0x656e70,joint:0x727b70,sandstone:0xd6cca9,aqua:0xa9d5cd,plaster:0xe4e5d9
     }).map(([key,color])=>[key,new THREE.MeshLambertMaterial({color})])),
+    planting: new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide }),
     white: new THREE.MeshStandardMaterial({ color: '#fbfaf4', roughness: 0.35 }),
     relief: new THREE.MeshStandardMaterial({ color: '#fdfcf7', roughness: 0.4, bumpMap: reliefTexture(), bumpScale: .65 }),
     cream: new THREE.MeshStandardMaterial({ color: '#efe3c6', roughness: 0.72 }),
@@ -1482,10 +1485,10 @@ export function buildScenery(scene, ground, options = {}) {
     lamp: new THREE.MeshStandardMaterial({ color: '#fff3c4', emissive: '#ffcf6b', emissiveIntensity: 0.9, roughness: 0.4 }),
   };
   const gateParts = new Map();
-  const part = (key, geo, matrix) => {
+  const part = (key, geo, matrix, color) => {
     let list = gateParts.get(key);
     if (!list) gateParts.set(key, (list = []));
-    list.push({ geo, matrix });
+    list.push({ geo, matrix, color });
   };
   const signMaterials = [];
   const signMesh = (texture, w, h, matrix, emissive = 0.22) => {
@@ -1501,18 +1504,6 @@ export function buildScenery(scene, ground, options = {}) {
 
   const unitBox = new THREE.BoxGeometry(1,1,1);
   const globe = new THREE.SphereGeometry(1,12,9);
-  const plinth = new THREE.CylinderGeometry(1.47,1.53,2.3,32);
-  // The pillars in VSU's 2025 photograph have opposing cut crowns, not spires.
-  const pillars = [-1,1].map(side => {
-    const geo = new THREE.CylinderGeometry(1.32,1.48,9,48,20);
-    const p = geo.attributes.position;
-    for(let i=0;i<p.count;i++){
-      const t=(p.getY(i)+4.5)/9;
-      p.setY(i,p.getY(i)-side*p.getX(i)*.45*t**6);
-    }
-    geo.computeVertexNormals();
-    return geo;
-  });
   const roofGeo = new THREE.ConeGeometry(2.75, 1.3, 4).rotateY(Math.PI / 4);
   const lampGeo = new THREE.SphereGeometry(0.16, 10, 8);
 
@@ -1562,38 +1553,39 @@ export function buildScenery(scene, ground, options = {}) {
         }
       }
     }
+    const addSeal=(r,y,z)=>{
+      const seal = new THREE.MeshStandardMaterial({map:emblem,roughness:.6,side:THREE.DoubleSide});
+      signMaterials.push(seal);
+      const disc=new THREE.Mesh(new THREE.CircleGeometry(r,48),seal);
+      disc.applyMatrix4(W(mat(0,y,z)));group.add(disc);
+    };
+    if(f===upper){
+      buildGateway({
+        ground:localGround,box,orb,part,W,mat,
+        clear:(x,z,r)=>{
+          const p=f.toWorld(x,z);
+          return !blocker.onRoad(p.x,p.z,r)&&!blocker.onFootprint(p.x,p.z,r);
+        },
+        palm:{trunk:kinds.palmTrunkA.geometry,crown:kinds.palmCrown.geometry},
+      });
+      const {sign,medallion}=GATEWAY;
+      signMesh(heartMap,sign.width-.08,sign.height-.1,W(mat(0,sign.y,sign.z+.165)),.18);
+      addSeal(medallion.radius,medallion.y,medallion.z);
+    }else{
     box('seam',0,-.18,0,4.55,.72,1.95);
     for(const side of [-1,1]){
-      const x=side*ox, y=localGround(x,0);
-      if(f===upper){
-        part('white',plinth,W(mat(x,y+.76,0)));
-        part('relief',pillars[side<0?0:1],W(mat(x,y+6.24,0)));
-        for(const h of [1.65,1.94,6.3])part('white',plinth,W(mat(x,y+h,0,0,1.05,.083,1.05)));
-        // Carved relief bands, the circular openings and projecting figures.
-        for(const h of [9.16,9.8])orb('seam',x+side*.2,y+h,1.325,.18,.19,.082);
-        for(const k of [-1,1]){
-          const xx=x+k*.64, yy=y+(k===side?4.2:7.75);
-          orb('white',xx,yy,1.18,.34,.82,.33);
-          orb('white',xx,yy+.92,1.18,.225,.28,.235);
-          line('white',xx,yy+.46,xx+k*.92,yy+.18,1.24,.22);
-          line('white',xx+k*.92,yy+.18,xx+k*1.44,yy+.41,1.24,.16);
-          line('white',xx,yy-.58,xx+k*.19,yy-1.46,1.22,.3);
+      box('lamp',side*5,beamY-.18,0,5.55,.045,.22);
+      // Both wrought-iron leaves stand open along each travel lane.
+      for(const offset of [2.26,7.55]){
+        const xx=side*offset;
+        for(let j=0;j<15;j++){
+          const z=.09+j*.197, h=2.36+.24*Math.sin(Math.PI*j/14);
+          box('soil',xx,h*.5+.11,z,.046,h,.046);
+          orb('gold',xx,h+.12,z,.045,.082,.045);
         }
-        box('cream',side*10.46,y+.38,0,1.04,1.98,.73);
-      }else{
-        box('lamp',side*5,beamY-.18,0,5.55,.045,.22);
-        // Both wrought-iron leaves stand open along each travel lane.
-        for(const offset of [2.26,7.55]){
-          const xx=side*offset;
-          for(let j=0;j<15;j++){
-            const z=.09+j*.197, h=2.36+.24*Math.sin(Math.PI*j/14);
-            box('soil',xx,h*.5+.11,z,.046,h,.046);
-            orb('gold',xx,h+.12,z,.045,.082,.045);
-          }
-          for(const h of [.14,1.11,2.22])box('soil',xx,h,1.47,.085,.08,2.86);
-          for(let j=0;j<4;j++)for(const angle of [-.62,.62])
-            part('soil',unitBox,W(mat(xx,.62,.43+j*.69,0,.075,1.17,.052,angle,0)));
-        }
+        for(const h of [.14,1.11,2.22])box('soil',xx,h,1.47,.085,.08,2.86);
+        for(let j=0;j<4;j++)for(const angle of [-.62,.62])
+          part('soil',unitBox,W(mat(xx,.62,.43+j*.69,0,.075,1.17,.052,angle,0)));
       }
       box('cream',side*5,beamY,0,5.84,.32,.49);
       for(const px of [7.78,9.85]){
@@ -1602,37 +1594,17 @@ export function buildScenery(scene, ground, options = {}) {
         orb('white',side*px,top+.34,0,.195);
       }
       for(const h of [3.17,4.45])box('cream',side*8.82,h,0,2.16,.19,.33);
-      if(f===upper){
-        const row=[[0,.46],[.19,.60],[.39,.37],[.61,.63],[.80,.44],[1,.57]];
-        const pt=(x,y)=>[side*(7.91+1.82*x),3.24+1.13*y];
-        for(let i=1;i<row.length;i++){
-          const [x,y]=row[i],p=pt(x,y);
-          line('lattice',...pt(...row[i-1]),...p,0,.095);
-          if(i===row.length-1)break;
-          line('lattice',...p,...pt(x+(i%2?.07:-.06),1),0,.088);
-          line('lattice',...p,...pt(x+(i%2?-.08:.07),0),0,.088);
-        }
-      }else screen(side*8.8,3.81,1.83,1.15,3,2);
+      screen(side*8.8,3.81,1.83,1.15,3,2);
       box('seam',side*1.59,3.47,0,1.15,7.07,1.46);
       for(let i=0;i<3;i++)box('silver',side*1.59,1.01+i*2.02,0,1.12,1.991,1.49);
       box('silver',side*1.59,6.54,0,1.12,.96,1.49);
     }
     box('silver',0,6.54,0,2.06,.96,1.49);
     box('silver',0,2.63,0,2.1,.22,1.35);
-    if(f!==upper)screen(0,3.12,2.11,5.85,3,8);
+    screen(0,3.12,2.11,5.85,3,8);
     const letters=signMesh(nameMap,4.6,.31,W(mat(0,7.207,.49)),.12);
     letters.material.transparent=true;letters.material.alphaTest=.3;
-    const seal = new THREE.MeshStandardMaterial({map:emblem,roughness:.6,side:THREE.DoubleSide});
-    signMaterials.push(seal);
-    const disc=new THREE.Mesh(new THREE.CircleGeometry(.78,48),seal);
-    disc.applyMatrix4(W(mat(0,4.59,.31)));group.add(disc);
-    if(f===upper){
-    buildEntrance({ground:localGround,box,orb,part,W,mat});
-    box('green',0,.64,3.85,3.99,1.32,.32);
-    signMesh(heartMap,3.96,1.13,W(mat(0,.704,4.02)),.18);
-
-
-    }else{
+    addSeal(.78,4.59,.31);
       for(let i=-2;i<=2;i++){
         orb('stone',i*.71,.23,1.05,.33,.36,.33);
         orb('hedge',i*.71,.56,1.05,.38,.42,.37);
@@ -1656,6 +1628,8 @@ export function buildScenery(scene, ground, options = {}) {
       part('gold', new THREE.SphereGeometry(0.14, 10, 8), G2(mat(0, 4.2, 0)));
       part('lamp', lampGeo, G2(mat(1.3, 2.45, 1.55)));
       signMesh(guardSign, 2.2, 0.55, G2(mat(0, 2.38, 1.43)), 0.12);
+      // The 2025 upper gate photograph shows no boom across either lane.
+      if (f === upper) break;
       const bx = Math.sign(lx) * (roadHalf + 2.8), bs = ls + 0.5;
       const bdy = localGround(bx, bs);
       part('yellow', unitBox, W(mat(bx, bdy - 0.3, bs, 0, 0.36, 1.45, 0.36)));
@@ -2424,6 +2398,15 @@ export function buildScenery(scene, ground, options = {}) {
       batch.add('fern', mat(fx, G(fx, fz) - 0.025, fz, a, fs, fs, fs));
       stats.understoryFerns++;
     }
+  }
+  // Stage 6: Balay Alumni board planting, last so no earlier plant shifts.
+  if (plantAlumni({
+    batch, ground: G, addShadow, registerStem,
+    clear: (x, z, r) => canPlaceUnderstory(x, z, r) && !crowded(x, z, 1.3) && !blockedByTreeGuard(x, z),
+  })) {
+    stats.trees++;
+    stats.forms.tall++;
+    stats.heroTrees++;
   }
   const meshCount = batch.build();
 

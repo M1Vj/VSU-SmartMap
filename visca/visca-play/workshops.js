@@ -1,16 +1,24 @@
+import {
+  soil, recess, hedge, spikes, clippedBall, slimPalm, offsetRing, hipSurface,
+} from './exterior-details.js';
+import { coconutLab } from './market-lab.js';
+
 // Edges refer to the campus rings after buildings.js normalizes their winding.
 // Entrances and the divisions between sheds are estimates within those outlines.
 const cream = 0xffefd1, white = 0xf8f5e9, cement = 0xaaa89d, shade = 0x253839;
 const steel = 0x526168, silver = 0xb6c2c6, rust = 0x995443, orange = 0xb95326;
-const sky = 0x87bbd1, blue = 0x286188, red = 0xad3e32, teal = 0x206966;
+const roofTrim = 0xfff5d9; // Soffit tint used by buildings.js.
+const sky = 0x87bbd1, blue = 0x286188, red = 0xad3e32;
 
 const sites = new Map([
   ['b-191786992', { front: 13, draw: shop, height: 5.3 }],
-  ['b-191787012', { front: 6, draw: laboratory, wall: 0xbabbb5, height: 7.4, paint: rust, rise: 0.32 }],
-  ['b-1169240328', { front: 0, draw: laboratory, coconut: true, wall: 0x86cfc3, height: 4.1, paint: silver, rise: 0.4 }],
+  ['b-191787012', { front: 6, draw: abaca, wall: 0xa9aaa3, height: 7.4, paint: 0xa39e95, rise: 0.32,
+    eave: 0.95, soffit: 0x716a61, weather: rustRoof }],
+  ['b-1169240328', { front: 0, draw: coconutLab, wall: 0xd6ebe8, height: 4.1, paint: silver, rise: 0.4,
+    eave: 0.55, soffit: 0xf6f8f5 }],
   ['b-191787014', { front: 6, draw: laboratory, portico: true, wall: 0xd9b88d, height: 7.7, paint: silver }],
   ['b-1058619376', { front: 3, draw: blueHall, wall: 0xb3d3df, height: 2.85, paint: 0x797672, rise: .36 }],
-  ['b-1058619377', { front: 3, draw: extension, wall: cream, height: 3.25, paint: 0x859da6, rise:.42 }],
+  ['b-1058619377', { front: 3, draw: extension, wall: 0xc5e2d1, height: 3.25, paint: 0x859da6, rise:.42, weather: redRidge }],
   ['b-191786997', { front: 1, draw: farm, wall: 0xc4bba9, height: 7.6, paint: cement }],
 ]);
 
@@ -57,18 +65,18 @@ function louvers(rect, l, r, y, ac) {
   }
 }
 
-function entrance({ rect, at, block, grade }, m, coconut, portico) {
-  const y = grade(m), h = y + 2.94, color = coconut ? teal : white;
+function entrance({ rect, at, block, grade }, m, portico) {
+  const y = grade(m), h = y + 2.94;
   rect(shade, m - 2, m + 2, y, h, -1.25);
   rect(cement, m - 2, m + 2, y - 0.16, y, 0.08, -1.25);
   for (const sign of [-1, 1]) {
     const x = m + sign * 0.72, post = m + sign * 1.87;
-    rect(color, x - 0.69, x + 0.69, y, h - 0.16, -1.21);
+    rect(white, x - 0.69, x + 0.69, y, h - 0.16, -1.21);
     rect(0x315d62, x - 0.57, x + 0.57, y + 0.29, h - 0.34, -1.18);
     rect(white, m + sign * 0.17 - 0.03, m + sign * 0.17 + 0.03, y + 1, y + 1.5, -1.14);
-    rect(portico ? cream : color, post - 0.18, post + 0.18, y, h, 0.21, -1.25);
+    rect(portico ? cream : white, post - 0.18, post + 0.18, y, h, 0.21, -1.25);
   }
-  rect(coconut ? shade : portico ? cream : white, m - 2.48, m + 2.48, h, h + 0.25, 1.62, -1.25);
+  rect(portico ? cream : white, m - 2.48, m + 2.48, h, h + 0.25, 1.62, -1.25);
   if (!portico) return;
   const eave = h + 0.25, peak = eave + 1.14;
   block.face(cream, at(m-2.48,eave,1.6), at(m+2.48,eave,1.6), at(m,peak,1.6));
@@ -83,27 +91,26 @@ function entrance({ rect, at, block, grade }, m, coconut, portico) {
 
 function laboratory(side, { site, front, bottom, top }) {
   const { w, rect, grade } = side, m = w / 2;
-  const { coconut, portico } = site;
   const base = grade(m), mid = top - 3.67;
   const spans = front ? [[0, m - 2], [m + 2, w]] : [[0, w]];
   if (front) {
     rect(cement, m - 2, m + 2, bottom, base);
     rect(site.wall, m - 2, m + 2, base + 2.94, top);
-    entrance(side, m, coconut, portico);
+    entrance(side, m, site.portico);
   }
   for (const [l, r] of spans) {
     rect(cement, l, r, bottom, base);
     rect(site.wall, l, r, base, top);
-    rect(coconut ? teal : cement, l, r, base, base + 0.43, 0.04);
+    rect(cement, l, r, base, base + 0.43, 0.04);
     const n = Math.max(1, Math.floor((r - l) / 3.6)), pitch = (r - l) / n;
     for (let j = 0; j < n; j++) {
       const x = l + j * pitch;
-      for (const y of coconut ? [base] : [base, mid]) {
-        louvers(rect, x + 0.35, x + pitch - 0.35, y + 0.98, !coconut && j % 3 === 0);
+      for (const y of [base, mid]) {
+        louvers(rect, x + 0.35, x + pitch - 0.35, y + 0.98, j % 3 === 0);
       }
     }
   }
-  if (!coconut) rect(white, 0, w, mid - 0.12, mid + 0.08, 0.13, 0);
+  rect(white, 0, w, mid - 0.12, mid + 0.08, 0.13, 0);
   rect(site.paint, 0, w, top - 0.3, top, 0.45, 0);
 }
 
@@ -217,24 +224,97 @@ function blueHall({w,rect,grade,at,block},{i,site,front,bottom,top}){
   rect(0x977e5b,x-.04,x+.04,y-.04,y+.04,-.31);
 }
 
-function extension({ w, rect, grade }, { front, bottom, top, i }) {
+const porchHalf = 2.6;
+
+// Slanted white soffit, mitred so adjoining walls meet at the corners.
+function angledEave({ block, at, w }, top, l = 0, r = w) {
+  const reach = .95, a = l ? l : -reach, b = r < w ? r : w + reach;
+  block.face(white, at(l,top-.72,0), at(r,top-.72,0), at(b,top-.3,reach), at(a,top-.3,reach));
+  block.face(white, at(a,top-.3,reach), at(b,top-.3,reach), at(b,top+.05,reach), at(a,top+.05,reach));
+  block.face(0x66645d, at(a,top+.05,reach), at(b,top+.05,reach), at(r,top+.05,0), at(l,top+.05,0));
+}
+
+// The gable and doors sit at mid-elevation. The recess keeps the columns inside
+// the surveyed collider; only the low treads and the canopy reach past it.
+function extensionPorch(side, top, wall, ground) {
+  const { block, at, rect, grade, w } = side, m = w / 2;
+  const green = 0x178447, brown = 0x6b432d, tile = 0xd9d1c0, metal = 0xbfc6c9;
+  const floor = grade(m) + .3, head = top - .72;
+  recess(side, m-porchHalf, m+porchHalf, floor, head, -1.7,
+    { back: wall, side: wall, floor: tile, ceiling: white });
+  for (const [lift, near, far] of [[.15,0,.38],[.3,.38,.74]]) {
+    rect(tile, m-1.95, m+1.95, floor-.75, floor-lift, far, near);
+    for (let j = 1; j < 8; j++) rect(0xb7ad9c, m-1.95+j*.4875, m-1.93+j*.4875, floor-lift-.14, floor-lift, far+.012);
+  }
+  for (const sign of [-1,1]) {
+    const x = m + sign*2.2, door = m + sign*.5;
+    rect(green, x-.19, x+.19, floor, head, -.06, -.44);
+    rect(brown, x-.23, x+.23, floor, floor+.36, -.02, -.48);
+    rect(white, x-.26, x+.26, head-.24, head, .01, -.5);
+    rect(brown, door-.5, door+.5, floor, floor+2.24, -1.62, -1.7);
+    rect(0x4b382c, door-.38, door+.38, floor+.3, floor+2.1, -1.6);
+    rect(0x85654c, door-.38, door+.38, floor+1.02, floor+1.1, -1.58);
+    rect(metal, m+sign*.13-.02, m+sign*.13+.02, floor+.95, floor+1.35, -1.55, -1.6);
+    // A slatted silver bench stands on each side of the doors.
+    const bench = m + sign*1.76;
+    rect(metal, bench-.62, bench+.62, floor+.4, floor+.46, -1.08, -1.5);
+    for (const y of [.62,.78]) rect(metal, bench-.62, bench+.62, floor+y, floor+y+.09, -1.47, -1.52);
+    for (const foot of [-.52,.52]) rect(0x8b9498, bench+foot-.03, bench+foot+.03, floor, floor+.87, -1.44, -1.5);
+  }
+  const wide = 2.95, eave = top-.36, peak = top+1.05, front = .98;
+  rect(green, m-wide, m+wide, head, eave, front, -.5);
+  block.face(green, at(m-wide,eave,front), at(m+wide,eave,front), at(m,peak,front));
+  for (const sign of [-1,1]) {
+    const end = m+sign*3.2, low = eave-.1;
+    const turn = (color, ...points) => block.face(color, ...(sign > 0 ? points : points.reverse()));
+    // Run the sheets back until they disappear beneath the main pitch.
+    turn(0x1d7745, at(m,peak+.08,1.16), at(end,low+.08,1.16), at(end,low+.08,-4.8), at(m,peak+.08,-4.8));
+    turn(white, at(m,peak-.1,1.16), at(end,low-.1,1.16), at(end,low+.08,1.16), at(m,peak+.08,1.16));
+    turn(white, at(end,low-.1,1.16), at(m,peak-.1,1.16), at(m,peak-.1,front), at(end,low-.1,front));
+  }
+  // Pale worn paint. Patch positions are illustrative.
+  for (const [x,y,a,b] of [[-1.7,.2,.26,.09],[-.75,.62,.2,.13],[.2,.23,.3,.08],[.55,.8,.13,.16],
+    [1.45,.32,.22,.1],[-2.3,-.2,.24,.07],[1.9,-.17,.31,.08]]) {
+    block.face(0xb4cfb0, ...Array.from({length:7}, (_,i) => {
+      const t = i*Math.PI*2/7, k = 1-.12*(i%2);
+      return at(m+x+a*k*Math.cos(t), eave+y+b*k*Math.sin(t), front+.014);
+    }));
+  }
+  const p = soil(at, ground);
+  for (const sign of [-1,1]) clippedBall(block, p, m+sign*3.35, .55, .38, .42, [0x24452a,0x2c5230,0x1f3d26]);
+  // Leave the washroom doors and their connecting walk open on the right.
+  for (const [l,r] of [[1,9.3],[16.9,20.7]]) {
+    for (let x = l+.45; x < r; x += 1.2) spikes(block, p, x, .33, .62, [0xa9b9a4,0xc3cdb9,0x8ea38c]);
+    hedge(block, p, l, r, .68, .98, .3, 0xb3ab35, 0xd2c64a);
+  }
+}
+
+function extension(side, { site, front, bottom, top, i, ground }) {
   // The southwest corner beside the blue hall has a separate pair of washroom
   // doors. Keep its mapped identity separate from the lecture hall.
+  const { w, rect, grade } = side, wall = site.wall, m = w / 2;
   if(front||i===2){
-    const base=grade(w*.6),wall=0xaacbd9;
-    rect(0x84877c,0,w,bottom,base);
-    rect(wall,0,w,base,top);
-    rect(cream,0,w,top-.46,top,.82,0);
-    rect(0x66645d,0,w,top,top+.062,.85,0);
-    for(let j=0;j<=Math.floor(w/3);j++){
-      const x=w*j/Math.floor(w/3);
-      if(front&&Math.abs(x-(w-3.63))<.7)continue;
-      rect(cream,Math.max(0,x-.088),Math.min(w,x+.088),bottom,top-.46,.095,0);
+    const base=grade(w*.6);
+    for(const [l,r] of front?[[0,m-porchHalf],[m+porchHalf,w]]:[[0,w]]){
+      rect(0x84877c,l,r,bottom,base);
+      rect(wall,l,r,base,top);
+    }
+    const bays=Math.floor(w/3),pitch=w/bays;
+    for(let j=0;j<=bays;j++){
+      const x=pitch*j;
+      if(front&&(Math.abs(x-(w-3.63))<.7||Math.abs(x-m)<3))continue;
+      rect(white,Math.max(0,x-.088),Math.min(w,x+.088),bottom,top-.68,.095,0);
     }
     if(!front){
+      angledEave(side,top);
       for(const x of [1.9,6.8])rect(shade,x,x+1.25,base+1.77,base+2.48,.04);
       return;
     }
+    angledEave(side,top,0,m-2.95);
+    angledEave(side,top,m+2.95,w);
+    rect(0x84877c,m-porchHalf,m+porchHalf,bottom,grade(m)+.3);
+    rect(wall,m-porchHalf,m+porchHalf,top-.72,top);
+    extensionPorch(side,top,wall,ground);
     for(const x of [w-1.01,w-3.63]){
       const y=grade(x);
       rect(0x594236,x-.54,x+.54,y,y+2.23,.045);
@@ -242,7 +322,7 @@ function extension({ w, rect, grade }, { front, bottom, top, i }) {
       rect(0x234a41,x-.5,x+.5,y+2.11,y+2.32,.096);
       rect(white,x-.38,x+.38,y+2.2,y+2.23,.11);
     }
-    for(let j=0;j<6;j++)louvers(rect,.34+j*3.54,3.5+j*3.54,base+.94,false);
+    for(const j of [0,1,2,5,6])louvers(rect,j*pitch+.42,Math.min((j+1)*pitch-.42,w-4.5),base+.94,false);
     rect(shade,w-2.55,w-1.99,base+1.51,base+2.17,.045);
     for(let j=0;j<5;j++){
       const y=base+1.53+j*.133;
@@ -250,23 +330,105 @@ function extension({ w, rect, grade }, { front, bottom, top, i }) {
     }
     return;
   }
-  const n = Math.round(w / 3.7), pitch = w / n, base = grade(w / 2);
+  const n = Math.round(w / 3.7), pitch = w / n, base = grade(m);
   rect(cement, 0, w, bottom, base);
-  for (let j = 0; j < n; j++) {
-    const l = j * pitch, r = l + pitch, m = (l + r) / 2;
-    rect(j % 2 ? cream : 0xb7d7e4, l, r, base, top);
-    rect(j % 2 ? 0xb7d7e4 : cream, l, r, top - 0.56, top, 1.12, 0);
-    if (front && (j === 1 || j === n - 2)) {
-      const y = grade(m);
-      rect(steel, m - 0.83, m + 0.83, y, y + 2.65, 0.04);
-      rect(white, m - 0.73, m + 0.73, y, y + 2.53, 0.07);
-      rect(shade, m - 0.56, m + 0.56, y + 1.27, y + 2.33, 0.09);
-    } else louvers(rect, l + 0.46, r - 0.46, base + 0.95, false);
-  }
+  rect(wall, 0, w, base, top);
+  angledEave(side, top);
+  for (let j = 0; j < n; j++) louvers(rect, j*pitch + 0.46, (j+1)*pitch - 0.46, base + 0.95, false);
   for (let j = 0; j <= n; j++) {
     const x = j * pitch;
-    rect(white, Math.max(0, x - 0.19), Math.min(w, x + 0.19), bottom, top - 0.56, 0.32, 0);
+    rect(white, Math.max(0, x - 0.19), Math.min(w, x + 0.19), bottom, top - 0.62, 0.32, 0);
   }
+}
+
+// Broken red paint along the ridge, with short runs down both pitches.
+function redRidge(block, roof) {
+  const reds = [0x7b2b27, 0x8c352d, 0x6b2624], flat = roof.ridgeHalf - .015;
+  const end = roof.half[0] - roof.half[1]*.8;
+  for (let i = 0, s = -end; s < end; i++, s += 1.25) {
+    roof.patch(block, reds[i%3], s, -flat, .72+.2*(i%3), 2*flat);
+    const drop = .5+.34*(i%4);
+    roof.patch(block, reds[(i+1)%3], s+.2, i%2 ? -flat-.05-drop : flat+.05, .16+.05*(i%3), drop);
+  }
+}
+
+function rustRoof(block, roof) {
+  const tints = [0x8b5a40, 0x9b6e52, 0x7f6d60, 0xb5b3ad];
+  const [length, width] = roof.half;
+  for (let i = 0, s = -length+.5; s < length; i++, s += .8) for (const sign of [-1,1]) {
+    const run = 1.1+.5*((i*3)%5), q = .5+(width-run-.8)*(.5+.5*Math.sin(i*2.7+sign));
+    roof.patch(block, tints[(i+(sign>0?2:0))%4], s, sign>0 ? q : -q-run, .22+.13*(i%3), run);
+  }
+}
+
+// Flared concrete porte-cochere. Its piers widen overhead, so the approach and
+// the existing collision edge stay clear at body height.
+function porteCochere({ block, at }, m, base) {
+  const h = base+2.92, y = h+.46;
+  const lo = [at(m-2.6,h,0), at(m-2.6,h,2.8), at(m+2.6,h,2.8), at(m+2.6,h,0)];
+  const hi = [at(m-2.95,y,0), at(m-2.95,y,3.15), at(m+2.95,y,3.15), at(m+2.95,y,0)];
+  block.face(0x9fa099, ...hi);
+  block.face(0x85867f, ...lo.slice().reverse());
+  for (let j = 0; j < 3; j++) block.face(0xa4a59e, lo[j], lo[j+1], hi[j+1], hi[j]);
+  const profile = [[0,h],[0,base-.2],[.38,base-.2],[.62,base+1.4],[2.45,h]];
+  for (const x of [m-2.24,m+2.24]) {
+    const right = profile.map(([d,v]) => at(x+.17,v,d)), left = profile.map(([d,v]) => at(x-.17,v,d));
+    block.face(0x999a93, ...left);
+    block.face(0x999a93, right[0], ...right.slice(1).reverse());
+    for (let j = 3; j < 5; j++) block.face(0xa4a59e, left[j-1], right[j-1], right[j], left[j]);
+  }
+}
+
+function abaca(side, { site, front, bottom, top, ground }) {
+  const { block, at, w, rect, grade } = side, m = w/2;
+  const base = grade(m), mid = top-3.67, sill = mid+1.08, head = mid+2.72;
+  const dark = 0x14191b, slab = 0x92938c, frame = 0x5d6465;
+  for (const [l,r] of front ? [[0,m-2],[m+2,w]] : [[0,w]]) {
+    rect(slab, l, r, bottom, base);
+    rect(site.wall, l, r, base, top);
+  }
+  for (const [l,r] of front ? [[0,m-2.9],[m+2.9,w]] : [[0,w]]) {
+    const n = Math.max(1, Math.floor((r-l)/3.1)), pitch = (r-l)/n;
+    for (let j = 0; j < n; j++) louvers(rect, l+j*pitch+.32, l+(j+1)*pitch-.32, base+.92, false);
+  }
+  // Runoff begins at the upper sill. Its spacing is illustrative.
+  for (let i = 0, x = .7; x < w-.4; i++, x += 1.9) {
+    rect(i%2 ? 0x8b8c85 : 0x979890, x, x+.13+.08*(i%3), mid+.12, sill-.14-.2*(i%3), .028);
+  }
+  rect(slab, 0, w, mid-.14, mid+.1, .14, 0);
+  rect(dark, .35, w-.35, sill, head, .05);
+  rect(slab, .2, w-.2, sill-.12, sill, .2, 0);
+  const panes = Math.max(2, Math.round((w-.7)/1.35));
+  for (let j = 0; j <= panes; j++) {
+    const x = .35+(w-.7)*j/panes;
+    rect(frame, x-.024, x+.024, sill, head, .085);
+  }
+  for (let x = 2.4; x < w-1.2; x += 5.4) {
+    rect(0xd9d6ca, x-.43, x+.43, sill, sill+.52, .52, .05);
+    for (let j = 1; j < 5; j++) rect(0x858d8e, x-.35, x+.35, sill+j*.095, sill+j*.095+.035, .535);
+  }
+  for (let j = 0, n = Math.max(2, Math.round(w/1.75)); j < n; j++) {
+    const x = (j+.5)*w/n;
+    rect(0x575047, x-.055, x+.055, top-.2, top, site.eave+.45, 0);
+  }
+  if (!front) return;
+  rect(slab, m-2, m+2, bottom, base);
+  rect(site.wall, m-2, m+2, base+2.94, top);
+  entrance(side, m, false);
+  porteCochere(side, m, base);
+  const drain = w-.3;
+  rect(0xa4322b, drain-.075, drain+.075, grade(drain)-.1, top-.21, .22, .07);
+  for (const v of [base+.7,mid-.5,top-1]) rect(0x74302a, drain-.12, drain+.12, v, v+.07, .24, 0);
+  const p = soil(at, ground);
+  for (const [l,r] of [[1,m-3.5],[m+3.5,w-1]]) {
+    for (let j = 0, x = l+.4; x < r; j++, x += .85) {
+      const leaves = j%2 ? [0x9c2f35,0xb8433f,0x7c2a34] : [0x4c7a3d,0x6d9450,0x3f6a37];
+      spikes(block, p, x, .4, .55+.1*(j%3), leaves, 5);
+    }
+    hedge(block, p, l, r, .74, 1.08, .38, 0x466f38, 0x648b49);
+  }
+  for (const [x,d,height,lean] of [[17.1,1.3,4.4,-.35],[17.5,1.5,5.1,.2],[17.8,1.25,3.7,.5],
+    [17.35,1.65,4,-.1],[18,1.55,4.7,.55]]) slimPalm(block, p, x, d, height, lean, x*3);
 }
 
 function gallery({ rect, w }, mid, top) {
@@ -406,7 +568,7 @@ export function workshops(spec) {
   const sides = ring.map((_, i) => elevation(spec, i));
   for (const [i, side] of sides.entries()) {
     const lowWing = site.draw === shop && (i === 0 || i === 17 || i === 18);
-    site.draw(side, { site, front: i === site.front, i, bottom, top: lowWing ? top - 1.65 : top });
+    site.draw(side, { site, front: i === site.front, i, bottom, top: lowWing ? top - 1.65 : top, ring, ground: spec.ground });
   }
   if (site.draw === shop) sheds(spec, top, sides[16]);
   else {
@@ -414,10 +576,13 @@ export function workshops(spec) {
     const rise = site.rise ?? 1;
     const cap = rise === 1 ? block : {
       face(color, ...points) {
-        block.face(color, ...points.map(([x, y, z]) => [x, top + (y - top) * rise, z]));
+        const tint = site.soffit && color === roofTrim ? site.soffit : color;
+        block.face(tint, ...points.map(([x, y, z]) => [x, top + (y - top) * rise, z]));
       },
     };
-    roof(cap, ring, axis, top, site.draw === farm ? 'flat' : site.draw === blueHall ? 'gable' : 'hip', site.paint, site.wall);
+    const outline = site.eave ? offsetRing(ring, site.eave) : ring;
+    roof(cap, outline, axis, top, site.draw === farm ? 'flat' : site.draw === blueHall ? 'gable' : 'hip', site.paint, site.wall);
+    site.weather?.(block, hipSurface(outline, axis, top, rise));
   }
   return true;
 }

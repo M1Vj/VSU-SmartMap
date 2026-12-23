@@ -6,11 +6,14 @@ import {
 } from '../campus-3d-command/vsu_campus_data.js';
 import { buildBuildings } from './buildings.js';
 import {fields,ponds} from './survey.js';
-import {contains,inPond} from './sites.js';
+import {contains,inField,inPond} from './sites.js';
 import {crops} from './site-details.js';
 import {viscaRice} from './plantings.js';
 import {canStand} from './motion.js';
 import {porch,training,service,lobby} from './walk-sites.js';
+import {crownHeight} from './crowns.js';
+import {LOWER_COURTS,paintLowerCourts} from './lower-courts.js';
+import {applyGroundShade,groundShade,shadeHeight} from './ground-shade.js';
 
 // One metre in the source survey is one world unit. The DEM is rounded to
 // centimetres, so interpolate the actual mesh triangles for smooth movement.
@@ -159,7 +162,7 @@ function addSurface(scene, name, positions, colors, indices, options = {}) {
   return geometry;
 }
 
-function buildTerrain(scene) {
+function buildTerrain(scene, shadeMap) {
   const positions = [], colors = [], uv = [], indices = [];
   const tint = new THREE.Color(), lime = new THREE.Color(0xadd35f);
   const jade = new THREE.Color(0x399975);
@@ -169,6 +172,10 @@ function buildTerrain(scene) {
     const canopy=.46+.19*sin(x*.009+z*.017)+.16*cos(z*.049-x*.026)+.10*sin(z*.16+x*.065);
     return canopyTint.copy(forest).lerp(shade,canopy).multiplyScalar(1-.13*smoothstep(h,300,900));
   }
+  // Leaf litter and bare soil replace some grass under the observed crowns.
+  const litter = new THREE.Color(0x7d6a48);
+  const cover = (x, z) => ((crownHeight(x - 2.5, z - 2.5) >= 4) + (crownHeight(x + 2.5, z - 2.5) >= 4)
+    + (crownHeight(x - 2.5, z + 2.5) >= 4) + (crownHeight(x + 2.5, z + 2.5) >= 4)) / 4;
   const sand = new THREE.Color(0xffdf99), wet = new THREE.Color(0xecba79);
   for (const [j, z] of zs.entries()) {
     const coast = getCoastlineX(z);
@@ -178,6 +185,8 @@ function buildTerrain(scene) {
         + 0.2 * sin(z * 0.088 + x * 0.036) + 0.14 * sin(x * 0.19 - z * 0.23);
       tint.set(0x61b76b).lerp(lime, patch).lerp(jade, smoothstep(h, 38, 180))
         .multiplyScalar(0.97 + 0.09 * patch);
+      const crowns = cover(x, z);
+      if (crowns && !inField(x, z)) tint.lerp(litter, .38 * crowns);
       tint.lerp(sand, 1 - smoothstep(d + 3 * sin(z * 0.11), 13, 23))
         .lerp(wet, 1 - smoothstep(d, 0, 6));
       // The Seafront photograph shows grass to the veranda. Fade back to
@@ -202,6 +211,7 @@ function buildTerrain(scene) {
   land.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
   // Keep distant mountain silhouettes visible through the humid campus air.
   scene.getObjectByName('Visca hillside and beach').material.onBeforeCompile = shader => {
+    applyGroundShade(shader, shadeMap);
     // Vary the crown texture at world scale and filter it when one pixel
     // spans many metres. Never perturb the measured skyline.
     shader.fragmentShader=shader.fragmentShader.replace('#include <common>',`
@@ -500,7 +510,7 @@ function aggregateTexture() {
   return tiledTexture(data, grainSize);
 }
 
-function buildPlots(scene){
+function buildPlots(scene,shadeMap){
   // Separate mesh so the paths above the fields keep junction priority.
   const positions=[],colors=[],indices=[],uv=[],tint=new THREE.Color();
   const spans=roadSpans();
@@ -549,6 +559,7 @@ function buildPlots(scene){
   const geometry=addSurface(scene,name,positions,colors,indices,{side:THREE.DoubleSide});
   geometry.setAttribute('uv',new THREE.Float32BufferAttribute(uv,2));
   scene.getObjectByName(name).material.onBeforeCompile=shader=>{
+    applyGroundShade(shader,shadeMap);
     shader.vertexShader='varying vec2 vFurrow;\n'+shader.vertexShader.replace('#include <uv_vertex>',
       '#include <uv_vertex>\nvFurrow=uv;');
     shader.fragmentShader='varying vec2 vFurrow;\n'+shader.fragmentShader.replace('#include <color_fragment>',`
@@ -564,7 +575,7 @@ function buildPlots(scene){
   };
 }
 
-function buildRoads(scene) {
+function buildRoads(scene, shadeMap) {
   const positions = [], colors = [], indices = [], tint = new THREE.Color();
   let surfacing = true;
   function paint(points, color, lift) {
@@ -633,23 +644,16 @@ function buildRoads(scene) {
         }
       }
     }
-    if(!['pool','court'].includes(zone.kind))continue;
-    const pool=zone.kind==='pool',tennis=zone.name.includes('Tennis');
-    const color=pool?0x45cce1:tennis?0x4c9f91:zone.name.includes('Basketball')?0xcd8661:0x75b677;
-    for(const face of THREE.ShapeUtils.triangulateShape(ring,[]))paint(face.map(i=>ring[i]),color,tennis||pool?.011:.005);
-    if(pool||tennis)for(const [i,a] of ring.entries()){
+    // The lower outlines enclose lawn as well as courts. Their slabs follow below.
+    if(!['pool','court'].includes(zone.kind)||LOWER_COURTS.zones.includes(zone.id))continue;
+    const pool=zone.kind==='pool',color=pool?0x45cce1:0x75b677;
+    for(const face of THREE.ShapeUtils.triangulateShape(ring,[]))paint(face.map(i=>ring[i]),color,pool?.011:.005);
+    if(pool)for(const [i,a] of ring.entries()){
       const b=ring[(i+1)%ring.length],centre=new THREE.Vector2(zone.cx,zone.cz);
       paint([a,b,b.clone().lerp(centre,.035),a.clone().lerp(centre,.035)],0xfff3cf,.016);
     }
-    if(tennis){
-      const [a,b,c,d]=ring;
-      const point=(u,v)=>a.clone().lerp(b,u).lerp(d.clone().lerp(c,u),v);
-      const line=(x,z,w,h)=>paint([point(x,z),point(x+w,z),point(x+w,z+h),point(x,z+h)],0xfffbe7,.019);
-      for(const u of [.16,.31,.5,.69,.84])line(u,.22,.004,.56);
-      for(const v of [.22,.28,.72,.78])line(.16,v,.68,.007);
-      line(.31,.5,.38,.007);
-    }
   }
+  paintLowerCourts(paint);
   for (const zone of VSU_ZONES.filter(z => z.kind.endsWith('oval'))) {
     const centre = new THREE.Vector2(zone.cx, zone.cz);
     const ring = zone.pts.map(([x, z]) => new THREE.Vector2(x, z));
@@ -674,6 +678,8 @@ function buildRoads(scene) {
     uv[j++] = positions[i + 2] / 3.7;
   }
   surface.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+  scene.getObjectByName('Visca roads, walks and athletic ovals').material.onBeforeCompile = shader =>
+    applyGroundShade(shader, shadeMap);
 }
 
 function buildSea(scene) {
@@ -743,11 +749,19 @@ function buildSea(scene) {
 }
 
 export function buildWorld(scene) {
-  buildTerrain(scene);
-  buildPlots(scene);
-  buildRoads(scene);
+  const shadeMap = { value: null }, heights = new Map();
+  buildTerrain(scene, shadeMap);
+  buildPlots(scene, shadeMap);
+  buildRoads(scene, shadeMap);
   const clock = buildSea(scene);
-  buildBuildings(scene, ground);
+  buildBuildings(scene, ground, (building, renderer, positions, first) => {
+    let top = -Infinity;
+    for (let i = first + 1; i < positions.length; i += 3) top = Math.max(top, positions[i]);
+    heights.set(building.id, shadeHeight(building, top - ground(building.cx, building.cz)));
+  });
+  shadeMap.value = groundShade(heights);
+  // Scene disposal releases textures found directly on a material.
+  scene.getObjectByName('Visca hillside and beach').material.groundShade = shadeMap.value;
   return {
     update(dt, time, x, z) {
       clock.value = time;

@@ -24,11 +24,14 @@ const [T, { ground }, { floorAt }, {
   computeSettledPixelRatio,
   computeAdaptivePixelRatio,
   createQualityGovernor,
-}] = await Promise.all([
+}, { plantGeometry, crown }, { rainTree }, { createMapFoliage }] = await Promise.all([
   import(vendor),
   import('./world.js'),
   import('./view.js'),
   import('./map-view.js'),
+  import('./grove.js'),
+  import('./rain-tree.js'),
+  import('./map-foliage.js'),
 ]);
 hooks.deregister();
 
@@ -244,7 +247,7 @@ test('makeMapView reuses rich Visca 3D world without game clutter, renders carab
   assert.equal(stub.calls.sizes.length, 1);
 
   // 1) High aerial browse frame (player = null).
-  view.render({ x: 120, z: 20, mpp: 1.5, bearing: 0, tilt: 0, dt: 0.016, time: 1.0, player: null });
+  view.render({ x: 240, z: 20, mpp: 1.5, bearing: 0, tilt: 0, dt: 0.016, time: 1.0, player: null });
   assert.equal(stub.calls.renders, 1);
   assert.equal(stub.calls.shadowUpdates, 1);
 
@@ -263,12 +266,14 @@ test('makeMapView reuses rich Visca 3D world without game clutter, renders carab
   // High aerial hides micro-detail (bloom/fern) while keeping rain-tree canopies visible.
   const upperCanopy = scene.getObjectByName('Upper Avenue rain trees');
   assert.equal(upperCanopy.visible, true);
+  assert.equal(scene.getObjectByName('Lower Campus median (location inferred)').visible, true,
+    'the map still shows the planted median beyond its street-level draw distance');
   const microCell = scene.getObjectByName('scenery:bloom|0|0')
     || scene.children.find(c => c.name === 'scenery')?.children.find(c => /^scenery:(bloom|fern)\|/.test(c.name));
   if (microCell) assert.equal(microCell.visible, false, 'micro-detail should be culled at aerial mpp=1.5');
 
   // Small pan does not thrash shadow map re-renders.
-  view.render({ x: 125, z: 22, mpp: 1.5, bearing: 0.2, tilt: 0.3, dt: 0.016, time: 1.016, player: null });
+  view.render({ x: 245, z: 22, mpp: 1.5, bearing: 0.2, tilt: 0.3, dt: 0.016, time: 1.016, player: null });
   assert.equal(stub.calls.shadowUpdates, 1, 'small pan should keep cached shadow map');
 
   // 2) Close walk frame with Viscan carabao avatar + small location ring + accuracy halo.
@@ -1281,6 +1286,131 @@ test('perf-pure: makeMapView applies phone-specific shadow, LOD, culling, and re
   }
 });
 
+// Plan-area weighted linear color of the foliage facing up (1) or down (-1).
+const tone = (geometry, side) => {
+  const { position: p, color: c } = geometry.attributes;
+  const sum = [0, 0, 0];
+  let weight = 0;
+  for (let i = 0; i < p.count; i += 3) {
+    if (c.getX(i) > 1.5 * c.getY(i)) continue;
+    const [a, b, d] = [0, 1, 2].map((k) => new T.Vector3().fromBufferAttribute(p, i + k));
+    const w = b.sub(a).cross(d.sub(a)).y * side;
+    if (w <= 0) continue;
+    for (let k = i; k < i + 3; k++) {
+      weight += w;
+      [c.getX(k), c.getY(k), c.getZ(k)].forEach((v, j) => { sum[j] += v * w; });
+    }
+  }
+  const mean = sum.map((v) => v / weight);
+  assert.ok(Number.isFinite(weight) && weight > 0 && mean.every(Number.isFinite), 'no usable foliage on this side');
+  return mean;
+};
+const luminance = ([r, g, b]) => 0.2126 * r + 0.7152 * g + 0.0722 * b;
+
+function toneMisses(got, want, limit) {
+  for (const rgb of [got, want])
+    assert.ok(rgb.every(Number.isFinite) && rgb[1] > 0 && luminance(rgb) > 0, `invalid tone ${rgb}`);
+  const light = luminance(got) / luminance(want) - 1;
+  const hue = got[0] / got[1] - want[0] / want[1];
+  const misses = [];
+  if (Math.abs(light) > limit) misses.push('luminance');
+  if (Math.abs(hue) > 0.06) misses.push('red/green');
+  if (Math.abs(got[2] / got[1] - want[2] / want[1]) > 0.06) misses.push('blue/green');
+  return { light, hue, misses };
+}
+
+test('the canopy tone comparison rejects empty, nonfinite and black samples', () => {
+  const triangle = (color, points = [0, 0, 0, 0, 0, 1, 1, 0, 0]) => {
+    const geometry = new T.BufferGeometry();
+    geometry.setAttribute('position', new T.Float32BufferAttribute(points, 3));
+    geometry.setAttribute('color', new T.Float32BufferAttribute([...color, ...color, ...color], 3));
+    return geometry;
+  };
+  const green = [0.1, 0.2, 0.05];
+  const good = tone(triangle(green), 1);
+  assert.deepEqual(toneMisses(good, good, 0.1).misses, []);
+  assert.deepEqual(toneMisses([0.3, 0.2, 0.3], good, 0.1).misses, ['luminance', 'red/green', 'blue/green']);
+
+  assert.throws(() => tone(triangle(green), -1), /no usable foliage/, 'nothing faces this side');
+  assert.throws(() => tone(triangle(green, Array(9).fill(0)), 1), /no usable foliage/, 'zero area');
+  assert.throws(() => tone(triangle(green, [0, 0, 0, 0, 0, NaN, 1, 0, 0]), 1), /no usable foliage/, 'nonfinite area');
+  assert.throws(() => tone(triangle([0.1, NaN, 0.05]), 1), /no usable foliage/, 'nonfinite color');
+  for (const bad of [[0, 0, 0], [0, 0, 0.1], [NaN, 0.2, 0.05], [0.1, 0.2, Infinity]]) {
+    assert.throws(() => toneMisses(bad, good, 0.1), /invalid tone/, `rendered ${bad}`);
+    assert.throws(() => toneMisses(good, bad, 0.1), /invalid tone/, `reference ${bad}`);
+  }
+});
+
+test('compact ultra canopy proxies keep the graded blob and rain tones across the LOD swap', (t) => {
+  const prevDpr = Object.getOwnPropertyDescriptor(globalThis, 'devicePixelRatio');
+  Object.defineProperty(globalThis, 'devicePixelRatio', { value: 2.25, configurable: true, writable: true });
+  const material = new T.MeshLambertMaterial({ vertexColors: true, side: T.DoubleSide });
+  const close = {
+    blob: plantGeometry(crown),
+    rain: plantGeometry((tri) => rainTree({ face: (c, ...p) => tri(...p, c) }, 1, 1, 7)),
+  };
+  const cells = Object.entries(close).map(([kind, geometry]) => {
+    const mesh = new T.InstancedMesh(geometry, material, 1);
+    mesh.name = `scenery:${kind}|0|0`;
+    mesh.setMatrixAt(0, new T.Matrix4().makeTranslation(24, 0, -10));
+    mesh.computeBoundingSphere();
+    return mesh;
+  });
+  const assigned = () => Object.fromEntries(Object.keys(close).map((kind, i) => [kind, cells[i].geometry]));
+
+  const lowFoliage = createMapFoliage(cells);
+  lowFoliage.update({ mpp: 2, interacting: true });
+  const low = Object.fromEntries(Object.entries(assigned()).map(([kind, g]) => [kind, g.clone()]));
+  lowFoliage.dispose();
+
+  let view;
+  try {
+    const stub = makeStubRenderer();
+    view = makeMapView(
+      { clientWidth: 410, clientHeight: 710, width: 410, height: 710 },
+      new AbortController().signal,
+      {
+        renderer: stub.renderer,
+        world: (scene) => {
+          scene.add(...cells);
+          return {
+            world: { update() {} }, scenery: { update() {}, dispose() {} },
+            places: { update() {} }, trees: { update() {}, dispose() {} }, cells,
+          };
+        },
+      },
+    );
+    const frame = { x: 24, z: -10, bearing: 0, tilt: 0.78, dt: 0.016, time: 0.1, player: null };
+    view.render({ ...frame, mpp: 0.6, interacting: false });
+    const ultra = assigned();
+    view.render({ ...frame, mpp: 0.5, time: 0.2, interacting: true });
+    assert.deepEqual(assigned(), ultra, 'settled and moving compact views share the proxies');
+
+    const misses = [];
+    for (const [kind, triangles] of [['blob', 6], ['rain', 8]]) {
+      assert.equal(ultra[kind].attributes.position.count, triangles * 3, `${kind} must use its ultra proxy`);
+      const top = tone(ultra[kind], 1);
+      const under = tone(ultra[kind], -1);
+      for (const [label, got, want, limit] of [
+        ['top vs low', top, tone(low[kind], 1), 0.1],
+        ['top vs close', top, tone(close[kind], 1), 0.2],
+        ['underside vs low', under, tone(low[kind], -1), 0.1],
+      ]) {
+        const { light, hue, misses: found } = toneMisses(got, want, limit);
+        t.diagnostic(`${kind} ${label}: rgb ${got.map((v) => v.toFixed(3))} / ${want.map((v) => v.toFixed(3))}, luminance ${(light * 100).toFixed(1)}%, r/g ${hue.toFixed(3)}`);
+        misses.push(...found.map((name) => `${kind} ${label} ${name}`));
+      }
+    }
+    assert.deepEqual(misses, []);
+  } finally {
+    view?.dispose();
+    for (const g of [...Object.values(low), ...Object.values(close)]) g.dispose();
+    material.dispose();
+    if (prevDpr) Object.defineProperty(globalThis, 'devicePixelRatio', prevDpr);
+    else delete globalThis.devicePixelRatio;
+  }
+});
+
 test('compact 410x710 DPR 2.25 full campus scene cuts frustum-visible triangles and shadow cost while preserving landmarks, ground, close walk, and projection', () => {
   const prevDpr = Object.getOwnPropertyDescriptor(globalThis, 'devicePixelRatio');
   Object.defineProperty(globalThis, 'devicePixelRatio', { value: 2.25, configurable: true, writable: true });
@@ -1325,6 +1455,9 @@ test('compact 410x710 DPR 2.25 full campus scene cuts frustum-visible triangles 
     // 1) Compact mpp=2.3 tilt=0.78 motion & settled (baseline was 1.69M motion / 1.59M settled + >700k shadow tris).
     view.render({ x: 32, z: -10, mpp: 2.3, bearing: 0, tilt: 0.78, dt: 0.016, time: 0.1, player: null, interacting: true });
     const wideMotion = measureFrustumVisible(stub.scene, stub.camera);
+    const equipment = stub.scene.getObjectByName('Lower courts structures').geometry;
+    assert.ok(equipment.drawRange.count < equipment.index.count,
+      'compact aerial motion reduces fine lower court rails and hoop detail');
     const terrain = stub.scene.getObjectByName('Visca hillside and beach');
     const terrainIndices = terrain.children.map(tile => tile.geometry.index);
     assert.ok(terrainIndices.length > 1, 'terrain is culled tile by tile');
@@ -1383,6 +1516,7 @@ test('compact 410x710 DPR 2.25 full campus scene cuts frustum-visible triangles 
       interacting: true,
     });
     const upperRain = stub.scene.getObjectByName('Upper Avenue rain trees');
+    assert.equal(equipment.drawRange.count, Infinity, 'close walk restores the full lower court fixtures');
     assert.equal(upperRain.geometry.drawRange.count, Infinity, 'close walk restores full Upper Avenue rain trees');
     const gateIron = stub.scene.getObjectByName('scenery:gate:iron');
     assert.ok(gateIron && gateIron.visible, 'close walk restores decorative gate detail');

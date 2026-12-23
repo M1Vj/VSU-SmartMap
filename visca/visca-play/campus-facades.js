@@ -1,8 +1,9 @@
 import {modelKit} from './model-kit.js';
 import {maboloLetters,vetFront} from './frontages.js';
+import {photoFacades} from './photo-facades.js';
 
 // The survey supplies the outline, storeys, eaves and paint. The bays, gallery
-// depths and entrance locations are estimates, including on the two photo studies.
+// depths and entrance locations are estimates, including on the photo studies.
 const lime = 0xfff6dc, sand = 0xd2b486, concrete = 0xaaa696;
 const shade = 0x293e40, timber = 0x714830, steel = 0x344747;
 
@@ -33,30 +34,28 @@ function maboloName({ width, block, at, grade }) {
   maboloLetters(modelKit(block,(u,v,d)=>at(width/2+u,y+v,1.48+d)));
 }
 
-function maboloPorch({ block, at, rect }, x, y, paint) {
-  const eave = y + 3.45, peak = eave + 0.98;
+// Weathered sheet roof on white Y supports, from SmartMap photo 23.
+function maboloPorch({ block, at, grade, rect }, x, y) {
+  const eave = y + 3.45, peak = eave + 0.98, white = 0xf4f3e9;
+  const kit = modelKit(block, at);
   for (const sign of [-1, 1]) {
     const edge = x + sign * 2.55, post = x + sign * 1.84;
     const l = Math.min(x, edge), r = Math.max(x, edge);
     const a = sign < 0 ? eave : peak, b = sign < 0 ? peak : eave;
-    block.face(paint, at(l,a,0), at(l,a,2.1), at(r,b,2.1), at(r,b,0));
-    block.face(timber, at(l,a-0.16,0), at(r,b-0.16,0), at(r,b-0.16,2.1), at(l,a-0.16,2.1));
-    block.face(paint, at(l,a-0.16,2.1), at(r,b-0.16,2.1), at(r,b,2.1), at(l,a,2.1));
-    const fascia = [at(edge,eave-0.16,0), at(edge,eave,0), at(edge,eave,2.1), at(edge,eave-0.16,2.1)];
-    block.face(paint, ...(sign < 0 ? fascia.reverse() : fascia));
-    rect(timber, post-0.11, post+0.11, y+1.95, eave, 0.2, 0);
-    rect(timber, post-0.1, post+0.1, eave-0.22, eave, 2, 0);
-    for (const side of [-1, 1]) {
-      const p = post + side * 0.08;
-      const brace = [at(p,y+2.22,0.16), at(p,eave-0.23,1.59),
-        at(p,eave-0.23,1.3), at(p,y+2.42,0.16)];
-      block.face(timber, ...(side > 0 ? brace.reverse() : brace));
+    for (let i = 0; i < 5; i++) {
+      const p = l+(r-l)*i/5, q = l+(r-l)*(i+1)/5, u = a+(b-a)*i/5, v = a+(b-a)*(i+1)/5;
+      block.face([0x9fbdb4,0xaec8be,0x8eb0a8][(i*2+(sign>0))%3], at(p,u,0), at(p,u,2.1), at(q,v,2.1), at(q,v,0));
     }
-    block.face(timber, at(post-0.08,y+2.22,0.16), at(post+0.08,y+2.22,0.16),
-      at(post+0.08,eave-0.23,1.59), at(post-0.08,eave-0.23,1.59));
+    block.face(0xc9d2c8, at(l,a-0.16,0), at(r,b-0.16,0), at(r,b-0.16,2.1), at(l,a-0.16,2.1));
+    block.face(0x86a59c, at(l,a-0.16,2.1), at(r,b-0.16,2.1), at(r,b,2.1), at(l,a,2.1));
+    const fascia = [at(edge,eave-0.16,0), at(edge,eave,0), at(edge,eave,2.1), at(edge,eave-0.16,2.1)];
+    block.face(0x86a59c, ...(sign < 0 ? fascia.reverse() : fascia));
+    rect(white, post-0.11, post+0.11, grade(post,1.75)-0.2, y+2.3, 1.86, 1.64);
+    for (const s of [-1, 1]) kit.beam(white, [post,y+2.22,1.75], [post+s*0.62,eave-0.2,1.75], 0.16);
+    rect(white, post-0.07, post+0.07, eave-0.3, eave-0.16, 1.98, 0);
   }
   block.face(lime, at(x-2.55,eave-0.16,2.05), at(x+2.55,eave-0.16,2.05), at(x,peak-0.16,2.05));
-  rect(timber, x-2.55, x+2.55, eave-0.25, eave-0.14, 2.1, 1.91);
+  rect(white, x-2.55, x+2.55, eave-0.25, eave-0.14, 2.1, 1.91);
 }
 
 // cvm.vsu.edu.ph/about/ — three banks of dark-framed glazing above a solid
@@ -112,12 +111,13 @@ function screen(rect, width, y, high) {
 }
 
 export function campusFacades({ building, ring, block, axis, floor, bottom, ground, roof }) {
-  const { category, code, levels, height, wallColor: wall, roofColor: paint, roofType } = building;
+  const { category, code, levels, height, wallColor: wall, roofColor, roofType } = building;
+  const photo = photoFacades[building.id], paint = photo?.accent ?? roofColor;
   const dorm = category === 'dormitory';
   if (!dorm && category !== 'academic') return false;
   const lengths = ring.map((a, i) => a.distanceTo(ring[(i+1) % ring.length]));
   const longest = lengths.indexOf(Math.max(...lengths));
-  const entry = code === 'MABOLO' ? 5 : code === 'CVM' ? 15 : longest;
+  const entry = photo?.edge ?? (code === 'MABOLO' ? 5 : code === 'CVM' ? 15 : longest);
   const cottage = dorm && levels === 1, top = floor + height;
   for (const [i, a] of ring.entries()) {
     const side = elevation(block, a, ring[(i+1) % ring.length], ground);
@@ -126,11 +126,15 @@ export function campusFacades({ building, ring, block, axis, floor, bottom, grou
       veterinary(side, bottom, top, wall);
       continue;
     }
+    if (photo && i === entry) {
+      photo.draw(side, { floor, bottom, top, storey: height/levels, wall });
+      continue;
+    }
     // Step the visible base between wings on the steep upper campus. Roof
     // heights stay continuous. Doors meet the local path even below the plinth.
     const base = Math.max(floor-4, Math.min(floor, grade(width/2)+0.2));
     const storey = (top-base) / levels;
-    const corridor = levels > 1 && (i === entry || width >= (dorm ? 13 : 21));
+    const corridor = levels > 1 && (i === entry || width >= (dorm ? 13 : 21) || code === 'MABOLO' && (i===3||i===4));
     const bays = Math.floor(width / (cottage ? 3.1 : dorm ? 3.65 : 4.25));
     rect(concrete, 0, width, bottom, base);
     rect(wall, 0, width, base, corridor ? base+storey : top);
@@ -160,7 +164,7 @@ export function campusFacades({ building, ring, block, axis, floor, bottom, grou
         rect(door ? timber : 0x84aaa8, l, r, head-0.41, head, d+0.05);
         rect(door ? lime : steel, x-0.05, x+0.05, sill, head, d+0.075);
         if (door) {
-          if (code === 'MABOLO') maboloPorch(side, x, sill, paint);
+          if (code === 'MABOLO') maboloPorch(side, x, sill);
           else {
             const reach = cottage ? 1.15 : 1.64;
             const uphill = Math.max(grade(l-0.4, reach), grade(r+0.4, reach));
@@ -193,6 +197,6 @@ export function campusFacades({ building, ring, block, axis, floor, bottom, grou
       if(i===3)maboloName(side);
     }
   }
-  roof(block, ring, axis, top, roofType, paint, wall);
+  roof(block, ring, axis, top, roofType, photo?.roof ?? roofColor, wall);
   return true;
 }

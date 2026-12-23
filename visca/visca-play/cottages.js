@@ -1,3 +1,5 @@
+import { alumniWall } from './alumni.js';
+
 // Edge numbers refer to the CCW survey rings in buildings.js. The three
 // cottages face southwest. Other entrances and dimensions are estimates.
 const cream = 0xfff1ce, white = 0xfffcf0, butter = 0xf7df98, sand = 0xe0bc87;
@@ -14,7 +16,7 @@ const plans = new Map([
   ['CALACH', { front: 2, stair: 1, wall: butter }],
   ['BANAH', { front: 2, wall: sand, trim: green }],
   ['DAHLIA', { front: 14, twin: true }],
-  ['b-360085706', { front: 10, alumni: true, wall: 0xe5ac56, trim: brick }],
+  ['b-360085706', { front: 10, alumni: true, wall: 0xe5ac56 }],
   ['b-360101458', { front: 3, extension: true, trim: brick }],
   ['b-360440990', { front: 11, vifard: true, wall: white, trim: red }],
 ]);
@@ -169,7 +171,7 @@ function entrance(side, plan, storey) {
       rect(white, l, r, h-.42, h, .61, -.38);
       rect(red, l-.08, r+.08, h-.11, h+.045, .68, -.46);
     }
-  } else if (plan.alumni || plan.extension) {
+  } else if (plan.extension) {
     for (let i = 0; i <= 5; i++) {
       const p = .45+i*(width-.9)/5;
       rect(brick, p-.19, p+.19, -.32, 7.94, .13, -.36);
@@ -198,7 +200,7 @@ function entrance(side, plan, storey) {
 }
 
 export function cottages(spec) {
-  const { building, ring, floor, bottom, roof, block, axis } = spec;
+  const { building, ring, floor, bottom, roof, block, axis, ground } = spec;
   const plan = plans.get(building.code || building.id);
   if (!plan) return false;
   const { front, wall = cream, stair } = plan;
@@ -209,8 +211,16 @@ export function cottages(spec) {
   for (const [i,a] of ring.entries()) {
     const side = elevation(spec, a, ring[(i+1)%ring.length]);
     const { width, rect } = side, entry = i === front;
-    const recessed = i === stair || (entry && (plan.cottage || plan.twin || plan.alumni ||
-      plan.extension || plan.vifard || plan.garden));
+    if (plan.alumni) {
+      const grade = (x, d) => {
+        const [X,,Z] = side.at(x,0,d);
+        return ground(X,Z)-floor;
+      };
+      alumniWall(side, { front: entry, bottom: bottom-floor, grade });
+      continue;
+    }
+    const recessed = i === stair || (entry && (plan.cottage || plan.twin || plan.extension ||
+      plan.vifard || plan.garden));
     const d = recessed ? -1.8 : 0;
     const annex = banah && i >= 5 && i <= 7;
     const high = annex ? storey : camia && i >= 6 && i <= 8 ? 3.55 : top;
@@ -224,7 +234,6 @@ export function cottages(spec) {
     if (plan.cottage || stair !== undefined) {
       for (let h = base+.23; h < high-.04; h += .23) rect(0xd5bf92, 0, width, h, h+.021, d+.014);
     }
-    if (plan.alumni) rect(brick, 0, width, 0, storey, d+.02);
     if (plan.trim) rect(plan.trim, 0, width, high-.27, high, .06, 0);
     for (let j = 0; j < (annex ? 1 : levels); j++) {
       if (j) rect(banah ? green : cream, 0, width, storey-.19, storey+.09, d+.12, d);
