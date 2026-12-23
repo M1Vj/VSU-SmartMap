@@ -1286,6 +1286,61 @@ test('perf-pure: makeMapView applies phone-specific shadow, LOD, culling, and re
   }
 });
 
+// Plan-area weighted linear color of the foliage facing up (1) or down (-1).
+const tone = (geometry, side) => {
+  const { position: p, color: c } = geometry.attributes;
+  const sum = [0, 0, 0];
+  let weight = 0;
+  for (let i = 0; i < p.count; i += 3) {
+    if (c.getX(i) > 1.5 * c.getY(i)) continue;
+    const [a, b, d] = [0, 1, 2].map((k) => new T.Vector3().fromBufferAttribute(p, i + k));
+    const w = b.sub(a).cross(d.sub(a)).y * side;
+    if (w <= 0) continue;
+    for (let k = i; k < i + 3; k++) {
+      weight += w;
+      [c.getX(k), c.getY(k), c.getZ(k)].forEach((v, j) => { sum[j] += v * w; });
+    }
+  }
+  const mean = sum.map((v) => v / weight);
+  assert.ok(Number.isFinite(weight) && weight > 0 && mean.every(Number.isFinite), 'no usable foliage on this side');
+  return mean;
+};
+const luminance = ([r, g, b]) => 0.2126 * r + 0.7152 * g + 0.0722 * b;
+
+function toneMisses(got, want, limit) {
+  for (const rgb of [got, want])
+    assert.ok(rgb.every(Number.isFinite) && rgb[1] > 0 && luminance(rgb) > 0, `invalid tone ${rgb}`);
+  const light = luminance(got) / luminance(want) - 1;
+  const hue = got[0] / got[1] - want[0] / want[1];
+  const misses = [];
+  if (Math.abs(light) > limit) misses.push('luminance');
+  if (Math.abs(hue) > 0.06) misses.push('red/green');
+  if (Math.abs(got[2] / got[1] - want[2] / want[1]) > 0.06) misses.push('blue/green');
+  return { light, hue, misses };
+}
+
+test('the canopy tone comparison rejects empty, nonfinite and black samples', () => {
+  const triangle = (color, points = [0, 0, 0, 0, 0, 1, 1, 0, 0]) => {
+    const geometry = new T.BufferGeometry();
+    geometry.setAttribute('position', new T.Float32BufferAttribute(points, 3));
+    geometry.setAttribute('color', new T.Float32BufferAttribute([...color, ...color, ...color], 3));
+    return geometry;
+  };
+  const green = [0.1, 0.2, 0.05];
+  const good = tone(triangle(green), 1);
+  assert.deepEqual(toneMisses(good, good, 0.1).misses, []);
+  assert.deepEqual(toneMisses([0.3, 0.2, 0.3], good, 0.1).misses, ['luminance', 'red/green', 'blue/green']);
+
+  assert.throws(() => tone(triangle(green), -1), /no usable foliage/, 'nothing faces this side');
+  assert.throws(() => tone(triangle(green, Array(9).fill(0)), 1), /no usable foliage/, 'zero area');
+  assert.throws(() => tone(triangle(green, [0, 0, 0, 0, 0, NaN, 1, 0, 0]), 1), /no usable foliage/, 'nonfinite area');
+  assert.throws(() => tone(triangle([0.1, NaN, 0.05]), 1), /no usable foliage/, 'nonfinite color');
+  for (const bad of [[0, 0, 0], [0, 0, 0.1], [NaN, 0.2, 0.05], [0.1, 0.2, Infinity]]) {
+    assert.throws(() => toneMisses(bad, good, 0.1), /invalid tone/, `rendered ${bad}`);
+    assert.throws(() => toneMisses(good, bad, 0.1), /invalid tone/, `reference ${bad}`);
+  }
+});
+
 test('compact ultra canopy proxies keep the graded blob and rain tones across the LOD swap', (t) => {
   const prevDpr = Object.getOwnPropertyDescriptor(globalThis, 'devicePixelRatio');
   Object.defineProperty(globalThis, 'devicePixelRatio', { value: 2.25, configurable: true, writable: true });
@@ -1302,25 +1357,6 @@ test('compact ultra canopy proxies keep the graded blob and rain tones across th
     return mesh;
   });
   const assigned = () => Object.fromEntries(Object.keys(close).map((kind, i) => [kind, cells[i].geometry]));
-
-  // Plan-area weighted linear color of the foliage facing up (1) or down (-1).
-  const tone = (geometry, side) => {
-    const { position: p, color: c } = geometry.attributes;
-    const sum = [0, 0, 0];
-    let weight = 0;
-    for (let i = 0; i < p.count; i += 3) {
-      if (c.getX(i) > 1.5 * c.getY(i)) continue;
-      const [a, b, d] = [0, 1, 2].map((k) => new T.Vector3().fromBufferAttribute(p, i + k));
-      const w = b.sub(a).cross(d.sub(a)).y * side;
-      if (w <= 0) continue;
-      for (let k = i; k < i + 3; k++) {
-        weight += w;
-        [c.getX(k), c.getY(k), c.getZ(k)].forEach((v, j) => { sum[j] += v * w; });
-      }
-    }
-    return sum.map((v) => v / weight);
-  };
-  const luminance = ([r, g, b]) => 0.2126 * r + 0.7152 * g + 0.0722 * b;
 
   const lowFoliage = createMapFoliage(cells);
   lowFoliage.update({ mpp: 2, interacting: true });
@@ -1360,12 +1396,9 @@ test('compact ultra canopy proxies keep the graded blob and rain tones across th
         ['top vs close', top, tone(close[kind], 1), 0.2],
         ['underside vs low', under, tone(low[kind], -1), 0.1],
       ]) {
-        const light = luminance(got) / luminance(want) - 1;
-        const hue = got[0] / got[1] - want[0] / want[1];
+        const { light, hue, misses: found } = toneMisses(got, want, limit);
         t.diagnostic(`${kind} ${label}: rgb ${got.map((v) => v.toFixed(3))} / ${want.map((v) => v.toFixed(3))}, luminance ${(light * 100).toFixed(1)}%, r/g ${hue.toFixed(3)}`);
-        if (Math.abs(light) > limit) misses.push(`${kind} ${label} luminance`);
-        if (Math.abs(hue) > 0.06) misses.push(`${kind} ${label} red/green`);
-        if (Math.abs(got[2] / got[1] - want[2] / want[1]) > 0.06) misses.push(`${kind} ${label} blue/green`);
+        misses.push(...found.map((name) => `${kind} ${label} ${name}`));
       }
     }
     assert.deepEqual(misses, []);

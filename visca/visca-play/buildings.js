@@ -239,6 +239,8 @@ function roof(block, ring, axis, y, type, paint, wall) {
   const ridge = new THREE.Color(paint).lerp(new THREE.Color(trim), 0.32);
   if (planes.length > 1) planes.push(() => (max - min) * slope / 2 - 0.09);
   const at = (p, h) => [p.x, y + h, p.y];
+  // Scaled roof adapters expose face() only, so keep it as their fallback.
+  const sheet = (block.sheet ?? block.face).bind(block);
   // At a hip corner or gable end a clipped quad can collapse into a
   // triangle. Drop coincident corners before computing flat normals.
   const roofFace = (color, ...points) => {
@@ -246,7 +248,7 @@ function roof(block, ring, axis, y, type, paint, wall) {
       const prev = points.at(i - 1);
       return Math.hypot(x - prev[0], h - prev[1], z - prev[2]) > 0.0001;
     });
-    if (distinct.length >= 3) block.face(color, ...distinct);
+    if (distinct.length >= 3) sheet(color, ...distinct);
   };
   const triangles = THREE.ShapeUtils.triangulateShape(outline, []);
   for (const indices of triangles) {

@@ -4,7 +4,8 @@
 // The overhead survey shows where fixtures stand, not how tall they are.
 // Heights, sections, colors, rail spacing and entry positions are estimates.
 import * as THREE from 'three';
-import {lowerPoint, LOWER_COURTS} from './lower-courts.js';
+import {LOWER_COURTS} from './lower-courts.js';
+import {lowerPoint, LOWER_RAIL} from './lower-plan.js';
 
 export const LOWER_EQUIPMENT = Object.freeze({
   measured: 'plan positions', estimated: 'heights, profiles, colors, rail spacing, entry gaps',
@@ -12,16 +13,7 @@ export const LOWER_EQUIPMENT = Object.freeze({
   basketball: Object.freeze(LOWER_COURTS.basketball.map(([u, v]) => Object.freeze({u, v, half: 13.25}))),
   volleyball: Object.freeze(LOWER_COURTS.volleyball.map(([u, v]) => Object.freeze({u, v, reach: 5.25, top: 2.43, bottom: 1.43, sag: .02, post: 2.55}))),
   tennis: Object.freeze(LOWER_COURTS.tennis.map(([u, v]) => Object.freeze({u, v, reach: 6.4, top: 1.07, bottom: .12, sag: .15, post: 1.12}))),
-  rail: Object.freeze({
-    height: 1.15, bay: 2.9,
-    // Straight runs [u, v] to [u, v]. The spaces between them are entry gaps.
-    runs: Object.freeze([
-      [[-34.2, 14], [-14.9, 14]],
-      [[-14.9, 14], [-14.9, 21]], [[-14.9, 23.4], [-14.9, 61]], [[-14.9, 63.4], [-14.9, 87]],
-      [[-14.9, 87], [-34.2, 87]],
-      [[-34.2, 87], [-34.2, 53.2]], [[-34.2, 50.8], [-34.2, 14]],
-    ]),
-  }),
+  rail: LOWER_RAIL,
 });
 
 const STEEL = 0xe4e4da, BOARD = 0xf1f0e8, TRIM = 0x8d9490, RIM = 0xb9573a;

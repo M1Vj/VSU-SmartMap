@@ -5,10 +5,9 @@
 // Slabs, colours and main lines are measured. Line width, dash spacing, slab
 // tone, dot and small-circle placement are estimates.
 import { Vector2 } from 'three';
+import { lowerPoint } from './lower-plan.js';
 
-// Metres on the court grid: u runs along the short side of the Sports Center,
-// v away from the avenue.
-export const lowerPoint = (u, v) => [-199.2 + .85714 * u + .515084 * v, 145.5 - .515084 * u + .85714 * v];
+export { lowerPoint };
 
 export const LOWER_COURTS = Object.freeze({
   zones: Object.freeze(['z-191787036', 'z-1059345533', 'z-1059345534', 'z-1059345535']),

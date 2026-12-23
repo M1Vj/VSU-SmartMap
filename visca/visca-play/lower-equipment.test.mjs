@@ -1,9 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
 import {registerHooks} from 'node:module';
 import {campusRoutes} from './paths.js';
 import {structures} from './sites.js';
 import {STREETLIGHT_POSTS} from './light-plan.js';
+import {canStand,move,PLAYER_RADIUS} from './motion.js';
 import {VSU_ZONES} from '../campus-3d-command/vsu_campus_data.js';
 
 const vendor=new URL('../campus-3d-command/vendor/three/three.module.min.js',import.meta.url).href;
@@ -106,6 +108,35 @@ test('tennis rails follow the pads and leave walkable gaps',()=>{
   }
   for(const [a,b] of LOWER_EQUIPMENT.rail.runs)for(const [u,v] of [a,b]){
     assert.ok(rail.some(q=>Math.hypot(q.u-u,q.v-v)<.06&&q.h<0),'run ends on a post');
+  }
+});
+
+test('the shared rail plan brings no render code into walking',()=>{
+  const read=file=>readFileSync(new URL(file,import.meta.url),'utf8');
+  assert.ok(!/^\s*import\b/m.test(read('lower-plan.js')),'the plan is plain data');
+  for(const name of ["'three'","'./lower-courts.js'","'./lower-equipment.js'"])
+    assert.ok(!read('sites.js').includes(name),`sites.js imports ${name}`);
+});
+
+test('walkers stop at the tennis rails and pass through every entry',()=>{
+  for(const [u,v] of [[-14.9,40],[-34.2,40]])assert.equal(canStand(...lowerPoint(u,v)),false,`rail at ${u},${v} can be walked through`);
+  for(const [[a,b],[d,e]] of LOWER_EQUIPMENT.rail.runs){
+    const n=Math.ceil(Math.hypot(d-a,e-b)/.25);
+    for(let i=0;i<=n;i++){
+      const u=a+(d-a)*i/n,v=b+(e-b)*i/n;
+      assert.equal(canStand(...lowerPoint(u,v)),false,`rail open at ${u},${v}`);
+    }
+  }
+  const walk=(from,to)=>{
+    const [x,z]=lowerPoint(...from),[tx,tz]=lowerPoint(...to),far=Math.hypot(tx-x,tz-z);
+    const player={x,z,vx:0,vz:0,yaw:0};
+    for(let i=0;i<180;i++)move(player,{x:(tx-x)/far,z:(tz-z)/far},1/60);
+    return uv(player.x,player.z);
+  };
+  for(const [u,v,side] of [[-14.9,22.2,1],[-14.9,62.2,1],[-34.2,52,-1]]){
+    for(const d of [-1.5,-1,-.5,0,.5,1,1.5])assert.ok(canStand(...lowerPoint(u+d,v)),`entry at ${u},${v} is shut`);
+    assert.ok((walk([u+side*2,v],[u-side*2,v])[0]-u)*side<-1,`cannot enter at ${u},${v}`);
+    assert.ok((walk([u+side*2,v+8],[u-side*2,v+8])[0]-u)*side>PLAYER_RADIUS,`walked through the rail beside ${u},${v}`);
   }
 });
 

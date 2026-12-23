@@ -1,19 +1,7 @@
 import * as T from 'three';
+import { GATEWAY } from './gateway-plan.js';
 
-// Upper gate, reconstructed from ratios measured on VSU_main_gate_2025.JPG and
-// scaled to the surveyed 24.4 m between pylon centres. Not as-built dimensions.
-// Local x runs along the gate, y up from its grade, +z back to the highway.
-export const GATEWAY = Object.freeze({
-  pylon: Object.freeze({ x: 12.2, plinth: 1.6, bottom: 1.48, top: 1.34, base: 1.7, height: 8.52, rise: .45 }),
-  cutouts: Object.freeze([8.38, 9.14]),
-  portal: Object.freeze({ half: 2.1, height: 6.08 }),
-  lintel: 4.26,
-  post: 7.52,
-  outerPost: 9.63,
-  rails: Object.freeze([2.1, 3.24]),
-  sign: Object.freeze({ y: .92, z: 3.85, width: 3.6, height: 1.32 }),
-  medallion: Object.freeze({ y: 4.1, z: .335, radius: .62 }),
-});
+export { GATEWAY };
 
 const TINT = Object.fromEntries(Object.entries({
   dark: '#234f2b', deep: '#2f6233', maroon: '#6b2436', wine: '#7f2f3f',
@@ -179,7 +167,7 @@ export function buildGateway({ ground: local, box, orb, part, W, mat, clear = ()
     }
   };
 
-  const { pylon, portal, sign, medallion } = GATEWAY;
+  const { pylon, portal, sign, medallion, leaves, fence } = GATEWAY;
 
   // Portal. Compact map views keep the white mesh and drop iron and aqua, so
   // the open screen and the hub behind the seal are white.
@@ -217,7 +205,7 @@ export function buildGateway({ ground: local, box, orb, part, W, mat, clear = ()
     }
 
     // Open iron leaves folded inward beside each lane.
-    for (const x of [2.28, 7.52]) {
+    for (const x of leaves.x) {
       const u = s * x;
       for (let i = 0; i <= 16; i++) {
         const z = -.3 - i * .163, top = 2.67 + .34 * Math.cos(i * .19635), base = local(u, z) + .13;
@@ -225,7 +213,7 @@ export function buildGateway({ ground: local, box, orb, part, W, mat, clear = ()
         part('brass', blade, W(mat(u, base + top + .076, z, 0, .058, .14, .058)));
         if (i < 16) rod('iron', [u, base + top - .17, z], [u, base + top - .17 - .067 * Math.sin((i + .5) * .19635), z - .163], .022);
       }
-      for (const h of [.29, .92, 1.05, 2.43]) box('iron', u, h, -1.6, .069, .052, 2.65);
+      for (const h of [.29, .92, 1.05, 2.43]) box('iron', u, h, leaves.z, .069, .052, leaves.length);
       for (let i = 0; i < 8; i++) for (const a of [-.47, .47])
         part('iron', unit, W(mat(u, .614, -.46 - i * .326, 0, .033, .743, .034, a)));
     }
@@ -259,8 +247,8 @@ export function buildGateway({ ground: local, box, orb, part, W, mat, clear = ()
     }
 
     // Short fence return from the Pasko 2022 photograph.
-    for (let k = 0; k < 2; k++) {
-      const cx = s * (14.55 + 2.2 * k), z = -1, h = local(cx, z);
+    for (let k = 0; k < fence.bays; k++) {
+      const cx = s * (fence.x + fence.bay * k), z = fence.z, h = local(cx, z);
       box('plaster', cx, h + .13, z, 2.2, .55, .27);
       box('white', cx, h + .41, z, 2.2, .08, .31);
       for (const v of [.55, 1.38]) box('iron', cx, h + v, z, 2.2, .044, .044);

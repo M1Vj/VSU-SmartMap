@@ -10,6 +10,7 @@ import {
   getCoastlineX,
 } from '../campus-3d-command/vsu_campus_data.js';
 import {solidFootprints,VSU_GATES} from './sites.js';
+import {GATEWAY_SOLIDS} from './gateway-plan.js';
 
 export const PLAYER_RADIUS = 0.5;
 export const WALK_SPEED = 7;
@@ -90,14 +91,14 @@ function isOpenFieldEntry(entry) {
 function buildColliderIndex() {
   const colliders = [];
 
+  // Offsets are [x, z, half width, half depth], or [x, z, radius] when round.
+  const lowerGate = [[0,0,2.15,.85],...[-1,1].flatMap(s =>
+    [[s*2.26,1.45,.09,1.45],[s*7.55,1.45,.09,1.45],[s*7.78,0,.16,.23],[s*9.85,0,.16,.23]])];
   const gates = Object.values(VSU_GATES).flatMap(g =>
-    [[0,0,2.15,.85],...(g.id==='upper-main'?[[0,3.85,2,.2],[-12.2,0,1.48,1.48],[12.2,0,1.48,1.48],
-      ...[-1,1].map(sign=>[sign*15.65,-1,2.34,.15]),
-      ...[-7.52,-2.28,2.28,7.52].map(x=>[x,-1.38,.04,1.4])]:
-      [[-2.26,1.45,.09,1.45],[2.26,1.45,.09,1.45],[-7.55,1.45,.09,1.45],[7.55,1.45,.09,1.45]]),
-     [-7.78,0,.16,.23],[7.78,0,.16,.23],[-9.85,0,.16,.23],[9.85,0,.16,.23]].map(([x,z,w,d],i)=>({
+    (g.id==='upper-main'?GATEWAY_SOLIDS:lowerGate).map(([x,z,w,d],i)=>({
       id:g.id+'-'+i,
-      pts:[[-w,-d],[w,-d],[w,d],[-w,d]].map(([u,v])=>[
+      pts:(d?[[-w,-d],[w,-d],[w,d],[-w,d]]:Array.from({length:16},(_,k)=>
+        [w*Math.cos(k*Math.PI/8),w*Math.sin(k*Math.PI/8)])).map(([u,v])=>[
         g.archPos.x+(x+u)*g.rightX-(z+v)*g.dirX,
         g.archPos.z+(x+u)*g.rightZ-(z+v)*g.dirZ])
     })));

@@ -8,9 +8,9 @@ const hooks = registerHooks({
     return name === 'three' ? { url: vendor, shortCircuit: true } : next(name, ctx);
   },
 });
-const [T, { ground }, { buildScenery }, { buildGateway, GATEWAY }, { buildBuildings }, { VSU_GATES }] = await Promise.all([
+const [T, { ground }, { buildScenery }, { buildGateway, GATEWAY }, { buildBuildings }, { VSU_GATES }, { canStand, PLAYER_RADIUS }] = await Promise.all([
   import(vendor), import('./world.js'), import('./scenery.js'), import('./gateway.js'),
-  import('./buildings.js'), import('./sites.js'),
+  import('./buildings.js'), import('./sites.js'), import('./motion.js'),
 ]);
 hooks.deregister();
 
@@ -198,5 +198,63 @@ test('the built gate is batched, cheaper than before and keeps its silhouette on
     t.diagnostic(JSON.stringify({ draws: meshes.length, tris }));
   } finally {
     scenery.dispose();
+  }
+});
+
+const standAt = (id) => {
+  const g = VSU_GATES[id];
+  return (x, z) => canStand(g.archPos.x + x * g.rightX - z * g.dirX, g.archPos.z + x * g.rightZ - z * g.dirZ);
+};
+
+test('Walk colliders wrap the solid parts of the drawn upper gate', () => {
+  const stand = standAt('upper-main'), reach = PLAYER_RADIUS + .06;
+  const span = (p) => [p.box.min.x, p.box.max.x, p.box.min.z, p.box.max.z];
+  const pick = (test) => flat.filter((p) => p.box.min.y < .6 && p.box.max.y > .6 && test(p, ...span(p)));
+  const near = (x) => (p, a, b) => Math.abs((a + b) / 2 - x) < .05;
+  for (const s of [-1, 1]) {
+    const posts = [GATEWAY.post, GATEWAY.outerPost].map((x) => pick((p, a, b) => p.key === 'plaster' && near(s * x)(p, a, b)));
+    assert.deepEqual(posts.map((p) => p.length), [1, 1]);
+    for (const [post] of posts) {
+      const [a, b, c, d] = span(post), x = (a + b) / 2;
+      assert.ok(!stand(x, 0), `post ${x} is solid`);
+      assert.ok(!stand(a - .4, 0) && !stand(b + .4, 0), `post ${x} stops a player at its faces`);
+      assert.ok(stand(x, d + reach), `front of post ${x} is open`);
+    }
+    // The clear opening runs between the inner faces of the two posts.
+    const faces = posts.flatMap(([p]) => span(p).slice(0, 2)).map((x) => x * s).sort((a, b) => a - b);
+    for (const x of [faces[1] + reach, 8.3, 8.82, faces[2] - reach]) for (const z of [3, 1, 0, -1.5, -3, -4])
+      assert.ok(stand(s * x, z), `side opening at ${s * x}, ${z}`);
+    for (const x of [3.2, 5, 6.4]) for (const z of [6, 1, 0, -1.6, -4]) assert.ok(stand(s * x, z), `lane at ${s * x}, ${z}`);
+
+    for (const x of [2.28, 7.52]) {
+      const leaf = pick((p, a, b, c, d) => p.key === 'iron' && near(s * x)(p, a, b) && b - a < .1);
+      const from = Math.min(...leaf.map((p) => p.box.min.z)), to = Math.max(...leaf.map((p) => p.box.max.z));
+      assert.ok(!stand(s * x, from + .05) && !stand(s * x, to - .05), `leaf ${x} is solid`);
+      assert.ok(!stand(s * x, from - .4) && stand(s * x, from - reach), `leaf ${x} ends at ${from}`);
+    }
+    const { x, plinth } = GATEWAY.pylon;
+    for (let k = 0; k < 8; k++) {
+      const a = k * Math.PI / 4, at = (r) => stand(s * x + r * Math.cos(a), r * Math.sin(a));
+      assert.ok(!at(plinth + .4), `pylon face ${k} is solid`);
+      if (Math.sin(a) > .1) assert.ok(at(plinth + reach + .04), `pylon ${k} blocks open ground`);
+    }
+    assert.ok(!stand(s * 16, -1), 'fence return is solid');
+  }
+  const portal = union(pick((p, a, b) => p.key === 'iron' && a > -2.2 && b < 2.2 && Math.abs(p.box.min.z + p.box.max.z) < .01 && b - a > .13));
+  const sign = union(pick((p, a, b, c) => p.key === 'green'));
+  for (const { min, max } of [portal, sign]) {
+    const mid = (min.z + max.z) / 2;
+    for (const z of [min.z, max.z]) {
+      const out = Math.sign(z - mid);
+      assert.ok(!stand(0, z + out * .4) && stand(0, z + out * (reach + .07)), `face at ${z}`);
+    }
+  }
+});
+
+test('the lower gate keeps its own colliders', () => {
+  const stand = standAt('lower-campus');
+  for (const s of [-1, 1]) {
+    for (const [x, z] of [[7.78, 0], [9.85, 0], [8.3, 0], [2.26, 1.45], [7.55, 1.45], [0, 1.2]]) assert.ok(!stand(s * x, z), `${s * x}, ${z}`);
+    for (const [x, z] of [[8.82, 0], [5, 0], [5, 2], [5, -2]]) assert.ok(stand(s * x, z), `${s * x}, ${z}`);
   }
 });

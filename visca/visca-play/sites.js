@@ -2,6 +2,7 @@ import {VSU_BUILDINGS,VSU_ROADS,VSU_GATES as pins} from '../campus-3d-command/vs
 import {greenhouses,shelters,fields,woods,ponds} from './survey.js';
 import {collisionRings,addEntranceObstacles} from './walk-sites.js';
 import {FRAME, FENCE_RUNS, LOW_RAIL_RUNS, FLOOD_POLES} from './court-plan.js';
+import {lowerPoint, LOWER_RAIL} from './lower-plan.js';
 import {STREETLIGHT_COLLIDERS} from './light-plan.js';
 import {smartMapEdges} from './smartmap-edges.js';
 
@@ -106,6 +107,10 @@ obstacle(animalFence,-4.08,0,1.93,.18);
 obstacle(animalFence,-5.85,-1.05,.16,1.05);
 obstacle(animalFence,7.915,0,5.765,.18);
 for(const s of [-1,1])obstacle(animalFence,s*2.36,-1,.18,1);
+// Tennis rails on the lower courts, drawn from the same runs in lower-equipment.js.
+for(const [[a,b],[c,d]] of LOWER_RAIL.runs){
+  obstacle(lowerPoint,(a+c)/2,(b+d)/2,Math.abs(c-a)/2+.045,Math.abs(d-b)/2+.045);
+}
 // Corridor streetlight footings and EcoPark benches share footprints with light-plan.js.
 for(const {id,pts} of STREETLIGHT_COLLIDERS)walkObstacles.push({id,pts});
 export const solidFootprints=[...structures.filter(b=>!shelters[b.id]).flatMap(collisionRings),...walkObstacles,
