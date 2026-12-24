@@ -9,7 +9,7 @@ const hooks = registerHooks({
   },
 });
 
-const [T, { ground }, { floorAt }, {
+const [T, { ground }, { floorAt, buildCampusWorld }, {
   makeMapView,
   createMapCamera,
   COMPACT_VIEWPORT_MAX_SHORT_PX,
@@ -1338,6 +1338,83 @@ test('the canopy tone comparison rejects empty, nonfinite and black samples', ()
   for (const bad of [[0, 0, 0], [0, 0, 0.1], [NaN, 0.2, 0.05], [0.1, 0.2, Infinity]]) {
     assert.throws(() => toneMisses(bad, good, 0.1), /invalid tone/, `rendered ${bad}`);
     assert.throws(() => toneMisses(good, bad, 0.1), /invalid tone/, `reference ${bad}`);
+  }
+});
+
+test('desktop pans skip off-screen ground in one draw without losing a visible triangle', (t) => {
+  const prevDpr = Object.getOwnPropertyDescriptor(globalThis, 'devicePixelRatio');
+  Object.defineProperty(globalThis, 'devicePixelRatio', { value: 2, configurable: true, writable: true });
+  const names = ['Visca hillside and beach', 'Visca roads, walks and athletic ovals', 'Visca research plots and ponds'];
+  const source = new Map();
+  const stub = makeStubRenderer();
+  // Pack each index triple into 63 bits, so equal lists mean equal triangles.
+  const triangleKeys = (a) => {
+    const keys = new BigUint64Array(a.length / 3);
+    const words = new Uint32Array(keys.buffer);
+    const little = new Uint8Array(Uint32Array.of(1).buffer)[0];
+    for (let i = 0, k = 0; i < a.length; i += 3, k += 2) {
+      const [p, q, r] = [a[i], a[i + 1], a[i + 2]];
+      if ((p | q | r) >>> 21) throw new RangeError('vertex index needs more than 21 bits');
+      words[k + (little ? 1 : 0)] = p << 10 | q >>> 11;
+      words[k + (little ? 0 : 1)] = (q & 2047) << 21 | r;
+    }
+    return keys.sort();
+  };
+  assert.notDeepEqual(triangleKeys([400000, 7, 8]), triangleKeys([400000, 7, 9]));
+  assert.notDeepEqual(triangleKeys([400000, 7, 8]), triangleKeys([400000, 8, 7]));
+  let view;
+  try {
+    view = makeMapView({ clientWidth: 1440, clientHeight: 900, width: 1440, height: 900 }, new AbortController().signal, {
+      renderer: stub.renderer,
+      world: (scene) => {
+        const built = buildCampusWorld(scene, { includeStudents: false });
+        for (const name of names) source.set(name, triangleKeys(scene.getObjectByName(name).geometry.index.array));
+        return built;
+      },
+    });
+    const pose = { x: 24, z: -10, mpp: 0.35, bearing: 0.2, tilt: 0.78, dt: 0.016, time: 0, player: null };
+    view.render({ ...pose, interacting: false });
+    const meshes = names.map((name) => stub.scene.getObjectByName(name));
+    const total = meshes.reduce((sum, mesh) => sum + mesh.geometry.index.count / 3, 0);
+    meshes.forEach((mesh, i) => {
+      assert.ok(mesh.isMesh, `${mesh.name} stays one mesh`);
+      assert.equal(mesh.castShadow, false, 'skipped ground cannot remove a shadow');
+      assert.deepEqual(triangleKeys(mesh.geometry.index.array), source.get(names[i]), `${mesh.name} keeps every triangle once`);
+    });
+
+    const matrix = new T.Matrix4(), frustum = new T.Frustum(), v = new T.Vector3(), box = new T.Box3();
+    let time = 0;
+    for (const [mpp, limit] of [[0.2, 0.35], [0.35, 0.5], [0.6, 0.65], [2.3, 1]]) {
+      let most = 0;
+      for (const [x, z, bearing, tilt] of [[24, -10, 0.2, 0.78], [430, -60, 0.8, 0], [-180, 120, 2.4, 0.78]]) {
+        const drawn = [true, false].map((interacting) => {
+          view.render({ ...pose, x, z, mpp, bearing, tilt, interacting, time: time += 0.016 });
+          return meshes.map(({ geometry }) => ({ ...geometry.drawRange }));
+        });
+        assert.deepEqual(drawn[0], drawn[1], 'ground does not change when the map settles');
+        const { camera } = stub;
+        frustum.setFromProjectionMatrix(matrix.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse));
+        let submitted = 0;
+        meshes.forEach((mesh, i) => {
+          const { start, count } = drawn[0][i];
+          submitted += count / 3;
+          const a = mesh.geometry.index.array, p = mesh.geometry.attributes.position;
+          for (let k = 0; k < a.length; k += 3) {
+            if (k >= start && k < start + count) continue;
+            box.makeEmpty();
+            for (let j = k; j < k + 3; j++) box.expandByPoint(v.fromBufferAttribute(p, a[j]).applyMatrix4(mesh.matrixWorld));
+            if (frustum.intersectsBox(box)) assert.fail(`${mesh.name} skips visible ground at ${x},${z}, ${mpp} m/px`);
+          }
+        });
+        most = Math.max(most, submitted);
+      }
+      t.diagnostic(`${mpp} m/px: at most ${most} of ${total} ground triangles over 3 poses, 3 draws`);
+      assert.ok(most <= total * limit, `${most} of ${total} ground triangles submitted at ${mpp} m/px`);
+    }
+  } finally {
+    view?.dispose();
+    if (prevDpr) Object.defineProperty(globalThis, 'devicePixelRatio', prevDpr);
+    else delete globalThis.devicePixelRatio;
   }
 });
 

@@ -84,12 +84,12 @@ export function openShelter(kit, width, depth, kind) {
   for (let i = 1; i < zs.length; i++) {
     const a = zs[i - 1],
       q = zs[i];
-    f(roof[i - 1], p(-X, a), p(X, a), p(X, q), p(-X, q));
+    kit.sheet(roof[i - 1], p(-X, a), p(X, a), p(X, q), p(-X, q));
     for (const x of [-X, X]) fascia(p(x, a), p(x, q));
     const N = Math.ceil(width / 1.2);
     for (let j = 1; j < N; j++) {
       const x = -X + (2 * X * j) / N;
-      f(roof[1], p(x, a, 0.016), p(x + 0.035, a, 0.016), p(x + 0.035, q, 0.016), p(x, q, 0.016));
+      kit.sheet(roof[1], p(x, a, 0.016), p(x + 0.035, a, 0.016), p(x + 0.035, q, 0.016), p(x, q, 0.016));
     }
   }
   for (const z of [-Z, Z]) fascia(p(-X, z), p(X, z));

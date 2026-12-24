@@ -1846,6 +1846,95 @@ test('phone pinch bursts share one motion buffer until the fingers have been qui
   }
 });
 
+test('a finger landing before the map sharpens keeps full-quality work out of the next pan', (t) => {
+  const { dom, el, frames, touch } = makeTouchMap(410, 805);
+  const full = () => frames.filter(f => !f.interacting).length;
+  // A slow drag ends without a fling, so sharpening is due 160 ms after release.
+  const slowDrag = (id) => {
+    touch('pointerdown', id, 100);
+    touch('pointermove', id, 140);
+    dom.stepFrames(1);
+    dom.stepTime(100);
+    touch('pointerup', id, 140);
+  };
+  let ahead = 0;
+  for (let i = 1; i <= 5; i++) {
+    slowDrag(i);
+    dom.stepTime(136);
+    frames.length = 0;
+    // The next finger rests inside the tap tolerance across that deadline.
+    touch('pointerdown', 10 + i, 140);
+    touch('pointermove', 10 + i, 142);
+    dom.stepTime(48);
+    ahead += full();
+    touch('pointermove', 10 + i, 160);
+    dom.stepFrames(1);
+    assert.equal(frames.at(-1).interacting, true);
+    dom.stepTime(100);
+    touch('pointerup', 10 + i, 160);
+    dom.stepTime(400);
+    assert.equal(frames.at(-1).interacting, false);
+  }
+  t.diagnostic(`${ahead} full-quality frames started ahead of 5 pans`);
+  assert.equal(ahead, 0);
+
+  // A resting finger still gets a sharp map, once, within 280 ms of contact.
+  slowDrag(30);
+  dom.stepTime(136);
+  frames.length = 0;
+  touch('pointerdown', 31, 140);
+  dom.stepTime(304);
+  assert.equal(full(), 1);
+  touch('pointerup', 31, 140);
+  dom.stepTime(400);
+  assert.equal(frames.length, 1, 'lifting a resting finger draws nothing');
+
+  // Repeated taps cannot postpone sharpening again and again.
+  slowDrag(40);
+  dom.stepTime(136);
+  frames.length = 0;
+  for (let i = 0; i < 4; i++) {
+    touch('pointerdown', 41 + i, 140);
+    dom.stepTime(48);
+    touch('pointerup', 41 + i, 140);
+    dom.stepTime(96);
+  }
+  assert.equal(full(), 1);
+  assert.equal(dom.pendingTimerCount(), 0);
+  el.disconnectedCallback();
+});
+
+test('a steady trackpad zoom sharpens sooner while slow wheel notches stay in one motion buffer', (t) => {
+  const { dom, el, frames } = makeTouchMap(1440, 900);
+  const canvas = el.shadowRoot.querySelector('.vm-canvas');
+  const wheel = (delta) => canvas.dispatchEvent(new dom.FakeEvent('wheel', { deltaY: delta, clientX: 700, clientY: 450 }));
+  const settleAfter = () => {
+    let ms = 0;
+    while (frames.at(-1).interacting && ms < 600) { dom.stepTime(8, 8); ms += 8; }
+    return ms;
+  };
+  const stream = (gaps, delta) => {
+    frames.length = 0;
+    for (const gap of gaps) { wheel(delta); dom.stepTime(gap, 8); }
+    assert.ok(frames.length > 0 && frames.every(f => f.interacting), 'no full-quality frame inside the stream');
+  };
+  dom.stepTime(400);
+  stream(Array(30).fill(16), 2);
+  const trackpad = settleAfter() + 16;
+  // Momentum events spread out before they stop.
+  stream([...Array(20).fill(16), 24, 32, 48, 64, 88], -2);
+  settleAfter();
+  // Notched wheels: even, then two quick notches before a pause.
+  stream([120, 200, 240, 120, 200, 240, 200], 30);
+  const notched = settleAfter() + 200;
+  stream([24, 24, 240, 24, 24, 240, 200], -30);
+  settleAfter();
+  t.diagnostic(`sharp after ${trackpad} ms for a trackpad, ${notched} ms for notches`);
+  assert.ok(trackpad <= 192, `trackpad waited ${trackpad} ms`);
+  assert.ok(notched >= 280 && notched <= 312, `notches waited ${notched} ms`);
+  el.disconnectedCallback();
+});
+
 test('a zero-duration first frame preserves a quick swipe until time advances', () => {
   const engine = createMapEngine();
   engine.init({ ...toMap({ x: 0, z: 0 }), initialTilt: 0.6, mpp: 2.3 });

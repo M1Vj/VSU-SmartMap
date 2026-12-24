@@ -61,9 +61,11 @@ function wall({block,ring},i,y,h,color){
   block.face(color,[b.x,y,b.y],[a.x,y,a.y],[a.x,h,a.y],[b.x,h,b.y]);
 }
 function hip({ring,axis,roof,block},top,color,scale){
-  const cap={face(tint,...pts){
-    block.face(tint,...pts.map(([x,y,z])=>[x,top+(y-top)*scale,z]));
-  }};
+  const lower=pts=>pts.map(([x,y,z])=>[x,top+(y-top)*scale,z]);
+  const cap={
+    face:(tint,...pts)=>block.face(tint,...lower(pts)),
+    sheet:(tint,...pts)=>block.sheet(tint,...lower(pts))
+  };
   roof(cap,ring,axis,top,'hip',color,white);
 }
 function openings(spec,i,base,levels,trim,pitch=3.2){

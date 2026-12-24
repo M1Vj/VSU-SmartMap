@@ -5,7 +5,7 @@
 
 import { fromMap, toMap } from './campus.js';
 import { sanitizePinColor } from './map-labels.js';
-import { move, nearestOpen, WORLD_BOUNDS } from './motion.js';
+import { move, walkStart, WORLD_BOUNDS } from './motion.js';
 
 export const MIN_MPP = 0.06;
 export const MAX_MPP = 6.0;
@@ -508,7 +508,7 @@ export function createMapEngine() {
 
     if (next) {
       followStopped = cancelFollowByUser();
-      const open = nearestOpen(cam.x, cam.z);
+      const open = walkStart(cam.x, cam.z);
       walkPlayer.x = open.x;
       walkPlayer.z = open.z;
       walkPlayer.vx = 0;

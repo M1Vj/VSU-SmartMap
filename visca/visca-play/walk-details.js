@@ -308,7 +308,7 @@ export function atiFront({box,face,beam}) {
   D(trim,0,3.29,16,.30,.101,.24);
   D(blue,0,3.48,16,.065,.21,.34); }
 
-export function apartFront({box,beam,face,cyl}){
+export function apartFront({box,beam,face,sheet,cyl}){
   const mint=0xa0c8b4,white=0xe8e8df,green=0xb7cf96,roof=0x345c83;
   const wood=0x634231,e=3.06,r=4.62,W=5.775,F=.48,B=-11.02;
   for(const x of [-4.62,0,4.62]){
@@ -319,7 +319,7 @@ export function apartFront({box,beam,face,cyl}){
   box(mint,0,2.94,-.02,9.52,.24,.35);
   for(const s of [-1,1]){
     const x=s*W;
-    face(roof,[0,r,F],[x,e,F],[x,e,B],[0,r,B]);
+    sheet(roof,[0,r,F],[x,e,F],[x,e,B],[0,r,B]);
     face(white,[0,r-.115,F],[0,r-.115,B],[x,e-.115,B],[x,e-.115,F]);
     face(white,[0,r,F],[0,r-.115,F],[x,e-.115,F],[x,e,F]);
     box(white,x-s*.06,e-.053,(F+B)/2,.10,.11,F-B);

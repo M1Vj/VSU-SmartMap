@@ -534,14 +534,14 @@ export function travelerPalm({box,beam,face,cyl}) {
   }
 }
 
-export function hostelPortico({box,beam,face,cyl}) {
+export function hostelPortico({box,beam,face,sheet,cyl}) {
   const blue=0x2185ae,dark=0x146386,white=0xede9d9;
   const a=-4.9,b=.85,y=x=>5.46-.545*Math.abs(x);
   const p=(x,z,h=0)=>[x,y(x)+h,z];
   for(const s of [-1,1]){
     const e=4*s;
-    face(blue,p(0,a),p(e,a),p(e,b),p(0,b));
-    face(0x547d83,p(0,b,-.075),p(e,b,-.075),p(e,a,-.075),p(0,a,-.075));
+    sheet(blue,p(0,a),p(e,a),p(e,b),p(0,b));
+    sheet(0x547d83,p(0,b,-.075),p(e,b,-.075),p(e,a,-.075),p(0,a,-.075));
     for(const z of [a,b])
       face(dark,p(0,z),p(e,z),p(e,z,-.075),p(0,z,-.075));
     face(dark,p(e,a),p(e,b),p(e,b,-.075),p(e,a,-.075));

@@ -67,7 +67,7 @@ export function seaFront(kit, width, stairSide = -1) {
   kit.face(0x6d5945,[-rake,3.48,.32],peak,[rake,3.48,.32]);
   for(const s of [-1,1]){
     const edge=[s*rake,3.48,.32];
-    kit.face(blue,edge,peak,[0,ridge,-19.9],[s*rake,3.48,-19.9]);
+    kit.sheet(blue,edge,peak,[0,ridge,-19.9],[s*rake,3.48,-19.9]);
     kit.face(0xa19e81,[0,3.48,-19.9],[0,ridge,-19.9],[s*rake,3.48,-19.9]);
     beam(white,peak,edge,.145);
     for(let i=1;i<18;i++){
@@ -85,7 +85,7 @@ export function seaFront(kit, width, stairSide = -1) {
     kit.face(0xadab98,a,o,c);
   }
   const y = (z) => 2.95 + riseRoof * (1 - z / eave);
-  kit.face(blue, [-W, y(0), 0], [W, y(0), 0], [W, y(eave), eave], [-W, y(eave), eave]);
+  kit.sheet(blue, [-W, y(0), 0], [W, y(0), 0], [W, y(eave), eave], [-W, y(eave), eave]);
   beam(white, [-W, y(eave) - 0.05, eave], [W, y(eave) - 0.05, eave], 0.1);
   const seams = Math.max(1, Math.floor(width / 0.39));
   for (let i = 1; i < seams; i++) {
