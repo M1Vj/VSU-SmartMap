@@ -914,6 +914,73 @@ function chunkStaticSurface(mesh, { tileKey, isCoarse }) {
   };
 }
 
+// Order one large ground mesh into west-to-east columns, then draw only the span
+// between the first and last column in view. It stays one mesh and one draw, and
+// no visible triangle changes. Shadow casters are left alone because the shadow
+// pass can need ground that the camera cannot see.
+function spanColumn(x) {
+  if (x < -1024) return Math.floor((x + 1024) / 1024);
+  if (x >= 1536) return 40 + Math.floor((x - 1536) / 1024);
+  return Math.floor((x + 1024) / 64);
+}
+function createSurfaceSpan(mesh) {
+  const geo = mesh?.geometry;
+  const idxArr = geo?.index?.array;
+  const posArr = geo?.attributes?.position?.array;
+  if (!idxArr || !posArr || idxArr.length < 6000 || mesh.castShadow || geo.groups?.length > 0) return null;
+
+  // Cells split each column north to south so distant hills get tight bounds.
+  const triCount = (idxArr.length / 3) | 0;
+  const cells = new Map();
+  const cellOf = new Array(triCount);
+  for (let t = 0; t < triCount; t++) {
+    const a = idxArr[t * 3] * 3, b = idxArr[t * 3 + 1] * 3, c = idxArr[t * 3 + 2] * 3;
+    const column = spanColumn((posArr[a] + posArr[b] + posArr[c]) / 3);
+    const cz = (posArr[a + 2] + posArr[b + 2] + posArr[c + 2]) / 3;
+    const row = Math.abs(cz) < 1024 ? Math.floor(cz / 256) : Math.sign(cz) * (8 + Math.floor(Math.abs(cz) / 1024));
+    const key = column * 4096 + row;
+    let cell = cells.get(key);
+    if (!cell) cells.set(key, cell = { key, start: 0, count: 0, cursor: 0, box: new T.Box3() });
+    cellOf[t] = cell;
+    cell.count += 3;
+    const { min, max } = cell.box;
+    for (let j = 0; j < 3; j++) {
+      const o = j === 0 ? a : j === 1 ? b : c;
+      const x = posArr[o], y = posArr[o + 1], z = posArr[o + 2];
+      if (x < min.x) min.x = x;
+      if (y < min.y) min.y = y;
+      if (z < min.z) min.z = z;
+      if (x > max.x) max.x = x;
+      if (y > max.y) max.y = y;
+      if (z > max.z) max.z = z;
+    }
+  }
+  const ordered = [...cells.values()].sort((a, b) => a.key - b.key);
+  let offset = 0;
+  for (const cell of ordered) {
+    cell.start = cell.cursor = offset;
+    offset += cell.count;
+    cell.box.applyMatrix4(mesh.matrixWorld);
+  }
+  const sorted = new idxArr.constructor(idxArr.length);
+  for (let t = 0; t < triCount; t++) {
+    const cell = cellOf[t];
+    for (let j = 0; j < 3; j++) sorted[cell.cursor++] = idxArr[t * 3 + j];
+  }
+  idxArr.set(sorted);
+  geo.index.needsUpdate = true;
+
+  return {
+    cullFrustum(frustum) {
+      let first = 0, last = ordered.length - 1;
+      while (first <= last && !frustum.intersectsBox(ordered[first].box)) first++;
+      while (last > first && !frustum.intersectsBox(ordered[last].box)) last--;
+      if (first > last) geo.setDrawRange(0, 0);
+      else geo.setDrawRange(ordered[first].start, ordered[last].start + ordered[last].count - ordered[first].start);
+    },
+  };
+}
+
 function createLandmarkDetailLod(mesh, rainTree = false) {
   const geo = mesh?.geometry;
   const idxAttr = geo?.index;
@@ -1141,6 +1208,9 @@ export function makeMapView(canvas, signal, options = {}) {
     surfaceChunks.push(plotsChunked);
     detailSurfaceChunks.push(plotsChunked);
   }
+  const surfaceSpans = compactViewport
+    ? []
+    : [terrainMesh, roadsMesh, plotsMesh].map(createSurfaceSpan).filter(Boolean);
 
   // Index building block world AABBs for exact Box3 camera-frustum culling when shadows are off.
   const buildingBlocks = [];
@@ -1603,11 +1673,14 @@ export function makeMapView(canvas, signal, options = {}) {
     for (let i = 0; i < detailSurfaceChunks.length; i++) {
       detailSurfaceChunks[i].setCoarse(coarseGround);
     }
-    if (surfaceChunks.length > 0 || (!shadowsEnabled && buildingBlocks.length > 0)) {
+    if (surfaceChunks.length > 0 || surfaceSpans.length > 0 || (!shadowsEnabled && buildingBlocks.length > 0)) {
       cullProjScreen.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
       cullFrustum.setFromProjectionMatrix(cullProjScreen);
       for (let i = 0; i < surfaceChunks.length; i++) {
         surfaceChunks[i].cullFrustum(cullFrustum);
+      }
+      for (let i = 0; i < surfaceSpans.length; i++) {
+        surfaceSpans[i].cullFrustum(cullFrustum);
       }
       if (!shadowsEnabled) {
         for (let i = 0; i < buildingBlocks.length; i++) {

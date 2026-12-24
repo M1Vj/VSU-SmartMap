@@ -194,6 +194,8 @@ export function mountMapMode(root, host, deps = {}) {
   let streamSource = null;
   let lastInteractionTime = 0;
   let lastRenderedInteracting = false;
+  let contactHeld = false;
+  let wheelGap = settleDelay;
 
   // Input state
   const keys = new Set();
@@ -305,6 +307,7 @@ export function mountMapMode(root, host, deps = {}) {
     streamActive = false;
     streamSource = null;
     lastInteractionTime = 0;
+    contactHeld = false;
   }
 
   function armSettleTimer(delay = settleDelay) {
@@ -325,10 +328,30 @@ export function mountMapMode(root, host, deps = {}) {
 
   function markInteraction(source) {
     if (disposed || contextLost || !view || doc?.hidden) return;
+    const time = now();
+    let delay = settleDelay;
+    if (source === 'wheel') {
+      // A trackpad sends events every frame, so a short silence already means it
+      // stopped. Trust that only after a dense stream has lasted as long as the
+      // normal wait. Notched wheels and slowing momentum keep the longer delay.
+      const gap = time - lastInteractionTime;
+      wheelGap = streamActive && streamSource === 'wheel' ? Math.max(gap, wheelGap - gap) : settleDelay;
+      delay = Math.min(settleDelay, Math.max(TOUCH_RELEASE_SETTLE_MS, wheelGap * 4));
+    }
+    contactHeld = false;
     streamActive = true;
     streamSource = source;
-    lastInteractionTime = now();
-    armSettleTimer();
+    lastInteractionTime = time;
+    armSettleTimer(delay);
+  }
+
+  // A finger can land just before the map sharpens. Hold that slow frame back so
+  // it does not run ahead of the drag. One hold per gesture keeps a resting
+  // finger or repeated taps from leaving the map soft.
+  function holdSettleForContact() {
+    if (!lastRenderedInteracting || contactHeld) return;
+    markInteraction('pointer');
+    contactHeld = true;
   }
 
   function endInteractionPromptly(source = null) {
@@ -884,6 +907,7 @@ export function mountMapMode(root, host, deps = {}) {
         // Catch the current fling on contact, before the next drag clears tap slop.
         const caughtFling = pointers.size === 0 && engine.stopInertia();
         if (caughtFling) markInteraction('pointer');
+        else if (pointers.size === 0) holdSettleForContact();
         if (!pinTouch && typeof canvas.focus === 'function') {
           canvas.focus({ preventScroll: true });
         }

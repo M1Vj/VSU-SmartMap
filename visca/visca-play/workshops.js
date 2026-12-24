@@ -266,7 +266,7 @@ function extensionPorch(side, top, wall, ground) {
   block.face(green, at(m-wide,eave,front), at(m+wide,eave,front), at(m,peak,front));
   for (const sign of [-1,1]) {
     const end = m+sign*3.2, low = eave-.1;
-    const turn = (color, ...points) => block.face(color, ...(sign > 0 ? points : points.reverse()));
+    const turn = (color, ...points) => block.sheet(color, ...(sign > 0 ? points : points.reverse()));
     // Run the sheets back until they disappear beneath the main pitch.
     turn(0x1d7745, at(m,peak+.08,1.16), at(end,low+.08,1.16), at(end,low+.08,-4.8), at(m,peak+.08,-4.8));
     turn(white, at(m,peak-.1,1.16), at(end,low-.1,1.16), at(end,low+.08,1.16), at(m,peak+.08,1.16));
@@ -574,12 +574,10 @@ export function workshops(spec) {
   else {
     // Scale only the rise of the shared hip generator for low metal roofs.
     const rise = site.rise ?? 1;
-    const cap = rise === 1 ? block : {
-      face(color, ...points) {
-        const tint = site.soffit && color === roofTrim ? site.soffit : color;
-        block.face(tint, ...points.map(([x, y, z]) => [x, top + (y - top) * rise, z]));
-      },
-    };
+    const lowered = draw => (color, ...points) => block[draw](
+      site.soffit && color === roofTrim ? site.soffit : color,
+      ...points.map(([x, y, z]) => [x, top + (y - top) * rise, z]));
+    const cap = rise === 1 ? block : { face: lowered('face'), sheet: lowered('sheet') };
     const outline = site.eave ? offsetRing(ring, site.eave) : ring;
     roof(cap, outline, axis, top, site.draw === farm ? 'flat' : site.draw === blueHall ? 'gable' : 'hip', site.paint, site.wall);
     site.weather?.(block, hipSurface(outline, axis, top, rise));

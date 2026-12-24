@@ -1,6 +1,7 @@
 import {frontage} from './model-kit.js';
 import {conventionEntry} from './frontages.js';
 import {marketFront} from './market-lab.js';
+import {landmarkRoofs} from './landmark-roofs.js';
 import * as THREE from 'three';
 
 // CCW vertex numbers refer to vsu_campus_data.js after buildings.js normalizes
@@ -66,7 +67,7 @@ function pitched(block, polygon, opposite, eave, rise, color, inset = 0, end = c
   const at = (p, h) => [p.x, h, p.y];
   const near = mix(a, b, inset), far = mix(b, a, inset);
   for (const [i, peak] of [[0, near], [opposite, far]]) {
-    block.face(inset ? color : end, at(polygon[i], eave), at(peak, eave + rise), at(polygon[i + 1], eave));
+    block.sheet(inset ? color : end, at(polygon[i], eave), at(peak, eave + rise), at(polygon[i + 1], eave));
   }
   // Join every eave segment to the ridge. Triangulating in plan alone can
   // leave flat patches at the hospital's stepped wall returns.
@@ -74,9 +75,9 @@ function pitched(block, polygon, opposite, eave, rise, color, inset = 0, end = c
     const mid = Math.floor(edge.length / 2);
     const s = at(start, eave + rise), t = at(finish, eave + rise);
     for (let i = 1; i < edge.length; i++) {
-      block.face(color, at(edge[i - 1], eave), i <= mid ? s : t, at(edge[i], eave));
+      block.sheet(color, at(edge[i - 1], eave), i <= mid ? s : t, at(edge[i], eave));
     }
-    block.face(color, at(edge[mid], eave), s, t);
+    block.sheet(color, at(edge[mid], eave), s, t);
   }
   slope(polygon.slice(1, opposite + 1), near, far);
   slope(polygon.slice(opposite + 1).concat(polygon[0]), far, near);
@@ -118,6 +119,7 @@ function hospital(block, p, sides, floor, drop) {
 }
 
 function oldVac(block, p, sides, floor) {
+  const sheet = landmarkRoofs['b-360091948'];
   sides.forEach((side, i) => {
     const { width: w, panel, box, point } = side;
     const d = i === 2 ? -2.6 : 0;
@@ -145,7 +147,7 @@ function oldVac(block, p, sides, floor) {
     block.face(cream, point(c - 4, 7.4), point(c, 10.2), point(c + 4, 7.4));
     for (const sign of [-1, 1]) {
       const slope = [point(c + sign * 4, 7.4), point(c, 10.2), point(c, 10.2, -6), point(c + sign * 4, 7.4, -6)];
-      block.face(terra, ...(sign > 0 ? slope : slope.reverse()));
+      block.face(sheet,...(sign > 0 ? slope : slope.reverse()));
     }
     block.face(cream, point(c + 4, 7.4, -6), point(c, 10.2, -6), point(c - 4, 7.4, -6));
     for (let j = 0; j < 4; j++) {
@@ -154,7 +156,7 @@ function oldVac(block, p, sides, floor) {
     }
   });
   for (const wing of [[0, 1, 2, 9, 10, 11], [9, 2, 3, 8], [6, 7, 8, 3, 4, 5]]) {
-    pitched(block, wing.map(i => p[i]), wing.length - 2, floor + 7.4, 3.6, terra, 0.3);
+    pitched(block, wing.map(i => p[i]), wing.length - 2, floor + 7.4, 3.6, sheet, 0.3);
   }
 }
 
@@ -231,7 +233,7 @@ function church(block, p, sides, floor) {
     tower.forEach((a, k) => {
       const b = tower[(k + 1) % 4], side = wall(block, a, b, floor);
       side.arch(shadow, side.width / 2, 10.25, 11.74, 1.01, 0.05);
-      block.face(green, [a.x, floor + 13.5, a.y], point(x, 18.7, d), [b.x, floor + 13.5, b.y]);
+      block.sheet(green, [a.x, floor + 13.5, a.y], point(x, 18.7, d), [b.x, floor + 13.5, b.y]);
     });
     box(gold, x - 0.13, x + 0.13, 18.35, 20.95, d - 0.13, d + 0.13);
     box(gold, x - 0.83, x + 0.83, 19.91, 20.17, d - 0.14, d + 0.14);
@@ -257,7 +259,7 @@ function market(block, p, sides, floor) {
       };
       for (let j = 1; j < bays * 4; j++) {
         const t = j / (bays * 4), u = t + 0.065 / w;
-        block.face(0x388666, strip(t, 0), strip(t, 1), strip(u, 1), strip(u, 0));
+        block.sheet(0x388666, strip(t, 0), strip(t, 1), strip(u, 1), strip(u, 0));
       }
       if (street && l === a) {
         marketFront(block, side, h);

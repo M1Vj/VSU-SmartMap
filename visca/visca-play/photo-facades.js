@@ -49,10 +49,10 @@ function sheet({ block, at, rect }, tints, l, r, [y, d], [v, e], pitch = 0.5) {
   const n = 2 * Math.max(2, Math.round((r-l) / pitch)), step = (r-l) / n;
   for (let i = 0; i < n; i++) {
     const a = l + i*step, b = a+step, h = i%2 ? 0.065 : 0, k = i%2 ? 0 : 0.065;
-    block.face(tints[(i*7 + (i>>2)) % tints.length], at(a,v+h,e), at(b,v+k,e), at(b,y+k,d), at(a,y+h,d));
+    block.sheet(tints[(i*7 + (i>>2)) % tints.length], at(a,v+h,e), at(b,v+k,e), at(b,y+k,d), at(a,y+h,d));
   }
   const t = 0.07;
-  block.face(tints[0], at(l,y-t,d), at(r,y-t,d), at(r,v-t,e), at(l,v-t,e));
+  block.sheet(tints[0], at(l,y-t,d), at(r,y-t,d), at(r,v-t,e), at(l,v-t,e));
   rect(tints[0], l, r, v-t, v+0.065, e);
   block.face(tints[0], at(l,y-t,d), at(l,v-t,e), at(l,v,e), at(l,y,d));
   block.face(tints[0], at(r,v-t,e), at(r,y-t,d), at(r,y,d), at(r,v,e));
@@ -273,9 +273,9 @@ function mulb(side, { floor, bottom, top, storey, wall }) {
   doubleDoor(side, x, 1.15, y+0.12, y+2.62, 0x503728, ivory);
   for (const s of [-1, 1]) windowBay(side, x+s*2.35, 0.62, y+0.95, y+2.5, ivory, 0x38504c, 2);
 
-  block.face(0x2d7048, at(l,eave,reach), at(r,eave,reach), at(x,peak,1.3));
-  block.face(0x327a4e, at(r,eave,reach), at(r,eave), at(x,peak), at(x,peak,1.3));
-  block.face(0x286542, at(l,eave), at(l,eave,reach), at(x,peak,1.3), at(x,peak));
+  block.sheet(0x2d7048, at(l,eave,reach), at(r,eave,reach), at(x,peak,1.3));
+  block.sheet(0x327a4e, at(r,eave,reach), at(r,eave), at(x,peak), at(x,peak,1.3));
+  block.sheet(0x286542, at(l,eave), at(l,eave,reach), at(x,peak,1.3), at(x,peak));
   block.face(0xd8d1b8, at(l,eave-0.18), at(r,eave-0.18), at(r,eave-0.18,reach), at(l,eave-0.18,reach));
   rect(0x1f5437, l, r, eave-0.18, eave, reach);
   block.face(0x1f5437, at(l,eave-0.18), at(l,eave-0.18,reach), at(l,eave,reach), at(l,eave));

@@ -1,6 +1,6 @@
 // VSU street-facing components. Dimensions in metres, +Z toward the viewer.
 // Public photo sources and visually estimated details are listed in LANDMARKS.md.
-export function conventionEntry({ box, beam, face }) {
+export function conventionEntry({ box, beam, face, sheet }) {
   const green = 0x285d45, edge = 0x204737, cream = 0xe9e4cf, gold = 0xb88b3d, shadow = 0x6e7466, inset = 0xc8c7af;
   const W = 6.05, E = 4.94, R = 6.6, F = 10.7;
   for (const s of [-1, 1]) {
@@ -11,7 +11,7 @@ export function conventionEntry({ box, beam, face }) {
       box(gold, x, 4.57, z, 0.68, 0.12, 0.68);
     }
     box(cream, x, 4.73, 5.26, 0.46, 0.2, 10.5);
-    face(green, [0, R, 0], [q, E, 0], [q, E, F], [0, R, F]);
+    sheet(green, [0, R, 0], [q, E, 0], [q, E, F], [0, R, F]);
     face(shadow, [0, R - 0.13, F], [q, E - 0.13, F], [q, E - 0.13, 0], [0, R - 0.13, 0]);
     face(edge, [q, E, F], [q, E, 0], [q, 4.72, 0], [q, 4.72, F]);
     face(edge, [0, R, F], [q, E, F], [q, E - 0.15, F], [0, R - 0.15, F]);

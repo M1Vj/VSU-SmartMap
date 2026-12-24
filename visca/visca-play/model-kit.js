@@ -11,6 +11,12 @@ export function modelKit(block, point){
     emit(color,...corners);
     emit(color,...corners.reverse());
   }
+  // Opaque roofing, however blue. face() may shade the same tint as a window.
+  function sheet(color,...corners){
+    const draw=(block.sheet??block.face).bind(block),placed=corners.map(p=>point(...p));
+    draw(color,...placed);
+    draw(color,...placed.reverse());
+  }
   function prism(color,a,b){
     emit(color,...a.slice().reverse());
     emit(color,...b);
@@ -35,7 +41,7 @@ export function modelKit(block, point){
     const end=t=>Array.from({length:16},(_,i)=>[x+r*Math.cos(i*Math.PI/8),t,z-r*Math.sin(i*Math.PI/8)]);
     prism(color,end(y-h/2),end(y+h/2));
   }
-  return {box,beam,face,cyl};
+  return {box,beam,face,sheet,cyl};
 }
 
 export function frontage(block,a,b,base,width=a.distanceTo(b),offset=0){

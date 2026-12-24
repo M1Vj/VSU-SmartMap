@@ -88,7 +88,7 @@ test('the generator rejects unverified rows and unknown licences',()=>{
   assert.throws(()=>render({source:{...source,license:'unknown'},buildings:[row]}),/licence/);
 });
 
-test('attribution survives minification',()=>{
+test('the source opens with a legal comment that names the survey and licence',()=>{
   const text=readFileSync(new URL('./aerial-roofs.js',import.meta.url),'utf8');
   assert.match(text,/^\/\*!.*Help\.NGO[\s\S]*CC BY 4\.0[\s\S]*licenses\/by\/4\.0[\s\S]*Changes:/);
 });

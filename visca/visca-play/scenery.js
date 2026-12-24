@@ -97,6 +97,18 @@ function polyEdgeDist(px, pz, pts) {
   return m;
 }
 
+// Vector from a point to the closest place on a footprint's outline.
+function toEdge(px, pz, pts) {
+  let best = null, reach = Infinity;
+  for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+    const [ax, az] = pts[j], dx = pts[i][0] - ax, dz = pts[i][1] - az;
+    const t = Math.max(0, Math.min(1, ((px - ax) * dx + (pz - az) * dz) / (dx * dx + dz * dz || 1)));
+    const x = ax + t * dx - px, z = az + t * dz - pz, d = Math.hypot(x, z);
+    if (d < reach) { reach = d; best = [x, z, d]; }
+  }
+  return best;
+}
+
 class SpatialIndex {
   constructor(cell, pad) {
     this.cell = cell;
@@ -322,7 +334,7 @@ function buildBlocker() {
     else polys.insert(item, item.minX, item.minZ, item.maxX, item.maxZ);
   };
   for (const b of VSU_BUILDINGS) {
-    if (b.pts?.length > 2) addPoly(b.pts, 'building', { id: b.id, name: b.name || null, shelter: !!shelters[b.id] });
+    if (b.pts?.length > 2) addPoly(b.pts, 'building', { id: b.id, name: b.name || null, shelter: !!shelters[b.id], building: b });
   }
   for (const [id, pts] of ponds) if (pts?.length > 2) addPoly(pts, 'pond', { id });
   for (const [id, pts] of fields) if (pts?.length > 2) addPoly(pts, 'field', { id });
@@ -614,10 +626,13 @@ function buildBlocker() {
     }
     return null;
   };
+  const buildingsNear = (x, z, reach) => polys.query(x, z).filter((p) => p.building && !p.shelter
+    && x > p.minX - reach && x < p.maxX + reach && z > p.minZ - reach && z < p.maxZ + reach
+    && (polyEdgeDist(x, z, p.pts) < reach || insidePoly(x, z, p.pts)));
   const isLush = (x, z) => lush.some((p) => x >= p.minX && x <= p.maxX && z >= p.minZ && z <= p.maxZ && insidePoly(x, z, p.pts));
   return {
     onRoad, onCreek, nearCreek, onFootprint, onField, onForecourt, onTerrace,
-    onEntrance, inSightline, nearestBuildingDist, isLush,
+    onEntrance, inSightline, nearestBuildingDist, buildingsNear, isLush,
     inspectBuildingConflict, inspectRoadConflict, inspectZoneConflict,
   };
 }
@@ -1311,12 +1326,77 @@ export function buildScenery(scene, ground, options = {}) {
   const shade = (c, k) => c.clone().offsetHSL(rand(-0.015, 0.015), 0, k);
   const CANOPY_PALETTE = ['#3a7439', '#2e6c46', '#468040', '#3d704f', '#4f8538'];
 
+  // Roof height over a point, from the same mapped height, footing rule, long
+  // axis, overhang and pitches as the standard roof in buildings.js.
+  const roofs = new Map();
+  const roofOver = ({ building: b }, x, z) => {
+    let r = roofs.get(b.id);
+    if (!r) {
+      let top = G(b.cx, b.cz), long = 0, ax = 1, az = 0;
+      b.pts.forEach(([p, q], i) => {
+        const [u, v] = b.pts[(i + 1) % b.pts.length], len = Math.hypot(u - p, v - q);
+        top = Math.max(top, G(p, q), G((p + u) / 2, (q + v) / 2));
+        if (len > long) { long = len; ax = (u - p) / len; az = (v - q) / len; }
+      });
+      const across = b.pts.map(([p, q]) => q * ax - p * az), along = b.pts.map(([p, q]) => p * ax + q * az);
+      const lo = Math.min(...across) - 0.55, hi = Math.max(...across) + 0.55;
+      r = {
+        eave: top + 0.12 + b.height, ax, az, lo, hi, start: Math.min(...along) - 0.55, end: Math.max(...along) + 0.55,
+        slope: /flat|terraced/.test(b.roofType) ? 0 : Math.min(0.42, 8 / (hi - lo)), hip: b.roofType === 'hip',
+      };
+      roofs.set(b.id, r);
+    }
+    const q = z * r.ax - x * r.az, s = x * r.ax + z * r.az;
+    const rise = Math.min(q - r.lo, r.hi - q) * r.slope;
+    return r.eave + (r.hip ? Math.min(rise, (s - r.start) * 0.55, (r.end - s) * 0.55) : rise);
+  };
+  // Deepest point of one plant inside a building, as a vector back to the wall.
+  const wallHit = (kind, matrix, near) => {
+    const p = kinds[kind].geometry.attributes.position, v = new THREE.Vector3();
+    let hit = null, inside = 0;
+    for (let i = 0; i < p.count; i++) {
+      v.fromBufferAttribute(p, i).applyMatrix4(matrix);
+      for (const b of near) {
+        if (v.x < b.minX || v.x > b.maxX || v.z < b.minZ || v.z > b.maxZ || !insidePoly(v.x, v.z, b.pts)) continue;
+        if (v.y >= roofOver(b, v.x, v.z)) continue;
+        const edge = toEdge(v.x, v.z, b.pts);
+        inside++;
+        if (!hit || edge[2] > hit[2]) hit = edge;
+      }
+    }
+    if (hit) hit.share = inside / p.count;
+    return hit;
+  };
+  // Slide a crown lobe or shrub off any wall it would pass through. Small
+  // brushes stay, and nothing here draws from the shared random sequence.
+  const WALL_BRUSH_M = 0.2;
+  const foliageNear = (e) => blocker.buildingsNear(e[12], e[14], 1.2 * Math.max(Math.hypot(e[0], e[2]), Math.hypot(e[8], e[10])));
+  const clearWalls = (kind, matrix) => {
+    const e = matrix.elements, near = foliageNear(e);
+    for (let pass = 0; near.length && pass < 6; pass++) {
+      const hit = wallHit(kind, matrix, near);
+      if (!hit || hit[2] < (pass ? 0.02 : WALL_BRUSH_M)) return;
+      e[12] += hit[0];
+      e[14] += hit[1];
+    }
+  };
+  // A rain tree is one mesh with its trunk, so it cannot slide. Narrow the
+  // crown instead, and only when a real share of it is inside a building.
+  const rainFit = (matrix) => {
+    const near = foliageNear(matrix.elements);
+    for (let fit = 1; near.length && fit > 0.7; fit -= 0.05) {
+      const hit = wallHit('rain', matrix.clone().scale(new THREE.Vector3(fit, 1, fit)), near);
+      if (!hit || hit.share < 0.045 || hit[2] < WALL_BRUSH_M) return fit;
+    }
+    return 1;
+  };
+
   // Place broadleaf trees and woody shrubs scaled directly to target top height H
   // and horizontal crown radius R derived from the CHM raster and survey data.
-  function addTree(x, z, species, targetH, targetR, color = canopyColor(), { checkLobes = false, requireChm = false } = {}) {
+  function addTree(x, z, species, targetH, targetR, color = canopyColor(), { checkLobes = false, requireChm = false, inferred = checkLobes, turn = 0 } = {}) {
     const y = G(x, z);
     const core = inCore(x, z);
-    const yaw = hash2(Math.round(x * 13 + 7), Math.round(z * 13 - 5)) * Math.PI * 2;
+    const yaw = hash2(Math.round(x * 13 + 7), Math.round(z * 13 - 5)) * Math.PI * 2 + turn;
     const tone = hash2(Math.round(x * 10), Math.round(z * 10));
     const tc = trunkColor().lerp(hex('#e8cbab'), 0.25);
 
@@ -1337,15 +1417,14 @@ export function buildScenery(scene, ground, options = {}) {
       const hue = shade(color, k);
       const light = hue.r > hue.g ? 0.56 : 0.77;
       hue.lerp(hex('#daf1a0'), light * 0.42).multiplyScalar(0.84 + 0.34 * tone);
-      batch.add(
-        kind,
-        mat(
-          wx, (checkLobes ? G(wx, wz) : y) + ly, wz, rotation,
-          rx * 1.05, ry, rx * (0.94 + tone * 0.18),
-          0.09 * Math.sin(rotation), 0.12 * Math.cos(yaw + rotation),
-        ),
-        hue,
+      const placement = mat(
+        wx, (checkLobes ? G(wx, wz) : y) + ly, wz, rotation,
+        rx * 1.05, ry, rx * (0.94 + tone * 0.18),
+        0.09 * Math.sin(rotation), 0.12 * Math.cos(yaw + rotation),
       );
+      if (inferred) clearWalls(kind, placement);
+      if (checkLobes) placement.elements[13] = G(placement.elements[12], placement.elements[14]) + ly;
+      batch.add(kind, placement, hue);
       return true;
     };
 
@@ -1369,14 +1448,18 @@ export function buildScenery(scene, ground, options = {}) {
     }
 
     const H = Math.max(4.0, Math.min(33.0, targetH));
-    const R = Math.max(2.1, Math.min(9.2, targetR));
+    let R = Math.max(2.1, Math.min(9.2, targetR));
 
     let stemKind = 'trunk';
     if (species === 'umbrella' && (H >= 9.2 || !core || tone < 0.84)) {
       // rainTree prototype spans Y=[0,1], horizontal radius ~0.92 -> exact H and R.
       const sx = R / 0.92;
       const sz = sx * (0.93 + 0.14 * tone);
-      batch.add('rain', mat(x, y - 0.14, z, yaw, sx, H + 0.14, sz), hex('#e2f2dc'));
+      const placement = mat(x, y - 0.14, z, yaw, sx, H + 0.14, sz);
+      const fit = inferred ? rainFit(placement) : 1;
+      if (fit < 1) placement.scale(new THREE.Vector3(fit, 1, fit));
+      R *= fit;
+      batch.add('rain', placement, hex('#e2f2dc'));
       stemKind = 'rain';
     } else if (species === 'umbrella') {
       const trunkH = H * 0.67;
@@ -1644,18 +1727,16 @@ export function buildScenery(scene, ground, options = {}) {
       break;
     }
 
-    const ringTufts = (lat, s, count, r0, r1, scale, lift) => {
-      const cy = Math.min(localGround(lat, s), 1.5);
+    const ringTufts = (lat, s, count, r0, r1, scale) => {
       for (let i = 0; i < count; i++) {
         const a = (i / count) * Math.PI * 2 + rand(-0.2, 0.2), d = rand(r0, r1);
         const p = f.toWorld(lat + Math.cos(a) * d, s + Math.sin(a) * d);
         if (blocker.onRoad(p.x, p.z, 0.05) || blocker.onFootprint(p.x, p.z, 0.05)) continue;
-        addTuft(p.x, p.z, hex(BLOOMS[i % BLOOMS.length]), scale, archY + cy + lift - G(p.x, p.z));
+        addTuft(p.x, p.z, hex(BLOOMS[i % BLOOMS.length]), scale);
       }
     };
     for (const sgn of [-1, 1]) {
-      ringTufts(sgn * ox, 0, 16, 1.4, 2.0, 0.85, 0.36);
-
+      ringTufts(sgn * ox, 0, 16, 1.4, 2.0, 0.85);
     }
     stats.gates++;
     return { archY, beamY: archY + beamY, ox };
@@ -1851,7 +1932,7 @@ export function buildScenery(scene, ground, options = {}) {
       emitted = addPalm(x, z, H, leanYaw, hash2(Math.round(x * 11), Math.round(z * 11)) < 0.62, R);
     } else {
       const col = hex(pick(CANOPY_PALETTE));
-      emitted = addTree(x, z, species, H, R, col);
+      emitted = addTree(x, z, species, H, R, col, { inferred: provSpec.provenance === 'canopy_inferred' });
     }
     claim(x, z, claimR);
     stampCoverage(x, z, R * (core ? 1.16 : 1.38), H);
@@ -2047,11 +2128,12 @@ export function buildScenery(scene, ground, options = {}) {
       addTuft(tx, tz, hex('#ffc53e'), 0.55);
     }
   }
-  for (const [x, z, fallbackH, fallbackR] of [[437, -41, 10.5, 5.4], [434, -40, 9.2, 4.6]]) {
+  // The first umbrella is turned on its trunk so only leaf tips brush the dormitory.
+  for (const [x, z, fallbackH, fallbackR, turn = 0] of [[437, -41, 10.5, 5.4, Math.PI / 6], [434, -40, 9.2, 4.6]]) {
     if (!blocker.onFootprint(x, z, 0.8) && !blocker.onRoad(x, z, 0.7) && !crowded(x, z, 2.0) && !blockedByTreeGuard(x, z)) {
       const info = analyzeCrown(x, z, fallbackH);
       const H = Math.max(7.5, info.H), R = Math.max(4.2, Math.min(fallbackR, info.radius));
-      const emitted = addTree(x, z, 'umbrella', H, R, hex('#286f38'));
+      const emitted = addTree(x, z, 'umbrella', H, R, hex('#286f38'), { turn });
       claim(x, z, R * 0.55);
       stampCoverage(x, z, R * 1.05, H);
       registerStem({

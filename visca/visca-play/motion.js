@@ -447,6 +447,43 @@ export function nearestOpen(x, z) {
   return { x: bestX, z: bestZ };
 }
 
+/**
+ * Finds where Walk should begin: nearestOpen, unless a walker placed there
+ * would be shut in between buildings. Then the closest spot with a way out.
+ */
+export function walkStart(x, z) {
+  const open = nearestOpen(x, z);
+  const shut = new Set();
+  const cell = (i, j) => i * 10000 + j;
+  const stands = (i, j) => canStand(open.x + i / 8, open.z + j / 8);
+  // Flood outward in fine steps, so a tight but passable alley still counts as
+  // a way out. Sealed gaps hold under 10 m2; stop at 16 m2.
+  const canLeave = (i, j) => {
+    const seen = new Set([cell(i, j)]);
+    for (const key of seen) {
+      if (seen.size > 1024) return true;
+      const u = Math.round(key / 10000);
+      const v = key - u * 10000;
+      for (const [p, q] of [[u + 1, v], [u - 1, v], [u, v + 1], [u, v - 1]]) {
+        if (!seen.has(cell(p, q)) && stands(p, q)) seen.add(cell(p, q));
+      }
+    }
+    for (const key of seen) shut.add(key);
+    return false;
+  };
+
+  if (canLeave(0, 0)) return open;
+  for (let r = 4; r <= 320; r += 4) {
+    for (let k = 0; k < 32; k += 1) {
+      const i = Math.round(r * Math.cos(k * Math.PI / 16));
+      const j = Math.round(r * Math.sin(k * Math.PI / 16));
+      if (shut.has(cell(i, j)) || !stands(i, j)) continue;
+      if (canLeave(i, j)) return { x: open.x + i / 8, z: open.z + j / 8 };
+    }
+  }
+  return open;
+}
+
 function projectVelocity(player, nx, nz) {
   const vn = player.vx * nx + player.vz * nz;
   if (vn < 0) {

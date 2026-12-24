@@ -32,6 +32,7 @@ import { district } from './district.js';
 import { isrds } from './isrds.js';
 import { carabaoCenter } from './carabao-center.js';
 import { aerialRoofs } from './aerial-roofs.js';
+import { landmarkRoofs } from './landmark-roofs.js';
 import { surveyedRoofs, surveyedRoof } from './surveyed-roofs.js';
 import { technomart } from './technomart.js';
 import { researchCentres } from './research-centres.js';
@@ -345,7 +346,10 @@ export function buildBuildings(scene, ground, inspect) {
     const bottom = Math.min(...samples) - 1;
     const floor = building.id==='b-360082455'?ground(-466,94)+.72:Math.max(...samples)+.12;
     const axis = ring[(front + 1) % ring.length].clone().sub(ring[front]).normalize();
-    const spec = { block, building, ring, axis, floor, bottom, ground, group, roof, facade };
+    // A surveyed color replaces the roof tint only. Facade trim keeps its paint.
+    const surveyed=landmarkRoofs[building.id];
+    const spec = { block, building, ring, axis, floor, bottom, ground, group, facade,
+      roof:surveyed===undefined?roof:(block,ring,axis,y,type,paint,wall)=>roof(block,ring,axis,y,type,surveyed,wall) };
     const location=lowerCampus(spec) || studentBuildings(spec) || district(spec);
     if(location){record(location);continue}
     const specialist=Object.keys(specialists).find(name=>specialists[name](spec));

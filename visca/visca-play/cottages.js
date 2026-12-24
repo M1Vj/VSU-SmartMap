@@ -106,8 +106,8 @@ function vent({ rect, width }, y, d) {
 function awning({ block, at, rect }, l, r, y, paint, post) {
   const sheet = (a,b,h,color) => {
     const face = [at(a,h,-1.8), at(a,h-.56,.89), at(b,h-.56,.89), at(b,h,-1.8)];
-    block.face(color, ...face);
-    block.face(color, ...face.reverse());
+    block.sheet(color, ...face);
+    block.sheet(color, ...face.reverse());
   };
   sheet(l,r,y,paint);
   for (let x = l+.13; x < r-.04; x += .24) sheet(x,x+.037,y+.024,paint === green ? 0x518162 : 0xe58858);
