@@ -1,24 +1,15 @@
 import { NextResponse } from "next/server";
-import { createServerClient, type CookieOptions } from "@supabase/ssr";
+import { createServerClient } from "@supabase/ssr";
 import { cookies } from "next/headers";
 
 import { oauthFailurePath, safeOauthNext } from "@/lib/auth/oauth-return";
+import { createSessionCookies } from "@/lib/supabase/session-cookies";
 
-type PendingCookie = {
-  name: string;
-  value: string;
-  options: CookieOptions;
-};
-
-function redirectWithCookies(path: string, pendingCookies: PendingCookie[]) {
-  const response = new NextResponse(null, {
+function redirect(path: string) {
+  return new NextResponse(null, {
     status: 307,
     headers: { location: path },
   });
-  for (const { name, value, options } of pendingCookies) {
-    response.cookies.set(name, value, options);
-  }
-  return response;
 }
 
 export async function GET(request: Request) {
@@ -30,9 +21,9 @@ export async function GET(request: Request) {
   // map return should show the map's sign-in error.
   const failurePath = oauthFailurePath(requested === next ? next : null);
 
-  if (!code) return redirectWithCookies(failurePath, []);
+  if (!code) return redirect(failurePath);
 
-  const pendingCookies: PendingCookie[] = [];
+  const session = createSessionCookies();
   try {
     const cookieStore = await cookies();
     const supabase = createServerClient(
@@ -43,19 +34,17 @@ export async function GET(request: Request) {
           getAll() {
             return cookieStore.getAll();
           },
-          setAll(cookiesToSet) {
-            pendingCookies.push(...cookiesToSet);
-          },
+          setAll: session.setAll,
         },
       },
     );
     const { error } = await supabase.auth.exchangeCodeForSession(code);
-    return redirectWithCookies(error ? failurePath : next, pendingCookies);
+    return session.apply(redirect(error ? failurePath : next));
   } catch {
     try {
-      return redirectWithCookies(failurePath, pendingCookies);
+      return session.apply(redirect(failurePath));
     } catch {
-      return redirectWithCookies(failurePath, []);
+      return redirect(failurePath);
     }
   }
 }
