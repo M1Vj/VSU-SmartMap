@@ -47,7 +47,7 @@ mock.module("next/server", {
         return lastNextResponse;
       },
       redirect(url: URL) {
-        return { kind: "redirect", pathname: url.pathname, cookies: createCookieJar() };
+        return { kind: "redirect", pathname: url.pathname, cookies: createCookieJar(), headers: new Headers() };
       },
     },
   },

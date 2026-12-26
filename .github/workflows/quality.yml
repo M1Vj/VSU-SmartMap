@@ -97,6 +97,8 @@ jobs:
     env:
       # Existing DB checks do not use the local mail-capture service.
       SUPABASE_INBUCKET_ENABLED: 'false'
+      # Match supabase/setup-cli for 2.107.0 on shared GitHub runners.
+      SUPABASE_INTERNAL_IMAGE_REGISTRY: ghcr.io
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -121,6 +123,7 @@ jobs:
     timeout-minutes: 25
     env:
       SUPABASE_INBUCKET_ENABLED: 'false'
+      SUPABASE_INTERNAL_IMAGE_REGISTRY: ghcr.io
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:

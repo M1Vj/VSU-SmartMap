@@ -10,23 +10,20 @@ import {
 import type { AppRole } from "@/lib/auth/roles";
 import { decideAdminRouteAccess } from "@/lib/auth/route-access";
 import { isSupabasePublicConfigValid } from "@/lib/supabase/public-config";
+import { createSessionCookies } from "@/lib/supabase/session-cookies";
 
 export async function updateSession(request: NextRequest) {
   const pathname = request.nextUrl.pathname;
   const isAdminRoute = pathname.startsWith("/admin");
   const isOwnerRoute = pathname.startsWith("/owner");
-  let supabaseResponse = NextResponse.next({
-    request,
-  });
+  const session = createSessionCookies(request);
+  // NextResponse.next snapshots the request headers, including refreshed cookies.
+  const next = () => session.apply(NextResponse.next({ request }));
 
   const redirectWithCookies = (targetPathname: string) => {
     const url = request.nextUrl.clone();
     url.pathname = targetPathname;
-    const redirectResponse = NextResponse.redirect(url);
-    for (const cookie of supabaseResponse.cookies.getAll()) {
-      redirectResponse.cookies.set(cookie);
-    }
-    return redirectResponse;
+    return session.apply(NextResponse.redirect(url));
   };
 
   const anonymousResponse = () => {
@@ -45,7 +42,7 @@ export async function updateSession(request: NextRequest) {
     ) {
       return redirectWithCookies("/owner/login");
     }
-    return supabaseResponse;
+    return next();
   };
 
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
@@ -66,17 +63,7 @@ export async function updateSession(request: NextRequest) {
           getAll() {
             return request.cookies.getAll();
           },
-          setAll(cookiesToSet) {
-            cookiesToSet.forEach(({ name, value }) =>
-              request.cookies.set(name, value)
-            );
-            supabaseResponse = NextResponse.next({
-              request,
-            });
-            cookiesToSet.forEach(({ name, value, options }) =>
-              supabaseResponse.cookies.set(name, value, options)
-            );
-          },
+          setAll: session.setAll,
         },
       }
     );
@@ -122,7 +109,7 @@ export async function updateSession(request: NextRequest) {
   }
 
   if (isAdminRoute) {
-    return supabaseResponse;
+    return next();
   }
 
   if (isOwnerRoute) {
@@ -130,7 +117,7 @@ export async function updateSession(request: NextRequest) {
       if (user && canAccessOwnerArea(roles)) {
         return redirectWithCookies("/owner");
       }
-      return supabaseResponse;
+      return next();
     }
 
     if (!user || !canAccessOwnerArea(roles)) {
@@ -138,5 +125,5 @@ export async function updateSession(request: NextRequest) {
     }
   }
 
-  return supabaseResponse;
+  return next();
 }

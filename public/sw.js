@@ -27,7 +27,7 @@ const REQUIRED_STATIC_ASSETS = new Set([
   '/icons/icon-512x512.png?v=20260709',
 ]);
 
-const STATIC_ASSETS = [
+const PUBLIC_SHELLS = new Set([
   '/',
   '/directory',
   '/boarding-houses',
@@ -36,17 +36,29 @@ const STATIC_ASSETS = [
   '/info',
   '/schedule',
   '/offline',
+]);
+
+const PUBLIC_QUERY_KEYS = new Set([
+  '_rsc', 'q', 'category', 'timeframe', 'facility', 'room', 'navigate',
+  'boarding', 'boardingHouse', 'guide',
+]);
+
+const STATIC_FILES = [
   '/manifest.json',
   '/icons/icon-192x192.png?v=20260709',
   '/icons/icon-512x512.png?v=20260709',
 ];
 
+const STATIC_ASSETS = [...PUBLIC_SHELLS, ...STATIC_FILES];
+
+// Older workers cached credentialed responses, even on public routes.
+const ANONYMOUS_SHELL_HEADER = 'X-SmartMap-Anonymous-Shell';
 const OFFLINE_CACHE_META_TAG = '<meta name="vsu-offline-cache" content="1">';
 
 function hasContentType(response, expectedMime) {
   if (!response || !response.headers) return false;
   const contentType = (response.headers.get('Content-Type') || '').toLowerCase();
-  return contentType.includes(expectedMime);
+  return contentType.split(';', 1)[0].trim() === expectedMime;
 }
 
 function isHtmlResponse(response) {
@@ -66,6 +78,333 @@ function createOfflineUnavailableResponse(contentType) {
     status: 503,
     statusText: 'Service Unavailable',
     headers,
+  });
+}
+
+// Available even when every Next document is private or no-store. No scripts,
+// cached data or request values are needed to retry the original URL.
+function offlineRetryPage() {
+  const html = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Page unavailable offline · Campus SmartMap</title>
+<style>
+body{margin:0;background:#f1f6f2;color:#18332b;font:1rem/1.55 system-ui,sans-serif}
+main{max-width:27rem;margin:10vh auto;padding:1.5rem}
+strong{color:#166534}
+h1{font-size:1.75rem;line-height:1.2;margin:.75rem 0}
+a{display:inline-block;padding:.75rem 0;margin-right:1rem;color:#155c35;font-weight:600}
+a:focus-visible{outline:3px solid #1d4ed8;outline-offset:4px}
+a[href=""]{background:#166534;color:white;text-decoration:none;padding:.75rem 1.5rem;border-radius:2rem}
+nav{margin-top:2rem;border-top:1px solid #bbcec2;padding-top:1rem}
+</style>
+</head>
+<body><main id="main-content">
+<strong>Campus SmartMap</strong>
+<h1>This page isn’t available offline</h1>
+<p>Check your connection, then try again. If your map or schedule is open in another tab, keep it open.</p>
+<a href="">Try again</a>
+<nav aria-label="Other pages">Open the offline guide<br>
+<a href="/">Campus landmarks</a><a href="/schedule">Guest schedule</a>
+</nav>
+</main></body></html>`;
+  return new Response(html, {
+    status: 503,
+    headers: {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'Referrer-Policy': 'no-referrer',
+      'Content-Security-Policy': "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; style-src 'sha256-AUzGwIAJpFHImh8jGGaMbcZF6YNLKjSzfFwnTn5LYYc='",
+    },
+  });
+}
+
+// This function runs in the fallback document. Keep it self-contained so the
+// installed worker and its guide change together, even without Cache Storage.
+function startOfflineGuide() {
+  const byId = (id) => document.getElementById(id);
+  const text = (tag, value) => {
+    const node = document.createElement(tag);
+    node.textContent = value;
+    return node;
+  };
+  window.addEventListener('online', () => { byId('retry').textContent = 'Reconnect'; });
+  window.addEventListener('offline', () => { byId('retry').textContent = 'Try again'; });
+
+  const schedule = location.pathname === '/schedule';
+  byId(schedule ? 'schedule-link' : 'map-link').setAttribute('aria-current', 'page');
+  if (schedule) {
+    document.title = 'Guest schedule · Campus SmartMap';
+    byId('schedule').hidden = false;
+    const toggle = byId('toggle');
+    const classes = byId('classes');
+    const status = byId('status');
+    let generation = 0;
+    function hide() {
+      generation++;
+      classes.replaceChildren();
+      status.textContent = '';
+      toggle.textContent = 'Show guest classes';
+      toggle.setAttribute('aria-expanded', 'false');
+    }
+    window.addEventListener('pagehide', hide);
+    toggle.onclick = async () => {
+      if (toggle.getAttribute('aria-expanded') === 'true') return hide();
+      const attempt = ++generation;
+      toggle.textContent = 'Hide classes';
+      toggle.setAttribute('aria-expanded', 'true');
+      status.textContent = 'Checking this browser…';
+      try {
+        const rows = await guestRows();
+        if (attempt !== generation) return;
+        const week = guestWeek(rows);
+        status.textContent = week.length ? 'Weekly timetable · Local copy' :
+          'No guest classes found. Reconnect to add classes or open an account schedule.';
+        for (const { day, startMinute, endMinute, code, title, locationLabel } of week) {
+          const item = document.createElement('li');
+          item.append(text('strong', day + ' · ' + time(startMinute) + ' – ' + time(endMinute)),
+            text('div', code + ' · ' + title), text('small', locationLabel || 'Location unavailable'));
+          classes.append(item);
+        }
+      } catch {
+        if (attempt !== generation) return;
+        status.textContent = 'Guest classes could not be read safely. Reconnect and open Schedule.';
+      }
+    };
+    return;
+  }
+
+  // VSU_WALK_PRESETS (lib/boarding-houses/walk-presets.ts), checked in sw-runtime.test.ts.
+  const landmarks = [
+    ['Main Gate', 'VSU Main Gate', 10.7445449580544, 124.792301058769],
+    ['CAS', 'College of Arts and Sciences', 10.74661, 124.79708],
+    ['CET', 'College of Engineering & Technology', 10.74702, 124.79497],
+    ['CFNR', 'College of Forestry & Natural Resources', 10.74715, 124.7975],
+    ['Library', 'VSU Library', 10.74386, 124.79471],
+    ['Lower Campus', 'Lower Campus (Lower Oval)', 10.74159, 124.79028],
+    ['VSU Market', 'VSU Market Complex', 10.74211, 124.79472],
+  ];
+  byId('locator').hidden = false;
+  const search = byId('search');
+  const selection = byId('selection');
+  const places = landmarks.map(([label, name, lat, lng], index) => {
+    // Local tangent plane in metres, north up, centred on the Main Gate.
+    const east = (lng - landmarks[0][3]) * 109250;
+    const north = (lat - landmarks[0][2]) * 111195;
+    const direction = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'][
+      (Math.round(Math.atan2(east, north) * 4 / Math.PI) + 8) % 8];
+    const distance = Math.round(Math.hypot(east, north) / 10) * 10;
+    const detail = index ? 'About ' + distance + ' m ' + direction + ' of Main Gate' : 'Campus reference point';
+    const svg = (tag) => document.createElementNS('http://www.w3.org/2000/svg', tag);
+    const pin = svg('g');
+    pin.setAttribute('transform', 'translate(' + (358 + east) + ' ' + (372 - north) + ')');
+    const dot = svg('circle');
+    dot.setAttribute('r', '19');
+    const caption = svg('text');
+    caption.textContent = label;
+    caption.setAttribute('y', label === 'CAS' || label === 'CET' ? '60' : '-36');
+    if (label === 'Lower Campus') caption.setAttribute('x', '42');
+    pin.append(dot, caption);
+    byId('pins').append(pin);
+    const button = text('button', name);
+    button.append(text('small', index ? label + ' · ' + detail : detail));
+    byId('places').append(button);
+    pin.onclick = () => {
+      if (button.hidden) {
+        search.value = '';
+        search.oninput();
+      }
+      select(index);
+    };
+    button.onclick = () => {
+      select(index);
+      byId('diagram').scrollIntoView({ block: 'nearest' });
+    };
+    return { pin, button, name, detail, lat, lng, keywords: (label + ' ' + name).toLowerCase() };
+  });
+  function select(index) {
+    places.forEach(({ pin, button }, i) => {
+      pin.classList.toggle('chosen', index === i);
+      button.setAttribute('aria-pressed', String(index === i));
+    });
+    if (index < 0) {
+      selection.textContent = 'No landmark matches. Try “Library” or clear the search.';
+      return;
+    }
+    const { name, detail, lat, lng } = places[index];
+    selection.replaceChildren(text('strong', name), text('div', detail),
+      text('small', lat.toFixed(5) + '° N, ' + lng.toFixed(5) + '° E'));
+  }
+  search.oninput = () => {
+    const terms = search.value.trim().toLowerCase().split(/\s+/);
+    for (const { button, keywords } of places) {
+      button.hidden = !terms.every((term) => keywords.includes(term));
+    }
+    select(places.findIndex(({ button }) => !button.hidden));
+  };
+  select(0);
+
+  function time(minutes) {
+    return String(Math.floor(minutes / 60)).padStart(2, '0') + ':' + String(minutes % 60).padStart(2, '0');
+  }
+
+  // Dexie v11 (native version 110). Abort creation and never request an upgrade.
+  function guestRows() {
+    return new Promise((resolve, reject) => {
+      const open = indexedDB.open('VSUSmartMapDB');
+      open.onupgradeneeded = () => open.transaction.abort();
+      open.onerror = open.onblocked = () => reject();
+      open.onsuccess = () => {
+        const db = open.result;
+        try {
+          if (db.version !== 110) return reject();
+          const store = db.transaction('schedule_scoped_courses', 'readonly').objectStore('schedule_scoped_courses');
+          const scope = store.index('scope');
+          if (store.keyPath !== 'key' || scope.keyPath !== 'scope' || scope.multiEntry) return reject();
+          const query = scope.getAll('guest', 201);
+          store.transaction.onabort = () => reject();
+          store.transaction.oncomplete = () => resolve(query.result);
+        } catch {
+          reject();
+        } finally {
+          db.close();
+        }
+      };
+    });
+  }
+
+  // Fail closed on ambiguous identity, sync metadata or unknown row shapes.
+  // Only project display fields. Never return notes or instructor names.
+  function guestWeek(rows) {
+    const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+    const only = (value, keys) => value && Object.getPrototypeOf(value) === Object.prototype &&
+      Object.keys(value).every((key) => keys.includes(key));
+    const validText = (value, size) => typeof value === 'string' && value.trim() && value.length <= size;
+    const timestamp = (value) => typeof value === 'string' && new Date(value).toISOString() === value;
+    const week = [];
+    if (rows.length > 200) throw Error();
+    for (const row of rows) {
+      const { id, course } = row;
+      if (!only(row, ['scope', 'id', 'course', 'key']) || row.scope !== 'guest' || row.key !== 'guest|' + id ||
+          typeof id !== 'string' || !uuid.test(id) || course.id !== id ||
+          !only(course, ['id', 'code', 'title', 'color', 'createdAt', 'updatedAt', 'meetings', 'notes', 'instructor']) ||
+          (course.notes !== undefined && !validText(course.notes, 500)) ||
+          (course.instructor !== undefined && !validText(course.instructor, 100)) ||
+          !timestamp(course.createdAt) || !timestamp(course.updatedAt) ||
+          !['blue', 'green', 'violet', 'amber', 'rose', 'cyan', 'slate'].includes(course.color) ||
+          !validText(course.code, 24) || !validText(course.title, 120) ||
+          !Array.isArray(course.meetings) || !course.meetings.length || course.meetings.length > 8) throw Error();
+      const ids = new Set();
+      for (const meeting of course.meetings) {
+        const { days, startMinute, endMinute, locationLabel } = meeting;
+        if (!only(meeting, ['id', 'days', 'startMinute', 'endMinute', 'locationLabel', 'facilityId']) ||
+            typeof meeting.id !== 'string' || !uuid.test(meeting.id) ||
+            (meeting.facilityId !== undefined && (typeof meeting.facilityId !== 'string' || !uuid.test(meeting.facilityId))) ||
+            ids.has(meeting.id) || !Array.isArray(days) || !days.length || days.length > 7 ||
+            new Set(days).size !== days.length ||
+            !Number.isInteger(startMinute) || !Number.isInteger(endMinute) ||
+            startMinute < 0 || endMinute > 1440 || startMinute >= endMinute ||
+            (locationLabel !== undefined && !validText(locationLabel, 160))) throw Error();
+        ids.add(meeting.id);
+        for (const day of days) {
+          if (!Number.isInteger(day) || day < 1 || day > 7) throw Error();
+          week.push({ day, startMinute, endMinute, locationLabel, code: course.code, title: course.title });
+        }
+      }
+    }
+    return week.sort((a, b) => a.day - b.day || a.startMinute - b.startMinute)
+      .map((item) => ({ ...item, day: ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'][item.day - 1] }));
+  }
+}
+
+// Hash only the literal CSS and function invocation below. The worker runtime
+// test recomputes both digests and checks the landmark coordinates for drift.
+function offlineGuide() {
+  const html = `<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Campus landmarks · Campus SmartMap</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f5f7f2;color:#153930;font:1rem/1.45 system-ui,sans-serif}
+main{max-width:66rem;margin:auto;padding:1rem}
+header,nav{display:flex;align-items:center;justify-content:space-between;gap:.75rem;flex-wrap:wrap}
+header{border-bottom:1px solid #cedcd2;padding-bottom:.8rem}
+header strong{letter-spacing:-.03em;font-size:1.15rem}
+a,button{color:#12543d;font-weight:650;cursor:pointer}
+a{padding:.7rem .2rem;text-underline-offset:.2em}
+:focus-visible{outline:3px solid #1d4ed8;outline-offset:3px}
+#retry,#toggle{border-radius:2rem;padding:.7rem 1.1rem;background:#15583f;color:white;text-decoration:none}
+nav{justify-content:flex-end;font-size:.95rem}
+nav [aria-current]{color:#153930;text-decoration:none}
+nav span{margin-right:auto;color:#775010;background:#fff0c8;border-radius:2rem;padding:.3rem .8rem;font-weight:650;font-size:.875rem}
+h1{font-size:clamp(1.65rem,4vw,2.3rem);letter-spacing:-.045em;line-height:1.15;margin:.6rem 0}
+p{margin:.5rem 0 1.2rem;color:#476158}
+input,button{font:inherit;border:1px solid #99b3a6;background:white;padding:.75rem 1rem;border-radius:.85rem}
+input{width:100%;margin-bottom:1rem}
+button{font-weight:650}
+#places button{display:block;width:100%;text-align:left;border-color:#d6e1d9;margin-bottom:.4rem}
+#places [aria-pressed=true]{border-color:#166344;background:#e0f1e6;box-shadow:inset 4px 0 #166344}
+[hidden],#places button[hidden]{display:none}
+small{display:block;color:#425d53;font-weight:450;font-size:.875rem}
+figure{margin:0 0 1rem;border-radius:1rem;overflow:hidden;border:1px solid #cddcd2;background:white}
+svg{display:block;width:100%;background:#e1efe5;fill:#255044;font:bold 36px system-ui;text-anchor:middle}
+#pins g{cursor:pointer}
+circle{fill:#25634f;stroke:white;stroke-width:6}
+.chosen circle{fill:#f8b835;stroke:#153930;stroke-width:9}
+.chosen text{fill:#092c20;text-decoration:underline}
+figcaption,li{padding:1rem}
+figcaption strong{font-size:1.1rem}
+#schedule{max-width:38rem;margin:2rem auto;overflow-wrap:anywhere}
+#status{margin-top:1.25rem}
+ul{padding:0;list-style:none;border-radius:1rem;overflow:hidden}
+li{background:white}
+li+li{border-top:1px solid #cddcd2}
+li strong{display:block;color:#166344;margin-bottom:.3rem}
+@media(min-width:48rem){
+#locator{display:grid;grid-template-columns:1.2fr 1fr;column-gap:1.5rem;align-items:start}
+#locator[hidden]{display:none}
+#locator h1,#locator p{grid-column:1/-1}
+figure{grid-column:1;grid-row:3/5;position:sticky;top:1rem}
+}
+</style></head>
+<body><main>
+<header><strong>Campus SmartMap</strong><a id="retry" href="">Try again</a></header>
+<nav aria-label="Offline guide"><span>Offline</span><a id="map-link" href="/">Map</a><a id="schedule-link" href="/schedule">Guest schedule</a></nav>
+<noscript>Enable JavaScript for the offline guide or reconnect and try again.</noscript>
+<section id="locator" hidden>
+<h1>VSU Baybay landmarks</h1>
+<p>Explore seven landmarks. Distances are straight lines. Reconnect for walking routes.</p>
+<input id="search" type="search" aria-label="Search landmarks" placeholder="Search by name or initials" autocomplete="off">
+<figure id="diagram">
+<svg viewBox="0 0 1060 800" role="img" aria-label="North-up campus diagram. Choose a landmark in the list for coordinates and direction.">
+<defs><pattern id="grid" width="100" height="100" patternUnits="userSpaceOnUse" x="58" y="72">
+<path d="M0 100V0H100" stroke="#b9d5c6" stroke-width="3" fill="none"/></pattern></defs>
+<rect width="1060" height="800" fill="url(#grid)"/>
+<path d="M70 32l24 70-24-14-24 14Z"/><text x="70" y="148">N</text>
+<path d="M902 728v14h100v-14" stroke="#255044" stroke-width="6" fill="none"/>
+<text x="952" y="710">100 m</text><g id="pins"></g></svg>
+<figcaption id="selection" aria-live="polite"></figcaption>
+</figure>
+<div id="places"></div>
+</section>
+<section id="schedule" hidden>
+<h1>Guest schedule</h1>
+<p>Read-only classes saved as a guest in this browser. Anyone sharing this browser can view them. Reconnect for account classes and edits.</p>
+<button id="toggle" aria-expanded="false" aria-controls="classes">Show guest classes</button>
+<p id="status" role="status"></p><ul id="classes"></ul>
+</section>
+</main><script>(${startOfflineGuide})();</script></body></html>`;
+  return new Response(html, {
+    headers: {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'Referrer-Policy': 'no-referrer',
+      'Content-Security-Policy': "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; style-src 'sha256-jebNLt0JTdcG4STDdy0fdjNUDiPOQ753pi0b5voh944='; script-src 'sha256-rBjU5KEVjbRYJ75aHXqQcFn56cKXQoRrBaT5+IudrkQ='",
+    },
   });
 }
 
@@ -169,7 +508,7 @@ async function cacheMapAssetRequest(
 
 async function fetchAndCacheStaticAsset(request, cache) {
   const response = await fetch(request);
-  if (!response.ok) return response;
+  if (!isPublicStaticAsset(response)) return response;
 
   try {
     await cache.put(request, response.clone());
@@ -223,28 +562,51 @@ function isSameOriginGet(url, request) {
   return url.origin === self.location.origin && request.method === 'GET';
 }
 
-function isAdminRoute(url) {
-  return url.origin === self.location.origin && url.pathname.startsWith('/admin');
+function isPublicShell(url) {
+  return url.origin === self.location.origin && PUBLIC_SHELLS.has(url.pathname);
 }
 
-function isOwnerRoute(url) {
-  return url.origin === self.location.origin && url.pathname.startsWith('/owner');
+function isPublicResponse(response) {
+  return response?.status === 200 && !response.redirected && !hasSensitiveCacheHeaders(response);
 }
 
-function isCacheablePage(url, request) {
-  if (!isSameOriginGet(url, request)) return false;
-  if (isAdminRoute(url)) return false;
-  if (isOwnerRoute(url)) return false;
-  if (url.pathname.startsWith('/api/')) return false;
-  if (url.pathname.startsWith('/_next/')) return false;
-  return request.mode === 'navigate';
+function isPublicStaticAsset(response) {
+  return isPublicResponse(response) && !isHtmlResponse(response) && !isRscResponse(response);
+}
+
+// FetchEvent hides Cookie, including HttpOnly sessions. Only store a fresh,
+// credential-free representation, never a clone of a user's navigation.
+function anonymousRequest(url, headers) {
+  return new Request(url, { credentials: 'omit', cache: 'no-store', redirect: 'error', headers });
+}
+
+// v1 anonymous copies predate nonce checks. Retire them on activation and
+// reject late writes from a previous controller.
+const ANONYMOUS_SHELL_VERSION = '2';
+
+function hasNoncePolicy(response) {
+  return ['Content-Security-Policy', 'Content-Security-Policy-Report-Only']
+    .some((name) => /'nonce-/i.test(response.headers.get(name) || ''));
+}
+
+function containsNonce(body) {
+  // Conservatively skip even escaped inline Flight attributes.
+  return /\bnonce\b/i.test(body);
+}
+
+async function hasNonceBody(response) {
+  const body = await runBoundedPrecacheOperation('check shell body', () => response.clone().text());
+  return containsNonce(body);
+}
+
+function isAnonymousShell(response, matchesType) {
+  return isPublicResponse(response) && matchesType(response) &&
+    !hasNoncePolicy(response) && response.headers.get(ANONYMOUS_SHELL_HEADER) === ANONYMOUS_SHELL_VERSION;
 }
 
 function isNextRscRequest(url, request) {
   const accept = request.headers.get('Accept') || '';
   if (!isSameOriginGet(url, request)) return false;
-  if (isAdminRoute(url)) return false;
-  if (isOwnerRoute(url)) return false;
   return request.headers.get('RSC') === '1' ||
     url.searchParams.has('_rsc') ||
     accept.includes('text/x-component');
@@ -298,13 +660,21 @@ function putForPrecache(cache, request, response) {
   );
 }
 
+// Chromium limits concurrent install fetches until their bodies are released.
+function discardPrecacheResponse(response) {
+  if (response.body) void response.body.cancel().catch(() => undefined);
+}
+
 async function cacheOptionalStaticAsset(assetUrl, cache) {
-  const request = new Request(assetUrl);
+  const request = anonymousRequest(assetUrl);
+  const url = new URL(request.url);
+  if (url.origin !== self.location.origin || !url.pathname.startsWith('/_next/static/')) return;
   const cached = await matchForPrecache(cache, request);
-  if (cached) return;
+  if (isPublicStaticAsset(cached)) return;
 
   const response = await fetchForPrecache(request);
-  if (!response.ok) {
+  if (!isPublicStaticAsset(response)) {
+    discardPrecacheResponse(response);
     throw new Error(`Failed to precache optional asset ${assetUrl}: ${response.status}`);
   }
   await putForPrecache(cache, request, response);
@@ -331,7 +701,11 @@ async function cachePageResponse(
   staticCacheArg,
   optionalAssetTasks
 ) {
-  if (!response || !response.ok || !isHtmlResponse(response)) return;
+  if (request.credentials !== 'omit' || !isPublicShell(new URL(request.url)) ||
+      !isPublicResponse(response) || !isHtmlResponse(response) || hasNoncePolicy(response)) {
+    discardPrecacheResponse(response);
+    return;
+  }
   const htmlCache = htmlCacheArg || await caches.open(HTML_CACHE_NAME);
   const staticCache = staticCacheArg || await caches.open(CACHE_NAME);
 
@@ -340,11 +714,13 @@ async function cachePageResponse(
   headers.delete('Content-Encoding');
   headers.delete('ETag');
   headers.set('X-SmartMap-Offline-Cache', '1');
+  headers.set(ANONYMOUS_SHELL_HEADER, ANONYMOUS_SHELL_VERSION);
 
   const html = await runBoundedPrecacheOperation(
     `read ${request.url} response body`,
     () => response.text()
   );
+  if (containsNonce(html)) return;
   const withOfflineMarker = html.includes('name="vsu-offline-cache"')
     ? html
     : html.includes('<head>')
@@ -359,29 +735,57 @@ async function cachePageResponse(
   await cacheStaticAssetsFromHtml(html, staticCache, optionalAssetTasks);
 }
 
-async function matchCachedHtml(requestOrUrl, options) {
-  const htmlCache = await caches.open(HTML_CACHE_NAME);
-  const cached = await htmlCache.match(requestOrUrl, options);
-  if (cached && isHtmlResponse(cached)) {
-    return cached;
+async function matchCachedHtml(path) {
+  return matchAnonymousShell(HTML_CACHE_NAME, path, isHtmlResponse);
+}
+
+async function matchAnonymousShell(name, key, matchesType) {
+  try {
+    const cache = await caches.open(name);
+    const cached = await cache.match(key);
+    if (isAnonymousShell(cached, matchesType) && !await hasNonceBody(cached)) return cached;
+  } catch {
+    // Treat unavailable Cache Storage as an offline miss.
   }
   return undefined;
 }
 
 async function precacheStaticAsset(asset, htmlCache, staticCache, optionalAssetTasks) {
-  const request = new Request(asset);
+  const request = anonymousRequest(asset);
   const response = await fetchForPrecache(request);
 
   if (!response.ok) {
+    discardPrecacheResponse(response);
     throw new Error(`Failed to precache ${asset}: ${response.status}`);
   }
 
-  if (isHtmlResponse(response)) {
+  if (PUBLIC_SHELLS.has(asset)) {
     await cachePageResponse(request, response, htmlCache, staticCache, optionalAssetTasks);
+  } else if (isPublicStaticAsset(response)) {
+    await putForPrecache(staticCache, request, response);
+  } else {
+    discardPrecacheResponse(response);
+  }
+}
+
+async function warmRsc(cacheKey) {
+  // A standalone Flight request has no router state or prefetch headers.
+  // Next validates the corresponding empty _rsc value.
+  const url = new URL(cacheKey.url);
+  url.searchParams.set('_rsc', '');
+  const response = await fetchForPrecache(anonymousRequest(url, { RSC: '1' }));
+  if (!isPublicResponse(response) || !isRscResponse(response) || hasNoncePolicy(response) ||
+      await hasNonceBody(response)) {
+    discardPrecacheResponse(response);
     return;
   }
-
-  await putForPrecache(staticCache, request, response);
+  const headers = new Headers(response.headers);
+  headers.set(ANONYMOUS_SHELL_HEADER, ANONYMOUS_SHELL_VERSION);
+  headers.delete('Content-Encoding');
+  headers.delete('Content-Length');
+  const cache = await caches.open(RSC_CACHE_NAME);
+  await putForPrecache(cache, cacheKey, new Response(response.body, { headers }));
+  await trimCache(cache, RSC_CACHE_MAX_ENTRIES);
 }
 
 const JAVASCRIPT_MIME_TYPES = new Set([
@@ -782,6 +1186,25 @@ self.addEventListener('message', (event) => {
   }
 });
 
+// Retire unmarked v18 pages without disturbing the static or map caches.
+// Reads also validate every hit in case an older worker finishes a late write.
+async function retireLegacyPages(name, matchesType) {
+  const cache = await caches.open(name);
+  for (const key of await cache.keys()) {
+    const url = new URL(key.url);
+    if (url.origin !== self.location.origin) continue;
+    if (!isPublicShell(url) || !isAnonymousShell(await cache.match(key), matchesType)) {
+      await cache.delete(key);
+    }
+  }
+}
+
+function isManagedCache(name) {
+  return /^vsu-smartmap-(?:(?:html|rsc)-)?v\d+$/.test(name) ||
+    VISCA_BUNDLE_CACHE_NAME_PATTERN.test(name) || name === PREVIOUS_TILE_CACHE_NAME ||
+    name === TILE_CACHE_NAME || name === MAP_ASSET_CACHE_NAME || name === 'api-cache-v2';
+}
+
 self.addEventListener('activate', (event) => {
   const keepCaches = [
     CACHE_NAME,
@@ -793,21 +1216,19 @@ self.addEventListener('activate', (event) => {
   ];
   event.waitUntil(
     caches.keys().then((cacheNames) => {
-      const migration = IS_LOCAL_DEVELOPMENT
-        ? Promise.resolve()
-        : migratePreviousTileCache(cacheNames);
-      const deleteCaches = migration.then(() => Promise.all(
-        cacheNames
-          .filter((name) => !keepCaches.includes(name))
-          .map((name) => caches.delete(name))
-      ));
+      const managed = cacheNames.filter(isManagedCache);
       if (!IS_LOCAL_DEVELOPMENT) {
-        return deleteCaches.then(() => self.clients.claim());
+        return Promise.all([
+          migratePreviousTileCache(cacheNames),
+          cacheNames.includes(HTML_CACHE_NAME) && retireLegacyPages(HTML_CACHE_NAME, isHtmlResponse),
+          cacheNames.includes(RSC_CACHE_NAME) && retireLegacyPages(RSC_CACHE_NAME, isRscResponse),
+        ]).then(() => Promise.all(
+          managed.filter((name) => !keepCaches.includes(name)).map((name) => caches.delete(name))
+        )).then(() => self.clients.claim());
       }
 
       return Promise.all([
-        deleteCaches,
-        caches.keys().then((names) => Promise.all(names.map((name) => caches.delete(name)))),
+        ...managed.map((name) => caches.delete(name)),
         self.registration.unregister(),
       ]);
     })
@@ -837,12 +1258,20 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
+  if (isSameOriginGet(url, request) && (
+    request.headers.has('Authorization') || request.headers.has('Cookie') ||
+    request.cache === 'no-store' || /\bno-store\b/i.test(request.headers.get('Cache-Control') || '')
+  )) {
+    event.respondWith(fetch(request, { cache: 'no-store' }));
+    return;
+  }
+
   // Cache-first for Next.js static assets (versioned/immutable)
   if (isSameOriginGet(url, request) && url.pathname.startsWith('/_next/static/')) {
     event.respondWith(
       caches.open(CACHE_NAME).then((cache) =>
         cache.match(request).then((cached) =>
-          cached || fetchAndCacheStaticAsset(request, cache).catch(() => {
+          isPublicStaticAsset(cached) ? cached : fetchAndCacheStaticAsset(request, cache).catch(() => {
             const isJsAsset = /\.(?:m?js|cjs)$/i.test(url.pathname) || request.destination === 'script';
             if (isJsAsset) {
               return new Response(
@@ -901,88 +1330,60 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Network-first for warmed Next.js RSC payloads used by client navigation.
+  // Bypass the browser HTTP cache too. A mislabelled signed-in response
+  // there can otherwise satisfy fetch() after logout, even when offline.
+  // Network-first for Next.js Flight. Only _rsc is disposable. Never match
+  // another query's data, or keep callback parameters in Cache Storage.
   if (isNextRscRequest(url, request)) {
+    const cacheKey = getCanonicalRscCacheKey(url);
+    const cacheable = isPublicShell(url) &&
+      [...url.searchParams.keys()].every((key) => PUBLIC_QUERY_KEYS.has(key));
     event.respondWith(
-      caches.open(RSC_CACHE_NAME).then(async (cache) => {
-        const cacheKey = getCanonicalRscCacheKey(url);
-        const cachedCandidate =
-          await cache.match(cacheKey, { ignoreVary: true }) ||
-          await cache.match(cacheKey, { ignoreSearch: true, ignoreVary: true });
-        const cachedResponse = isRscResponse(cachedCandidate) ? cachedCandidate : undefined;
-
-        try {
-          const response = await fetch(request);
-          if (response.ok && isRscResponse(response)) {
-            try {
-              await cache.put(cacheKey, response.clone());
-              await trimCache(cache, RSC_CACHE_MAX_ENTRIES);
-            } catch {
-              // Storage quota or cache write failures must not discard a live RSC response.
-            }
-          }
-          return response;
-        } catch {
-          if (cachedResponse) return cachedResponse;
-          return createOfflineUnavailableResponse();
+      fetch(request, { cache: 'no-store' }).then((response) => {
+        if (cacheable && isPublicResponse(response) && isRscResponse(response)) {
+          event.waitUntil(warmRsc(cacheKey).catch(() => undefined));
         }
+        return response;
+      }).catch(async () => {
+        const cached = cacheable && await matchAnonymousShell(RSC_CACHE_NAME, cacheKey, isRscResponse);
+        return cached || createOfflineUnavailableResponse();
       })
     );
     return;
   }
 
-  // Network-first for navigation with offline fallback
   if (request.mode === 'navigate') {
-    if (isAdminRoute(url) || isOwnerRoute(url)) {
-      event.respondWith(
-        fetch(request).catch(() => matchCachedHtml('/offline').then((offlinePage) => {
-          if (offlinePage) return offlinePage;
-          return new Response('This page is unavailable offline.', {
-            status: 503,
-            statusText: 'Service Unavailable',
-            headers: {
-              'Content-Type': 'text/plain; charset=utf-8',
-              'Cache-Control': 'no-store',
-            },
-          });
-        }))
-      );
-      return;
-    }
-
+    // Client-side filters can use the bare shell. Events are filtered on the server.
+    const cacheable = isPublicShell(url) && !(url.pathname === '/events' && url.search);
     event.respondWith(
-      fetch(request)
-        .then((response) => {
-          if (isCacheablePage(url, request) && response.ok && isHtmlResponse(response)) {
-            event.waitUntil(cachePageResponse(request, response.clone()));
-          }
-          return response;
-        })
-        .catch(() => {
-          return matchCachedHtml(request, { ignoreSearch: true }).then((cachedPage) => {
-            if (cachedPage) return cachedPage;
-            return matchCachedHtml('/offline').then((offlinePage) => {
-              if (offlinePage) return offlinePage;
-              return new Response('Offline', {
-                status: 503,
-                statusText: 'Service Unavailable',
-                headers: {
-                  'Content-Type': 'text/plain; charset=utf-8',
-                  'Cache-Control': 'no-store',
-                },
-              });
-            });
-          });
-        })
+      fetch(request, { cache: 'no-store' }).then((response) => {
+        if (cacheable && isPublicResponse(response) && isHtmlResponse(response)) {
+          event.waitUntil(precacheStaticAsset(url.pathname).catch(() => undefined));
+        }
+        return response;
+      }).catch(async () => {
+        const page = cacheable && await matchCachedHtml(url.pathname);
+        if (page) return page;
+        // Never substitute an interactive document for Flight, a callback,
+        // filtered URL or a privileged page.
+        if (!url.search && ['/', '/schedule', '/offline'].includes(url.pathname)) return offlineGuide();
+        return await matchCachedHtml('/offline') || offlineRetryPage();
+      })
     );
     return;
   }
 
-  // Cache-first with network fallback for other same-origin static assets
+  // Only the manifest and versioned icons are precached outside /_next/static.
+  // A plain fetch of a page must not find a legacy entry in the static cache.
+  if (!STATIC_FILES.includes(url.pathname + url.search)) {
+    const options = request.destination === '' ? { cache: 'no-store' } : undefined;
+    event.respondWith(fetch(request, options).catch(() => createOfflineUnavailableResponse()));
+    return;
+  }
   event.respondWith(
     caches.open(CACHE_NAME).then((cache) =>
       cache.match(request).then((cachedResponse) => {
-        if (cachedResponse) {
+        if (isPublicStaticAsset(cachedResponse)) {
           return cachedResponse;
         }
         return fetch(request).catch(() => createOfflineUnavailableResponse());

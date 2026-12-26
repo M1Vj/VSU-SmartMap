@@ -21,6 +21,7 @@ type ReviewFormProps = {
   listingId: string;
   slug: string;
   isAuthenticated: boolean;
+  callbackFailed: boolean;
 };
 
 const RATING_LABELS = [
@@ -31,30 +32,79 @@ const RATING_LABELS = [
   "5 stars — excellent",
 ];
 
-export function ReviewForm({ listingId, slug, isAuthenticated }: ReviewFormProps) {
-  if (!isAuthenticated) {
-    return (
-      <div className="rounded-2xl border bg-card p-4 shadow-sm">
-        <p className="mb-3 text-sm text-muted-foreground">
-          Share your experience to help fellow students choose safely.
-        </p>
-        <Button
-          type="button"
-          variant="outline"
-          className="w-full rounded-full"
-          onClick={() => {
-            void signInWithGoogle(boardingHouseOAuthNext(slug));
-          }}
-        >
-          <LogIn className="mr-2 h-4 w-4" aria-hidden="true" />
-          Sign in with Google to write a review
-        </Button>
-      </div>
-    );
+export function ReviewForm({ listingId, slug, isAuthenticated, callbackFailed }: ReviewFormProps) {
+  if (isAuthenticated) {
+    return <AuthenticatedReviewForm listingId={listingId} slug={slug} />;
   }
 
   return (
-    <AuthenticatedReviewForm listingId={listingId} slug={slug} />
+    <ReviewSignIn key={`${slug}:${callbackFailed}`} slug={slug} callbackFailed={callbackFailed} />
+  );
+}
+
+function ReviewSignIn({ slug, callbackFailed }: Pick<ReviewFormProps, "slug" | "callbackFailed">) {
+  const [signIn, setSignIn] = useState<"idle" | "pending" | "failed" | "interrupted">(
+    callbackFailed ? "interrupted" : "idle",
+  );
+  const attempt = useRef(0);
+  const button = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    // The review can be several screens below the listing heading.
+    if (callbackFailed) {
+      button.current?.focus();
+      button.current?.scrollIntoView?.({ block: "center" });
+    }
+
+    function handlePageShow(event: PageTransitionEvent) {
+      if (!event.persisted) return;
+      // Back can restore the exact pending React tree, including the old promise.
+      attempt.current++;
+      setSignIn((state) => state === "pending" ? "interrupted" : state);
+    }
+    window.addEventListener("pageshow", handlePageShow);
+    return () => window.removeEventListener("pageshow", handlePageShow);
+  }, [callbackFailed]);
+
+  async function handleGoogleSignIn() {
+    const current = ++attempt.current;
+    setSignIn("pending");
+    try {
+      await signInWithGoogle(boardingHouseOAuthNext(slug));
+    } catch {
+      if (attempt.current === current) setSignIn("failed");
+    }
+  }
+
+  const error = signIn === "failed"
+    ? "Unable to start Google sign-in. Please try again."
+    : signIn === "interrupted"
+      ? "Google sign-in didn’t finish. Try again to write your review."
+      : null;
+
+  return (
+    <div className="rounded-2xl border bg-card p-4 shadow-sm">
+      <p className="mb-3 text-sm text-muted-foreground">
+        Share your experience to help fellow students choose safely.
+      </p>
+      {error && (
+        <p id="review-sign-in-error" role="alert" className="mb-3 text-sm font-medium text-destructive">
+          {error}
+        </p>
+      )}
+      <Button
+        ref={button}
+        type="button"
+        variant="outline"
+        className="h-auto w-full whitespace-normal rounded-full"
+        aria-describedby={error ? "review-sign-in-error" : undefined}
+        disabled={signIn === "pending"}
+        onClick={handleGoogleSignIn}
+      >
+        <LogIn className="mr-2 h-4 w-4" aria-hidden="true" />
+        {signIn === "pending" ? "Signing in…" : "Sign in with Google to write a review"}
+      </Button>
+    </div>
   );
 }
 
