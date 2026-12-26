@@ -169,6 +169,7 @@ function startOfflineGuide() {
           classes.append(item);
         }
       } catch {
+        if (attempt !== generation) return;
         status.textContent = 'Guest classes could not be read safely. Reconnect and open Schedule.';
       }
     };
@@ -402,7 +403,7 @@ figure{grid-column:1;grid-row:3/5;position:sticky;top:1rem}
       'Content-Type': 'text/html; charset=utf-8',
       'Cache-Control': 'no-store',
       'Referrer-Policy': 'no-referrer',
-      'Content-Security-Policy': "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; style-src 'sha256-jebNLt0JTdcG4STDdy0fdjNUDiPOQ753pi0b5voh944='; script-src 'sha256-zObyFPcp6GdXGk/mRtMvIH6SG1lN7HxBq0krnDUSRtQ='",
+      'Content-Security-Policy': "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; style-src 'sha256-jebNLt0JTdcG4STDdy0fdjNUDiPOQ753pi0b5voh944='; script-src 'sha256-rBjU5KEVjbRYJ75aHXqQcFn56cKXQoRrBaT5+IudrkQ='",
     },
   });
 }
