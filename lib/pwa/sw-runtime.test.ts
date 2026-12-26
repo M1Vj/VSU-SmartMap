@@ -14,7 +14,6 @@ type FakeRequest = {
 
 type FakeCache = {
   entries: Map<string, Response>;
-  matchOptionsLog: Array<{ ignoreSearch?: boolean; ignoreVary?: boolean } | undefined>;
   match: (
     request: Request | FakeRequest | string,
     options?: { ignoreSearch?: boolean; ignoreVary?: boolean },
@@ -31,12 +30,9 @@ function createKey(input: Request | FakeRequest | string, origin: string) {
 
 function createFakeCache(origin: string): FakeCache {
   const entries = new Map<string, Response>();
-  const matchOptionsLog: Array<{ ignoreSearch?: boolean; ignoreVary?: boolean } | undefined> = [];
   return {
     entries,
-    matchOptionsLog,
     async match(request, options) {
-      matchOptionsLog.push(options);
       const targetUrl = new URL(createKey(request, origin));
       const exact = entries.get(targetUrl.toString());
       if (exact) return exact.clone();
@@ -253,7 +249,7 @@ test("HTML and RSC caches are split and enforce Content-Type before caching and 
   });
   await harness.dispatchFetch(rscPoisonReq);
   assert.equal(
-    await rscCache.match("https://smartmap.test/events?_rsc=def"),
+    await rscCache.match("https://smartmap.test/events"),
     undefined,
   );
 
@@ -279,21 +275,21 @@ test("HTML and RSC caches are split and enforce Content-Type before caching and 
 
   // 5. Poisoned HTML cache entry with text/x-component must NOT be served for navigate
   await htmlCache.put(
-    "https://smartmap.test/poisoned",
+    "https://smartmap.test/directory",
     new Response("0:rsc-payload", {
       status: 200,
-      headers: { "Content-Type": "text/x-component" },
+      headers: { "Content-Type": "text/x-component", "X-SmartMap-Anonymous-Shell": "1" },
     }),
   );
   await htmlCache.put(
     "https://smartmap.test/offline",
     new Response("<html><head></head><body>Offline Shell</body></html>", {
       status: 200,
-      headers: { "Content-Type": "text/html; charset=utf-8" },
+      headers: { "Content-Type": "text/html; charset=utf-8", "X-SmartMap-Anonymous-Shell": "1" },
     }),
   );
   const poisonedNav = await harness.dispatchFetch(
-    makeFakeRequest("https://smartmap.test/poisoned", { mode: "navigate" }),
+    makeFakeRequest("https://smartmap.test/directory", { mode: "navigate" }),
   );
   assert.match(await poisonedNav.response!.text(), /Offline Shell/);
 
@@ -307,7 +303,7 @@ test("HTML and RSC caches are split and enforce Content-Type before caching and 
   assert.notEqual(uncachedRsc.response?.status, 204);
 });
 
-test("RSC cache canonicalizes _rsc tokens, caps entries at 40, and falls back with ignoreSearch + ignoreVary", async () => {
+test("RSC cache rotates _rsc tokens, caps entries at 40 and isolates public filters", async () => {
   let online = true;
   const harness = createSwHarness({
     fetchImpl: async (request) => {
@@ -340,28 +336,141 @@ test("RSC cache canonicalizes _rsc tokens, caps entries at 40, and falls back wi
   // Cap RSC cache at 40 entries
   for (let index = 0; index < 45; index += 1) {
     await harness.dispatchFetch(
-      makeFakeRequest(`https://smartmap.test/route-${index}?_rsc=tok-${index}`, {
+      makeFakeRequest(`https://smartmap.test/events?q=${index}&_rsc=tok-${index}`, {
         headers: new Headers({ RSC: "1" }),
       }),
     );
   }
   assert.equal(rscCache.entries.size, 40);
 
-  // Offline fallback for query-variant request matches with ignoreSearch + ignoreVary
   online = false;
-  rscCache.matchOptionsLog.length = 0;
-  const offlineFallback = await harness.dispatchFetch(
-    makeFakeRequest("https://smartmap.test/route-44?filter=open&_rsc=newtok", {
-      headers: new Headers({ RSC: "1" }),
-    }),
+  const matching = await harness.dispatchFetch(
+    makeFakeRequest("https://smartmap.test/events?q=44&_rsc=newtok"),
   );
-  assert.equal(offlineFallback.response?.status, 200);
-  assert.ok(
-    rscCache.matchOptionsLog.some(
-      (opts) => opts?.ignoreSearch === true && opts?.ignoreVary === true,
-    ),
-    "Expected RSC offline fallback to match with { ignoreSearch: true, ignoreVary: true }",
+  assert.equal(matching.response?.status, 200);
+  assert.match(await matching.response!.text(), /q=44/);
+  const miss = await harness.dispatchFetch(
+    makeFakeRequest("https://smartmap.test/events?q=other&_rsc=newtok"),
   );
+  assert.equal(miss.response?.status, 503);
+});
+
+test("offline reads reject unmarked and sensitive HTML, Flight and static entries", async () => {
+  const harness = createSwHarness({ fetchImpl: async () => { throw new Error("offline"); } });
+  const url = "https://smartmap.test/schedule";
+  const html = await harness.openCache("vsu-smartmap-html-v18");
+  const rsc = await harness.openCache("vsu-smartmap-rsc-v18");
+  const assets = await harness.openCache("vsu-smartmap-v18");
+  const marker = { "X-SmartMap-Anonymous-Shell": "1" };
+  const cases: Record<string, string>[] = [
+    { "X-SmartMap-Offline-Cache": "1" }, // Legacy v18 HTML.
+    { ...marker, "Cache-Control": "PRIVATE, max-age=60" },
+    { ...marker, "Cache-Control": "public, no-store" },
+    { ...marker, Vary: "RSC, Cookie" },
+    { ...marker, Vary: "Authorization" },
+    { ...marker, "Set-Cookie": "session=test" },
+  ];
+  for (const headers of cases) {
+    const page = new Response("private", { headers: { ...headers, "Content-Type": "text/html" } });
+    await html.put(url, page);
+    await html.put("/offline", page);
+    await assets.put("/_next/static/chunk.js", page);
+    await rsc.put(url, new Response("private", {
+      headers: { ...headers, "Content-Type": "text/x-component" },
+    }));
+    for (const request of [
+      makeFakeRequest(url, { mode: "navigate" }),
+      makeFakeRequest(url + "?_rsc=one"),
+      makeFakeRequest("https://smartmap.test/_next/static/chunk.js"),
+    ]) {
+      const { response } = await harness.dispatchFetch(request);
+      assert.equal(response?.status, 503);
+      assert.doesNotMatch(await response!.text(), /private/);
+    }
+  }
+});
+
+test("private responses never warm pages or their chunks, including at install", async () => {
+  const seen: string[] = [];
+  let privateShells = true;
+  const harness = createSwHarness({
+    fetchImpl: async (request) => {
+      const path = new URL(request.url).pathname;
+      seen.push(path);
+      if (path.startsWith("/icons/") || path === "/manifest.json") return new Response("asset");
+      const flight = request.headers.get("RSC") === "1";
+      const anonymous = "credentials" in request && request.credentials === "omit";
+      return new Response('<script src="/_next/static/hidden.js"></script>', {
+        headers: {
+          "Content-Type": flight ? "text/x-component" : "text/html",
+          "Cache-Control": privateShells || anonymous ? "private, no-store" : "public",
+        },
+      });
+    },
+  });
+  let installed: Promise<unknown> | undefined;
+  harness.listeners.get("install")?.({ waitUntil: (task: Promise<unknown>) => { installed = task; } });
+  assert.ok(installed);
+  await installed;
+  for (privateShells of [true, false]) {
+    for (const request of [
+      makeFakeRequest("https://smartmap.test/schedule", { mode: "navigate" }),
+      makeFakeRequest("https://smartmap.test/schedule", { headers: new Headers({ RSC: "1" }) }),
+    ]) {
+      const { response } = await harness.dispatchFetch(request);
+      assert.equal(response?.status, 200);
+    }
+  }
+  assert.ok(!seen.includes("/_next/static/hidden.js"));
+  assert.equal((await harness.openCache("vsu-smartmap-html-v18")).entries.size, 0);
+  assert.equal((await harness.openCache("vsu-smartmap-rsc-v18")).entries.size, 0);
+});
+
+test("only anonymous copies of public shells survive a session change", async () => {
+  let online = true;
+  const harness = createSwHarness({
+    fetchImpl: async (request) => {
+      if (!online) throw new Error("offline");
+      const anonymous = "credentials" in request && request.credentials === "omit";
+      return new Response(anonymous ? "public" : "signed-in", {
+        headers: { "Content-Type": request.headers.has("RSC") ? "text/x-component" : "text/html" },
+      });
+    },
+  });
+  const html = await harness.openCache("vsu-smartmap-html-v18");
+  const rsc = await harness.openCache("vsu-smartmap-rsc-v18");
+  const origin = "https://smartmap.test";
+  const detail = "/boarding-houses/green-gate";
+  const paths = ["/schedule", "/boarding-houses", detail, "/owner", "/admin", "/unknown"];
+  for (const path of paths) {
+    for (const request of [
+      makeFakeRequest(origin + path, { mode: "navigate" }),
+      makeFakeRequest(origin + path + "?_rsc=first", { headers: new Headers({ RSC: "1" }) }),
+    ]) {
+      const { response } = await harness.dispatchFetch(request);
+      assert.equal(await response!.text(), "signed-in");
+    }
+  }
+  await harness.dispatchFetch(makeFakeRequest(origin + "/schedule?code=secret&_rsc=one"));
+  for (const cache of [html, rsc]) {
+    assert.deepEqual([...cache.entries.keys()], [origin + "/schedule", origin + "/boarding-houses"]);
+    for (const entry of cache.entries.values()) assert.doesNotMatch(await entry.clone().text(), /signed-in/);
+  }
+  online = false;
+  for (const path of paths) {
+    const expected = path === "/schedule" || path === "/boarding-houses" ? 200 : 503;
+    for (const request of [
+      makeFakeRequest(origin + path, { mode: "navigate" }),
+      makeFakeRequest(origin + path + "?_rsc=second"),
+    ]) {
+      const { response } = await harness.dispatchFetch(request);
+      assert.equal(response?.status, expected, path);
+      assert.doesNotMatch(await response!.text(), /signed-in/);
+    }
+  }
+  await assert.rejects(harness.dispatchFetch(makeFakeRequest(origin + "/schedule", {
+    headers: new Headers({ RSC: "1", Authorization: "Bearer synthetic" }),
+  })), /offline/);
 });
 
 test("cross-origin non-tile GETs pass through unintercepted and offline same-origin misses never return 204", async () => {

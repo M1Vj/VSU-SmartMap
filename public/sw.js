@@ -27,7 +27,7 @@ const REQUIRED_STATIC_ASSETS = new Set([
   '/icons/icon-512x512.png?v=20260709',
 ]);
 
-const STATIC_ASSETS = [
+const PUBLIC_SHELLS = new Set([
   '/',
   '/directory',
   '/boarding-houses',
@@ -36,17 +36,29 @@ const STATIC_ASSETS = [
   '/info',
   '/schedule',
   '/offline',
+]);
+
+const PUBLIC_QUERY_KEYS = new Set([
+  '_rsc', 'q', 'category', 'timeframe', 'facility', 'room', 'navigate',
+  'boarding', 'boardingHouse', 'guide',
+]);
+
+const STATIC_FILES = [
   '/manifest.json',
   '/icons/icon-192x192.png?v=20260709',
   '/icons/icon-512x512.png?v=20260709',
 ];
 
+const STATIC_ASSETS = [...PUBLIC_SHELLS, ...STATIC_FILES];
+
+// Older workers cached credentialed responses, even on public routes.
+const ANONYMOUS_SHELL_HEADER = 'X-SmartMap-Anonymous-Shell';
 const OFFLINE_CACHE_META_TAG = '<meta name="vsu-offline-cache" content="1">';
 
 function hasContentType(response, expectedMime) {
   if (!response || !response.headers) return false;
   const contentType = (response.headers.get('Content-Type') || '').toLowerCase();
-  return contentType.includes(expectedMime);
+  return contentType.split(';', 1)[0].trim() === expectedMime;
 }
 
 function isHtmlResponse(response) {
@@ -169,7 +181,7 @@ async function cacheMapAssetRequest(
 
 async function fetchAndCacheStaticAsset(request, cache) {
   const response = await fetch(request);
-  if (!response.ok) return response;
+  if (!isPublicStaticAsset(response)) return response;
 
   try {
     await cache.put(request, response.clone());
@@ -223,28 +235,32 @@ function isSameOriginGet(url, request) {
   return url.origin === self.location.origin && request.method === 'GET';
 }
 
-function isAdminRoute(url) {
-  return url.origin === self.location.origin && url.pathname.startsWith('/admin');
+function isPublicShell(url) {
+  return url.origin === self.location.origin && PUBLIC_SHELLS.has(url.pathname);
 }
 
-function isOwnerRoute(url) {
-  return url.origin === self.location.origin && url.pathname.startsWith('/owner');
+function isPublicResponse(response) {
+  return response?.status === 200 && !response.redirected && !hasSensitiveCacheHeaders(response);
 }
 
-function isCacheablePage(url, request) {
-  if (!isSameOriginGet(url, request)) return false;
-  if (isAdminRoute(url)) return false;
-  if (isOwnerRoute(url)) return false;
-  if (url.pathname.startsWith('/api/')) return false;
-  if (url.pathname.startsWith('/_next/')) return false;
-  return request.mode === 'navigate';
+function isPublicStaticAsset(response) {
+  return isPublicResponse(response) && !isHtmlResponse(response) && !isRscResponse(response);
+}
+
+// FetchEvent hides Cookie, including HttpOnly sessions. Only store a fresh,
+// credential-free representation, never a clone of a user's navigation.
+function anonymousRequest(url, headers) {
+  return new Request(url, { credentials: 'omit', cache: 'no-store', redirect: 'error', headers });
+}
+
+function isAnonymousShell(response, matchesType) {
+  return isPublicResponse(response) && matchesType(response) &&
+    response.headers.get(ANONYMOUS_SHELL_HEADER) === '1';
 }
 
 function isNextRscRequest(url, request) {
   const accept = request.headers.get('Accept') || '';
   if (!isSameOriginGet(url, request)) return false;
-  if (isAdminRoute(url)) return false;
-  if (isOwnerRoute(url)) return false;
   return request.headers.get('RSC') === '1' ||
     url.searchParams.has('_rsc') ||
     accept.includes('text/x-component');
@@ -298,13 +314,21 @@ function putForPrecache(cache, request, response) {
   );
 }
 
+// Chromium limits concurrent install fetches until their bodies are released.
+function discardPrecacheResponse(response) {
+  if (response.body) void response.body.cancel().catch(() => undefined);
+}
+
 async function cacheOptionalStaticAsset(assetUrl, cache) {
-  const request = new Request(assetUrl);
+  const request = anonymousRequest(assetUrl);
+  const url = new URL(request.url);
+  if (url.origin !== self.location.origin || !url.pathname.startsWith('/_next/static/')) return;
   const cached = await matchForPrecache(cache, request);
-  if (cached) return;
+  if (isPublicStaticAsset(cached)) return;
 
   const response = await fetchForPrecache(request);
-  if (!response.ok) {
+  if (!isPublicStaticAsset(response)) {
+    discardPrecacheResponse(response);
     throw new Error(`Failed to precache optional asset ${assetUrl}: ${response.status}`);
   }
   await putForPrecache(cache, request, response);
@@ -331,7 +355,11 @@ async function cachePageResponse(
   staticCacheArg,
   optionalAssetTasks
 ) {
-  if (!response || !response.ok || !isHtmlResponse(response)) return;
+  if (request.credentials !== 'omit' || !isPublicShell(new URL(request.url)) ||
+      !isPublicResponse(response) || !isHtmlResponse(response)) {
+    discardPrecacheResponse(response);
+    return;
+  }
   const htmlCache = htmlCacheArg || await caches.open(HTML_CACHE_NAME);
   const staticCache = staticCacheArg || await caches.open(CACHE_NAME);
 
@@ -340,6 +368,7 @@ async function cachePageResponse(
   headers.delete('Content-Encoding');
   headers.delete('ETag');
   headers.set('X-SmartMap-Offline-Cache', '1');
+  headers.set(ANONYMOUS_SHELL_HEADER, '1');
 
   const html = await runBoundedPrecacheOperation(
     `read ${request.url} response body`,
@@ -359,29 +388,56 @@ async function cachePageResponse(
   await cacheStaticAssetsFromHtml(html, staticCache, optionalAssetTasks);
 }
 
-async function matchCachedHtml(requestOrUrl, options) {
-  const htmlCache = await caches.open(HTML_CACHE_NAME);
-  const cached = await htmlCache.match(requestOrUrl, options);
-  if (cached && isHtmlResponse(cached)) {
-    return cached;
+async function matchCachedHtml(path) {
+  return matchAnonymousShell(HTML_CACHE_NAME, path, isHtmlResponse);
+}
+
+async function matchAnonymousShell(name, key, matchesType) {
+  try {
+    const cache = await caches.open(name);
+    const cached = await cache.match(key);
+    if (isAnonymousShell(cached, matchesType)) return cached;
+  } catch {
+    // Treat unavailable Cache Storage as an offline miss.
   }
   return undefined;
 }
 
 async function precacheStaticAsset(asset, htmlCache, staticCache, optionalAssetTasks) {
-  const request = new Request(asset);
+  const request = anonymousRequest(asset);
   const response = await fetchForPrecache(request);
 
   if (!response.ok) {
+    discardPrecacheResponse(response);
     throw new Error(`Failed to precache ${asset}: ${response.status}`);
   }
 
-  if (isHtmlResponse(response)) {
+  if (PUBLIC_SHELLS.has(asset)) {
     await cachePageResponse(request, response, htmlCache, staticCache, optionalAssetTasks);
+  } else if (isPublicStaticAsset(response)) {
+    await putForPrecache(staticCache, request, response);
+  } else {
+    discardPrecacheResponse(response);
+  }
+}
+
+async function warmRsc(cacheKey) {
+  // A standalone Flight request has no router state or prefetch headers.
+  // Next validates the corresponding empty _rsc value.
+  const url = new URL(cacheKey.url);
+  url.searchParams.set('_rsc', '');
+  const response = await fetchForPrecache(anonymousRequest(url, { RSC: '1' }));
+  if (!isPublicResponse(response) || !isRscResponse(response)) {
+    discardPrecacheResponse(response);
     return;
   }
-
-  await putForPrecache(staticCache, request, response);
+  const headers = new Headers(response.headers);
+  headers.set(ANONYMOUS_SHELL_HEADER, '1');
+  headers.delete('Content-Encoding');
+  headers.delete('Content-Length');
+  const cache = await caches.open(RSC_CACHE_NAME);
+  await putForPrecache(cache, cacheKey, new Response(response.body, { headers }));
+  await trimCache(cache, RSC_CACHE_MAX_ENTRIES);
 }
 
 const JAVASCRIPT_MIME_TYPES = new Set([
@@ -782,6 +838,25 @@ self.addEventListener('message', (event) => {
   }
 });
 
+// Retire unmarked v18 pages without disturbing the static or map caches.
+// Reads also validate every hit in case an older worker finishes a late write.
+async function retireLegacyPages(name, matchesType) {
+  const cache = await caches.open(name);
+  for (const key of await cache.keys()) {
+    const url = new URL(key.url);
+    if (url.origin !== self.location.origin) continue;
+    if (!isPublicShell(url) || !isAnonymousShell(await cache.match(key), matchesType)) {
+      await cache.delete(key);
+    }
+  }
+}
+
+function isManagedCache(name) {
+  return /^vsu-smartmap-(?:(?:html|rsc)-)?v\d+$/.test(name) ||
+    VISCA_BUNDLE_CACHE_NAME_PATTERN.test(name) || name === PREVIOUS_TILE_CACHE_NAME ||
+    name === TILE_CACHE_NAME || name === MAP_ASSET_CACHE_NAME || name === 'api-cache-v2';
+}
+
 self.addEventListener('activate', (event) => {
   const keepCaches = [
     CACHE_NAME,
@@ -793,21 +868,19 @@ self.addEventListener('activate', (event) => {
   ];
   event.waitUntil(
     caches.keys().then((cacheNames) => {
-      const migration = IS_LOCAL_DEVELOPMENT
-        ? Promise.resolve()
-        : migratePreviousTileCache(cacheNames);
-      const deleteCaches = migration.then(() => Promise.all(
-        cacheNames
-          .filter((name) => !keepCaches.includes(name))
-          .map((name) => caches.delete(name))
-      ));
+      const managed = cacheNames.filter(isManagedCache);
       if (!IS_LOCAL_DEVELOPMENT) {
-        return deleteCaches.then(() => self.clients.claim());
+        return Promise.all([
+          migratePreviousTileCache(cacheNames),
+          cacheNames.includes(HTML_CACHE_NAME) && retireLegacyPages(HTML_CACHE_NAME, isHtmlResponse),
+          cacheNames.includes(RSC_CACHE_NAME) && retireLegacyPages(RSC_CACHE_NAME, isRscResponse),
+        ]).then(() => Promise.all(
+          managed.filter((name) => !keepCaches.includes(name)).map((name) => caches.delete(name))
+        )).then(() => self.clients.claim());
       }
 
       return Promise.all([
-        deleteCaches,
-        caches.keys().then((names) => Promise.all(names.map((name) => caches.delete(name)))),
+        ...managed.map((name) => caches.delete(name)),
         self.registration.unregister(),
       ]);
     })
@@ -837,12 +910,20 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
+  if (isSameOriginGet(url, request) && (
+    request.headers.has('Authorization') || request.headers.has('Cookie') ||
+    request.cache === 'no-store' || /\bno-store\b/i.test(request.headers.get('Cache-Control') || '')
+  )) {
+    event.respondWith(fetch(request, { cache: 'no-store' }));
+    return;
+  }
+
   // Cache-first for Next.js static assets (versioned/immutable)
   if (isSameOriginGet(url, request) && url.pathname.startsWith('/_next/static/')) {
     event.respondWith(
       caches.open(CACHE_NAME).then((cache) =>
         cache.match(request).then((cached) =>
-          cached || fetchAndCacheStaticAsset(request, cache).catch(() => {
+          isPublicStaticAsset(cached) ? cached : fetchAndCacheStaticAsset(request, cache).catch(() => {
             const isJsAsset = /\.(?:m?js|cjs)$/i.test(url.pathname) || request.destination === 'script';
             if (isJsAsset) {
               return new Response(
@@ -901,88 +982,61 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Network-first for warmed Next.js RSC payloads used by client navigation.
+  // Bypass the browser HTTP cache too. A mislabelled signed-in response
+  // there can otherwise satisfy fetch() after logout, even when offline.
+  // Network-first for Next.js Flight. Only _rsc is disposable. Never match
+  // another query's data, or keep callback parameters in Cache Storage.
   if (isNextRscRequest(url, request)) {
+    const cacheKey = getCanonicalRscCacheKey(url);
+    const cacheable = isPublicShell(url) &&
+      [...url.searchParams.keys()].every((key) => PUBLIC_QUERY_KEYS.has(key));
     event.respondWith(
-      caches.open(RSC_CACHE_NAME).then(async (cache) => {
-        const cacheKey = getCanonicalRscCacheKey(url);
-        const cachedCandidate =
-          await cache.match(cacheKey, { ignoreVary: true }) ||
-          await cache.match(cacheKey, { ignoreSearch: true, ignoreVary: true });
-        const cachedResponse = isRscResponse(cachedCandidate) ? cachedCandidate : undefined;
-
-        try {
-          const response = await fetch(request);
-          if (response.ok && isRscResponse(response)) {
-            try {
-              await cache.put(cacheKey, response.clone());
-              await trimCache(cache, RSC_CACHE_MAX_ENTRIES);
-            } catch {
-              // Storage quota or cache write failures must not discard a live RSC response.
-            }
-          }
-          return response;
-        } catch {
-          if (cachedResponse) return cachedResponse;
-          return createOfflineUnavailableResponse();
+      fetch(request, { cache: 'no-store' }).then((response) => {
+        if (cacheable && isPublicResponse(response) && isRscResponse(response)) {
+          event.waitUntil(warmRsc(cacheKey).catch(() => undefined));
         }
+        return response;
+      }).catch(async () => {
+        const cached = cacheable && await matchAnonymousShell(RSC_CACHE_NAME, cacheKey, isRscResponse);
+        return cached || createOfflineUnavailableResponse();
       })
     );
     return;
   }
 
-  // Network-first for navigation with offline fallback
   if (request.mode === 'navigate') {
-    if (isAdminRoute(url) || isOwnerRoute(url)) {
-      event.respondWith(
-        fetch(request).catch(() => matchCachedHtml('/offline').then((offlinePage) => {
-          if (offlinePage) return offlinePage;
-          return new Response('This page is unavailable offline.', {
-            status: 503,
-            statusText: 'Service Unavailable',
-            headers: {
-              'Content-Type': 'text/plain; charset=utf-8',
-              'Cache-Control': 'no-store',
-            },
-          });
-        }))
-      );
-      return;
-    }
-
+    // Client-side filters can use the bare shell. Events are filtered on the server.
+    const cacheable = isPublicShell(url) && !(url.pathname === '/events' && url.search);
     event.respondWith(
-      fetch(request)
-        .then((response) => {
-          if (isCacheablePage(url, request) && response.ok && isHtmlResponse(response)) {
-            event.waitUntil(cachePageResponse(request, response.clone()));
-          }
-          return response;
-        })
-        .catch(() => {
-          return matchCachedHtml(request, { ignoreSearch: true }).then((cachedPage) => {
-            if (cachedPage) return cachedPage;
-            return matchCachedHtml('/offline').then((offlinePage) => {
-              if (offlinePage) return offlinePage;
-              return new Response('Offline', {
-                status: 503,
-                statusText: 'Service Unavailable',
-                headers: {
-                  'Content-Type': 'text/plain; charset=utf-8',
-                  'Cache-Control': 'no-store',
-                },
-              });
-            });
-          });
-        })
+      fetch(request, { cache: 'no-store' }).then((response) => {
+        if (cacheable && isPublicResponse(response) && isHtmlResponse(response)) {
+          event.waitUntil(precacheStaticAsset(url.pathname).catch(() => undefined));
+        }
+        return response;
+      }).catch(async () => {
+        const page = cacheable && await matchCachedHtml(url.pathname);
+        return page || await matchCachedHtml('/offline') || new Response(
+          '<!doctype html><html lang="en"><meta name="viewport" content="width=device-width">' +
+          '<title>Offline</title><main><h1>You are offline</h1><p>Reconnect to continue.</p>' +
+          '<a href="">Try again</a> · <a href="/">Open campus map</a></main></html>',
+          { status: 503, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' } }
+        );
+      })
     );
     return;
   }
 
-  // Cache-first with network fallback for other same-origin static assets
+  // Only the manifest and versioned icons are precached outside /_next/static.
+  // A plain fetch of a page must not find a legacy entry in the static cache.
+  if (!STATIC_FILES.includes(url.pathname + url.search)) {
+    const options = request.destination === '' ? { cache: 'no-store' } : undefined;
+    event.respondWith(fetch(request, options).catch(() => createOfflineUnavailableResponse()));
+    return;
+  }
   event.respondWith(
     caches.open(CACHE_NAME).then((cache) =>
       cache.match(request).then((cachedResponse) => {
-        if (cachedResponse) {
+        if (isPublicStaticAsset(cachedResponse)) {
           return cachedResponse;
         }
         return fetch(request).catch(() => createOfflineUnavailableResponse());

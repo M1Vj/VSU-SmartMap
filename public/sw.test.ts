@@ -21,7 +21,8 @@ const BUNDLE_SCRIPT = path.join(REPO_ROOT, "visca", "visca-play", "bundle-smartm
 const source = readFileSync(new URL("./sw.js", import.meta.url), "utf8");
 
 test("the schedule application shell remains available for offline precaching", () => {
-  assert.match(source, /STATIC_ASSETS\s*=\s*\[[\s\S]*["']\/schedule["']/);
+  assert.match(source, /PUBLIC_SHELLS = new Set\(\[[^\]]*'\/schedule'/);
+  assert.match(source, /STATIC_ASSETS = \[\s*\.\.\.PUBLIC_SHELLS/);
 });
 
 test("schedule, auth, API, and Supabase request payloads are never cached", () => {
@@ -106,7 +107,7 @@ test("cached modified HTML responses strip body-dependent headers", () => {
   assert.match(helper, /headers\.delete\(['"]ETag['"]\)/);
 });
 
-test("RSC cache canonicalizes _rsc keys, caps entries, and matches with ignoreVary", () => {
+test("RSC cache canonicalizes only _rsc and bounds anonymous entries", () => {
   assert.match(source, /const RSC_CACHE_MAX_ENTRIES = 40/);
   assert.match(source, /canonicalUrl\.searchParams\.delete\(['"]_rsc['"]\)/);
   const rscStart = source.indexOf("if (isNextRscRequest(url, request))");
@@ -114,8 +115,9 @@ test("RSC cache canonicalizes _rsc keys, caps entries, and matches with ignoreVa
   assert.ok(rscStart >= 0 && rscEnd > rscStart);
   const rscBranch = source.slice(rscStart, rscEnd);
   assert.match(rscBranch, /getCanonicalRscCacheKey\(url\)/);
-  assert.match(rscBranch, /ignoreSearch:\s*true,\s*ignoreVary:\s*true/);
-  assert.match(rscBranch, /trimCache\(cache,\s*RSC_CACHE_MAX_ENTRIES\)/);
+  assert.doesNotMatch(rscBranch, /ignoreSearch|ignoreVary/);
+  assert.match(rscBranch, /warmRsc\(cacheKey\)/);
+  assert.match(source, /trimCache\(cache,\s*RSC_CACHE_MAX_ENTRIES\)/);
 });
 
 type FakeRequest = {

@@ -13,12 +13,32 @@ let writeSession: (setAll: WriteCookies) => void;
 
 mock.module("@supabase/ssr", {
   namedExports: {
-    createServerClient(_url: string, _key: string, { cookies }: { cookies: { setAll: WriteCookies } }) {
+    createServerClient(_url: string, _key: string, { cookies }: {
+      cookies: { getAll(): { name: string; value: string }[]; setAll: WriteCookies };
+    }) {
       return {
+        from(table: string) {
+          assert.equal(table, "app_user_roles");
+          return {
+            select(column: string) {
+              assert.equal(column, "role");
+              return {
+                async eq(key: string, id: string) {
+                  assert.deepEqual([key, id], ["user_id", "owner-id"]);
+                  return { data: [{ role: "boarding_house_owner" }], error: null };
+                },
+              };
+            },
+          };
+        },
         auth: {
           async getUser() {
+            const incoming = cookies.getAll().find(({ name }) => name === "sb-session");
+            const user = incoming?.value === "owner-session" ? { id: "owner-id" }
+              : incoming?.value === "visitor-session" ? { id: "visitor-id" }
+              : null;
             writeSession(cookies.setAll);
-            return { data: { user: null } };
+            return { data: { user } };
           },
           async exchangeCodeForSession() {
             writeSession(cookies.setAll);
@@ -169,5 +189,47 @@ for (const [path, location] of [
     if (path === "/") {
       assert.match(response.headers.get("x-middleware-request-cookie") ?? "", /sb-verifier=/);
     }
+  });
+}
+
+function rotateSession(value: string) {
+  return (setAll: WriteCookies) => {
+    setAll([session, { name: "sb-verifier", value: "used", options: { path: "/" } }]);
+    setAll([{ ...session, value }]);
+    setAll([{ name: "sb-verifier", value: "", options: { path: "/", maxAge: 0 } }]);
+  };
+}
+
+for (const destination of ["/owner", "/", "/schedule", "/boarding-houses/green-gate"]) {
+  test(`callback and proxy preserve the last replacement and deletion on ${destination}`, async () => {
+    const value = destination === "/owner" ? "owner-session" : "visitor-session";
+    writeSession = rotateSession(value);
+    const response = await request(`/auth/callback?code=test&next=${encodeURIComponent(destination)}`);
+    assert.equal(response.status, 307);
+    assert.equal(response.headers.get("location"), destination);
+    assertCacheHeaders(response);
+    const writes = response.headers.getSetCookie();
+    assert.equal(writes.length, 2);
+    assert.ok(writes.some((line) => line.startsWith(`sb-session=${value};`) && line.includes("HttpOnly")));
+    assert.ok(writes.some((line) => /^sb-verifier=;.*Max-Age=0/.test(line)));
+    assert.doesNotMatch(writes.join(" "), /fresh|used/);
+
+    const cookie = response.cookies.get("sb-session")!;
+    writeSession = rotateSession("refreshed");
+    const continuation = new NextRequest(new URL(destination, "https://example.test"), {
+      headers: { cookie: `${cookie.name}=${cookie.value}` },
+    });
+    const continued = await (await proxyModule).proxy(continuation);
+    assert.equal(continued.status, 200);
+    assert.equal(continued.headers.get("location"), null);
+    assert.equal(continued.headers.get("x-middleware-next"), "1");
+    assert.equal(
+      continued.headers.get("x-middleware-request-cookie"),
+      "sb-session=refreshed; sb-verifier=",
+    );
+    assert.equal(continued.headers.getSetCookie().length, 2);
+    assert.equal(continued.cookies.get("sb-verifier")?.maxAge, 0);
+    assert.equal(continued.cookies.get("sb-session")?.value, "refreshed");
+    assertCacheHeaders(continued);
   });
 }

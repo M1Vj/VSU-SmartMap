@@ -32,6 +32,17 @@ const RATING_LABELS = [
 ];
 
 export function ReviewForm({ listingId, slug, isAuthenticated }: ReviewFormProps) {
+  const [signIn, setSignIn] = useState<"idle" | "pending" | "failed">("idle");
+
+  async function handleGoogleSignIn() {
+    setSignIn("pending");
+    try {
+      await signInWithGoogle(boardingHouseOAuthNext(slug));
+    } catch {
+      setSignIn("failed");
+    }
+  }
+
   if (!isAuthenticated) {
     return (
       <div className="rounded-2xl border bg-card p-4 shadow-sm">
@@ -42,13 +53,17 @@ export function ReviewForm({ listingId, slug, isAuthenticated }: ReviewFormProps
           type="button"
           variant="outline"
           className="w-full rounded-full"
-          onClick={() => {
-            void signInWithGoogle(boardingHouseOAuthNext(slug));
-          }}
+          disabled={signIn === "pending"}
+          onClick={handleGoogleSignIn}
         >
           <LogIn className="mr-2 h-4 w-4" aria-hidden="true" />
-          Sign in with Google to write a review
+          {signIn === "pending" ? "Signing in…" : "Sign in with Google to write a review"}
         </Button>
+        {signIn === "failed" && (
+          <p role="alert" className="mt-3 text-sm font-medium text-destructive">
+            Unable to start Google sign-in. Please try again.
+          </p>
+        )}
       </div>
     );
   }
