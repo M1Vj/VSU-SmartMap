@@ -4,6 +4,7 @@ import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import vm from "node:vm";
+import { VSU_WALK_PRESETS } from "../boarding-houses/walk-presets";
 
 type FakeRequest = {
   url: string;
@@ -279,14 +280,14 @@ test("HTML and RSC caches are split and enforce Content-Type before caching and 
     "https://smartmap.test/directory",
     new Response("0:rsc-payload", {
       status: 200,
-      headers: { "Content-Type": "text/x-component", "X-SmartMap-Anonymous-Shell": "1" },
+      headers: { "Content-Type": "text/x-component", "X-SmartMap-Anonymous-Shell": "2" },
     }),
   );
   await htmlCache.put(
     "https://smartmap.test/offline",
     new Response("<html><head></head><body>Offline Shell</body></html>", {
       status: 200,
-      headers: { "Content-Type": "text/html; charset=utf-8", "X-SmartMap-Anonymous-Shell": "1" },
+      headers: { "Content-Type": "text/html; charset=utf-8", "X-SmartMap-Anonymous-Shell": "2" },
     }),
   );
   const poisonedNav = await harness.dispatchFetch(
@@ -362,9 +363,12 @@ test("offline reads reject unmarked and sensitive HTML, Flight and static entrie
   const html = await harness.openCache("vsu-smartmap-html-v18");
   const rsc = await harness.openCache("vsu-smartmap-rsc-v18");
   const assets = await harness.openCache("vsu-smartmap-v18");
-  const marker = { "X-SmartMap-Anonymous-Shell": "1" };
+  const marker = { "X-SmartMap-Anonymous-Shell": "2" };
   const cases: Record<string, string>[] = [
     { "X-SmartMap-Offline-Cache": "1" }, // Legacy v18 HTML.
+    { "X-SmartMap-Anonymous-Shell": "1" }, // Before nonce checks.
+    { ...marker, "Content-Security-Policy": "script-src 'nonce-example'" },
+    { ...marker, "Content-Security-Policy-Report-Only": "script-src 'nonce-example'" },
     { ...marker, "Cache-Control": "PRIVATE, max-age=60" },
     { ...marker, "Cache-Control": "public, no-store" },
     { ...marker, Vary: "RSC, Cookie" },
@@ -385,13 +389,82 @@ test("offline reads reject unmarked and sensitive HTML, Flight and static entrie
       makeFakeRequest("https://smartmap.test/_next/static/chunk.js"),
     ]) {
       const { response } = await harness.dispatchFetch(request);
-      assert.equal(response?.status, 503);
+      assert.equal(response?.status, request.mode === "navigate" ? 200 : 503);
       assert.doesNotMatch(await response!.text(), /private/);
     }
   }
 });
 
-test("a cold offline navigation offers a script-free, no-store retry without reflecting the URL", async () => {
+test("a current marker cannot authorize nonce-bearing bodies on offline reads", async () => {
+  const harness = createSwHarness({ fetchImpl: async () => { throw new Error("offline"); } });
+  for (const [kind, type] of [["html", "text/html"], ["rsc", "text/x-component"]]) {
+    const cache = await harness.openCache(`vsu-smartmap-${kind}-v18`);
+    await cache.put("/", new Response(kind === "html" ? '<style nonce="secret">' : '0:{"nonce":"secret"}', {
+      headers: { "Content-Type": type, "X-SmartMap-Anonymous-Shell": "2" },
+    }));
+    const request = kind === "html" ? makeFakeRequest("https://smartmap.test/", { mode: "navigate" })
+      : makeFakeRequest("https://smartmap.test/?_rsc=one");
+    const { response } = await harness.dispatchFetch(request);
+    assert.equal(response?.status, kind === "html" ? 200 : 503);
+    assert.doesNotMatch(await response!.text(), /secret/);
+  }
+});
+
+test("offline entry points have a self-contained, no-store guide and pinned scripts", async () => {
+  const harness = createSwHarness({ fetchImpl: async () => { throw new Error("offline"); } });
+  for (const path of ["/", "/schedule", "/offline"]) {
+    const { response } = await harness.dispatchFetch(
+      makeFakeRequest("https://smartmap.test" + path, { mode: "navigate" }),
+    );
+    assert.equal(response?.status, 200);
+    assert.equal(response.headers.get("Cache-Control"), "no-store");
+    assert.equal(response.headers.get("Referrer-Policy"), "no-referrer");
+    const html = await response.text();
+    assert.match(html, /Campus SmartMap/);
+    for (const { shortLabel, label, coordinates } of VSU_WALK_PRESETS) {
+      assert.ok(html.includes(`['${shortLabel}', '${label}', ${coordinates.lat}, ${coordinates.lng}]`));
+    }
+    assert.doesNotMatch(html, /\bsrc=|\son\w+=|unsafe-inline|https?:\/\/smartmap/i);
+    const hashes = ["style", "script"].map((tag) => {
+      const source = html.split("<" + tag + ">")[1]?.split("</" + tag + ">")[0];
+      assert.ok(source);
+      return tag + "-src 'sha256-" + createHash("sha256").update(source).digest("base64") + "'";
+    });
+    assert.equal(response.headers.get("Content-Security-Policy"),
+      "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; " + hashes.join("; "));
+  }
+  for (const path of ["/admin", "/owner", "/schedule?code=secret", "/boarding-houses/listing"]) {
+    const { response } = await harness.dispatchFetch(
+      makeFakeRequest("https://smartmap.test" + path, { mode: "navigate" }),
+    );
+    assert.equal(response?.status, 503);
+    assert.doesNotMatch(await response.text(), /<script|secret/);
+  }
+});
+
+test("nonce-bearing anonymous responses cannot warm HTML or Flight even if marked public", async () => {
+  for (const policy of ["script-src 'nonce-example'", ""]) {
+    const harness = createSwHarness({
+      fetchImpl: async (request) => {
+        const flight = request.headers.has("RSC");
+        return new Response(policy ? "body" : flight ? '0:{"nonce":"example"}' : '<script nonce="example">',
+          { headers: {
+            "Content-Security-Policy": policy,
+            "Content-Type": flight ? "text/x-component" : "text/html",
+            "Cache-Control": "public",
+          } });
+      },
+    });
+    const url = "https://smartmap.test/";
+    await harness.dispatchFetch(makeFakeRequest(url, { mode: "navigate" }));
+    await harness.dispatchFetch(makeFakeRequest(url + "?_rsc=one", { headers: new Headers({ RSC: "1" }) }));
+    for (const kind of ["html", "rsc"]) {
+      assert.equal((await harness.openCache("vsu-smartmap-" + kind + "-v18")).entries.size, 0);
+    }
+  }
+});
+
+test("a query URL offers a script-free, no-store retry without reflecting the URL", async () => {
   const harness = createSwHarness({ fetchImpl: async () => { throw new Error("offline"); } });
   const { response } = await harness.dispatchFetch(
     makeFakeRequest("https://smartmap.test/schedule?private=do-not-echo", { mode: "navigate" }),

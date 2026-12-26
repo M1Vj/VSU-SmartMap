@@ -67,6 +67,10 @@ async function startFixture(t, privateShells = false, activeScript = worker) {
     await page.evaluate(async (legacy) => {
       for (const [name, type] of [["html", "text/html"], ["rsc", "text/x-component"]]) {
         const cache = await caches.open(`vsu-smartmap-${name}-v18`);
+        await (await caches.open(`vsu-smartmap-${name}-v17`)).put("/", new Response("old private"));
+        await cache.put("/", new Response("old private", {
+          headers: { "Content-Type": type, "X-SmartMap-Anonymous-Shell": "1" },
+        }));
         await cache.put(legacy, new Response("old private", {
           headers: { "Content-Type": type, "Cache-Control": "private, no-store" },
         }));
@@ -142,11 +146,43 @@ test("no-store shells allow installation, offline retry and recovery", { timeout
 
   await context.clearCookies();
   await context.setOffline(true);
-  assert.equal((await page.reload()).status(), 503);
+  assert.equal((await page.reload()).status(), 200);
+  const show = page.getByRole("button", { name: "Show guest classes" });
+  await show.click();
+  await page.getByText(/could not be read safely/).waitFor();
+  assert.deepEqual(await page.evaluate(() => indexedDB.databases()), []);
+
+  // A pre-scope database must stay untouched, including its version.
+  await page.evaluate(() => new Promise((resolve, reject) => {
+    const open = indexedDB.open("VSUSmartMapDB", 100);
+    open.onupgradeneeded = () => open.result.createObjectStore("schedule_courses").put("LEGACY_ONLY", "course");
+    open.onsuccess = () => { open.result.close(); resolve(); };
+    open.onerror = reject;
+  }));
+  await page.reload();
+  await show.click();
+  await page.getByText(/could not be read safely/).waitFor();
+  assert.doesNotMatch(await page.locator("body").innerText(), /LEGACY_ONLY/);
+  assert.equal(await page.evaluate(async () => (await indexedDB.databases())[0].version), 100);
+
+  for (const path of ["/", "/offline"]) {
+    const tab = await context.newPage();
+    const response = await tab.goto(new URL(path, page.url()).href);
+    assert.ok(response.fromServiceWorker());
+    assert.equal(response.status(), 200);
+    const search = tab.getByRole("searchbox");
+    await search.fill("cet");
+    assert.match(await tab.locator("figcaption").innerText(), /Engineering/);
+    await search.fill("no results");
+    assert.match(await tab.locator("figcaption").innerText(), /No landmark/);
+    await tab.reload();
+    assert.equal(await tab.locator("#places button").count(), 7);
+    await tab.close();
+  }
   assert.doesNotMatch(await page.locator("body").innerText(), /signed-in/);
   await context.setOffline(false);
   allowPublicShells();
-  await Promise.all([page.waitForNavigation(), page.getByRole("link", { name: "Try again" }).click()]);
+  await Promise.all([page.waitForNavigation(), page.getByRole("link", { name: "Reconnect" }).click()]);
   assert.equal(await page.locator("body").innerText(), "public/schedule");
   await navigate("/");
   await navigate("/offline");
@@ -156,6 +192,71 @@ test("no-store shells allow installation, offline retry and recovery", { timeout
   assert.equal(await navigate(fresh), "public/offline");
   assert.equal(await navigate("/?facility=test"), "public/");
   assert.deepEqual(errors, []);
+});
+
+test("cold no-store tabs expose only explicitly requested, unambiguous guest classes", { timeout: 30_000 }, async (t) => {
+  const { context, page, flight } = await startFixture(t, true);
+  await context.clearCookies();
+  await page.evaluate(async () => {
+    const open = indexedDB.open("VSUSmartMapDB", 110);
+    open.onupgradeneeded = () => {
+      const db = open.result;
+      const scoped = db.createObjectStore("schedule_scoped_courses", { keyPath: "key" });
+      scoped.createIndex("scope", "scope");
+      const id = crypto.randomUUID();
+      const now = new Date().toISOString();
+      const course = {
+        id, code: "BIO 101", title: "Guest botany", color: "blue", notes: "private notes",
+        createdAt: now, updatedAt: now,
+        meetings: [{ id: crypto.randomUUID(), days: [2, 4], startMinute: 510, endMinute: 600, locationLabel: "Lab A" }],
+      };
+      scoped.put({ key: "guest|" + id, scope: "guest", id, course });
+      const account = "user:" + crypto.randomUUID();
+      scoped.put({ key: account + "|" + id, scope: account, id, course: { ...course, title: "ACCOUNT_ONLY" } });
+      db.createObjectStore("schedule_courses", { keyPath: "id" }).put({ ...course, title: "LEGACY_ONLY" });
+    };
+    await new Promise((resolve, reject) => {
+      open.onsuccess = () => { open.result.close(); resolve(); };
+      open.onerror = reject;
+    });
+  });
+  await context.setOffline(true);
+  assert.deepEqual(await flight("/schedule"), [503, ""]);
+  const tab = await context.newPage();
+  tab.setDefaultTimeout(3_000);
+  const url = new URL("/schedule", page.url()).href;
+  const response = await tab.goto(url);
+  assert.equal(response.status(), 200);
+  assert.ok(response.fromServiceWorker());
+  const body = () => tab.locator("body").innerText();
+  const show = tab.getByRole("button", { name: "Show guest classes" });
+  assert.doesNotMatch(await body(), /Guest botany|ACCOUNT_ONLY|LEGACY_ONLY/);
+  await show.click();
+  await tab.getByText("Tue · 08:30 – 10:00").waitFor();
+  assert.match(await body(), /Thu · 08:30 – 10:00/);
+  assert.match(await body(), /Guest botany/);
+  assert.doesNotMatch(await body(), /private notes|ACCOUNT_ONLY|LEGACY_ONLY/);
+  await tab.getByRole("button", { name: "Hide classes" }).click();
+  assert.doesNotMatch(await body(), /Guest botany/);
+
+  // Scope alone is insufficient. A mismatched key must fail the whole read.
+  await page.evaluate(() => new Promise((resolve, reject) => {
+    const open = indexedDB.open("VSUSmartMapDB");
+    open.onerror = reject;
+    open.onsuccess = () => {
+      const db = open.result;
+      const tx = db.transaction("schedule_scoped_courses", "readwrite");
+      const store = tx.objectStore("schedule_scoped_courses");
+      const lookup = store.index("scope").get("guest");
+      lookup.onsuccess = () => store.put({ ...lookup.result, key: "user:ambiguous|" + lookup.result.id });
+      tx.oncomplete = () => { db.close(); resolve(); };
+      tx.onabort = reject;
+    };
+  }));
+  await tab.reload();
+  await show.click();
+  await tab.getByText(/could not be read safely/).waitFor();
+  assert.doesNotMatch(await body(), /Guest botany|ACCOUNT_ONLY|LEGACY_ONLY/);
 });
 
 // Supply the historical script separately so the app never ships a vulnerable worker.

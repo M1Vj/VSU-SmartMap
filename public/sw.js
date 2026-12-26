@@ -106,8 +106,8 @@ nav{margin-top:2rem;border-top:1px solid #bbcec2;padding-top:1rem}
 <h1>This page isn’t available offline</h1>
 <p>Check your connection, then try again. If your map or schedule is open in another tab, keep it open.</p>
 <a href="">Try again</a>
-<nav aria-label="Other pages">More pages to try after reconnecting<br>
-<a href="/">Campus map</a><a href="/schedule">My schedule</a>
+<nav aria-label="Other pages">Open the offline guide<br>
+<a href="/">Campus landmarks</a><a href="/schedule">Guest schedule</a>
 </nav>
 </main></body></html>`;
   return new Response(html, {
@@ -117,6 +117,292 @@ nav{margin-top:2rem;border-top:1px solid #bbcec2;padding-top:1rem}
       'Cache-Control': 'no-store',
       'Referrer-Policy': 'no-referrer',
       'Content-Security-Policy': "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; style-src 'sha256-AUzGwIAJpFHImh8jGGaMbcZF6YNLKjSzfFwnTn5LYYc='",
+    },
+  });
+}
+
+// This function runs in the fallback document. Keep it self-contained so the
+// installed worker and its guide change together, even without Cache Storage.
+function startOfflineGuide() {
+  const byId = (id) => document.getElementById(id);
+  const text = (tag, value) => {
+    const node = document.createElement(tag);
+    node.textContent = value;
+    return node;
+  };
+  window.addEventListener('online', () => { byId('retry').textContent = 'Reconnect'; });
+  window.addEventListener('offline', () => { byId('retry').textContent = 'Try again'; });
+
+  const schedule = location.pathname === '/schedule';
+  byId(schedule ? 'schedule-link' : 'map-link').setAttribute('aria-current', 'page');
+  if (schedule) {
+    document.title = 'Guest schedule · Campus SmartMap';
+    byId('schedule').hidden = false;
+    const toggle = byId('toggle');
+    const classes = byId('classes');
+    const status = byId('status');
+    let generation = 0;
+    function hide() {
+      generation++;
+      classes.replaceChildren();
+      status.textContent = '';
+      toggle.textContent = 'Show guest classes';
+      toggle.setAttribute('aria-expanded', 'false');
+    }
+    window.addEventListener('pagehide', hide);
+    toggle.onclick = async () => {
+      if (toggle.getAttribute('aria-expanded') === 'true') return hide();
+      const attempt = ++generation;
+      toggle.textContent = 'Hide classes';
+      toggle.setAttribute('aria-expanded', 'true');
+      status.textContent = 'Checking this browser…';
+      try {
+        const rows = await guestRows();
+        if (attempt !== generation) return;
+        const week = guestWeek(rows);
+        status.textContent = week.length ? 'Weekly timetable · Local copy' :
+          'No guest classes found. Reconnect to add classes or open an account schedule.';
+        for (const { day, startMinute, endMinute, code, title, locationLabel } of week) {
+          const item = document.createElement('li');
+          item.append(text('strong', day + ' · ' + time(startMinute) + ' – ' + time(endMinute)),
+            text('div', code + ' · ' + title), text('small', locationLabel || 'Location unavailable'));
+          classes.append(item);
+        }
+      } catch {
+        status.textContent = 'Guest classes could not be read safely. Reconnect and open Schedule.';
+      }
+    };
+    return;
+  }
+
+  // VSU_WALK_PRESETS (lib/boarding-houses/walk-presets.ts), checked in sw-runtime.test.ts.
+  const landmarks = [
+    ['Main Gate', 'VSU Main Gate', 10.7445449580544, 124.792301058769],
+    ['CAS', 'College of Arts and Sciences', 10.74661, 124.79708],
+    ['CET', 'College of Engineering & Technology', 10.74702, 124.79497],
+    ['CFNR', 'College of Forestry & Natural Resources', 10.74715, 124.7975],
+    ['Library', 'VSU Library', 10.74386, 124.79471],
+    ['Lower Campus', 'Lower Campus (Lower Oval)', 10.74159, 124.79028],
+    ['VSU Market', 'VSU Market Complex', 10.74211, 124.79472],
+  ];
+  byId('locator').hidden = false;
+  const search = byId('search');
+  const selection = byId('selection');
+  const places = landmarks.map(([label, name, lat, lng], index) => {
+    // Local tangent plane in metres, north up, centred on the Main Gate.
+    const east = (lng - landmarks[0][3]) * 109250;
+    const north = (lat - landmarks[0][2]) * 111195;
+    const direction = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'][
+      (Math.round(Math.atan2(east, north) * 4 / Math.PI) + 8) % 8];
+    const distance = Math.round(Math.hypot(east, north) / 10) * 10;
+    const detail = index ? 'About ' + distance + ' m ' + direction + ' of Main Gate' : 'Campus reference point';
+    const svg = (tag) => document.createElementNS('http://www.w3.org/2000/svg', tag);
+    const pin = svg('g');
+    pin.setAttribute('transform', 'translate(' + (358 + east) + ' ' + (372 - north) + ')');
+    const dot = svg('circle');
+    dot.setAttribute('r', '19');
+    const caption = svg('text');
+    caption.textContent = label;
+    caption.setAttribute('y', label === 'CAS' || label === 'CET' ? '60' : '-36');
+    if (label === 'Lower Campus') caption.setAttribute('x', '42');
+    pin.append(dot, caption);
+    byId('pins').append(pin);
+    const button = text('button', name);
+    button.append(text('small', index ? label + ' · ' + detail : detail));
+    byId('places').append(button);
+    pin.onclick = () => {
+      if (button.hidden) {
+        search.value = '';
+        search.oninput();
+      }
+      select(index);
+    };
+    button.onclick = () => {
+      select(index);
+      byId('diagram').scrollIntoView({ block: 'nearest' });
+    };
+    return { pin, button, name, detail, lat, lng, keywords: (label + ' ' + name).toLowerCase() };
+  });
+  function select(index) {
+    places.forEach(({ pin, button }, i) => {
+      pin.classList.toggle('chosen', index === i);
+      button.setAttribute('aria-pressed', String(index === i));
+    });
+    if (index < 0) {
+      selection.textContent = 'No landmark matches. Try “Library” or clear the search.';
+      return;
+    }
+    const { name, detail, lat, lng } = places[index];
+    selection.replaceChildren(text('strong', name), text('div', detail),
+      text('small', lat.toFixed(5) + '° N, ' + lng.toFixed(5) + '° E'));
+  }
+  search.oninput = () => {
+    const terms = search.value.trim().toLowerCase().split(/\s+/);
+    for (const { button, keywords } of places) {
+      button.hidden = !terms.every((term) => keywords.includes(term));
+    }
+    select(places.findIndex(({ button }) => !button.hidden));
+  };
+  select(0);
+
+  function time(minutes) {
+    return String(Math.floor(minutes / 60)).padStart(2, '0') + ':' + String(minutes % 60).padStart(2, '0');
+  }
+
+  // Dexie v11 (native version 110). Abort creation and never request an upgrade.
+  function guestRows() {
+    return new Promise((resolve, reject) => {
+      const open = indexedDB.open('VSUSmartMapDB');
+      open.onupgradeneeded = () => open.transaction.abort();
+      open.onerror = open.onblocked = () => reject();
+      open.onsuccess = () => {
+        const db = open.result;
+        try {
+          if (db.version !== 110) return reject();
+          const store = db.transaction('schedule_scoped_courses', 'readonly').objectStore('schedule_scoped_courses');
+          const scope = store.index('scope');
+          if (store.keyPath !== 'key' || scope.keyPath !== 'scope' || scope.multiEntry) return reject();
+          const query = scope.getAll('guest', 201);
+          store.transaction.onabort = () => reject();
+          store.transaction.oncomplete = () => resolve(query.result);
+        } catch {
+          reject();
+        } finally {
+          db.close();
+        }
+      };
+    });
+  }
+
+  // Fail closed on ambiguous identity, sync metadata or unknown row shapes.
+  // Only project display fields. Never return notes or instructor names.
+  function guestWeek(rows) {
+    const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+    const only = (value, keys) => value && Object.getPrototypeOf(value) === Object.prototype &&
+      Object.keys(value).every((key) => keys.includes(key));
+    const validText = (value, size) => typeof value === 'string' && value.trim() && value.length <= size;
+    const timestamp = (value) => typeof value === 'string' && new Date(value).toISOString() === value;
+    const week = [];
+    if (rows.length > 200) throw Error();
+    for (const row of rows) {
+      const { id, course } = row;
+      if (!only(row, ['scope', 'id', 'course', 'key']) || row.scope !== 'guest' || row.key !== 'guest|' + id ||
+          typeof id !== 'string' || !uuid.test(id) || course.id !== id ||
+          !only(course, ['id', 'code', 'title', 'color', 'createdAt', 'updatedAt', 'meetings', 'notes', 'instructor']) ||
+          (course.notes !== undefined && !validText(course.notes, 500)) ||
+          (course.instructor !== undefined && !validText(course.instructor, 100)) ||
+          !timestamp(course.createdAt) || !timestamp(course.updatedAt) ||
+          !['blue', 'green', 'violet', 'amber', 'rose', 'cyan', 'slate'].includes(course.color) ||
+          !validText(course.code, 24) || !validText(course.title, 120) ||
+          !Array.isArray(course.meetings) || !course.meetings.length || course.meetings.length > 8) throw Error();
+      const ids = new Set();
+      for (const meeting of course.meetings) {
+        const { days, startMinute, endMinute, locationLabel } = meeting;
+        if (!only(meeting, ['id', 'days', 'startMinute', 'endMinute', 'locationLabel', 'facilityId']) ||
+            typeof meeting.id !== 'string' || !uuid.test(meeting.id) ||
+            (meeting.facilityId !== undefined && (typeof meeting.facilityId !== 'string' || !uuid.test(meeting.facilityId))) ||
+            ids.has(meeting.id) || !Array.isArray(days) || !days.length || days.length > 7 ||
+            new Set(days).size !== days.length ||
+            !Number.isInteger(startMinute) || !Number.isInteger(endMinute) ||
+            startMinute < 0 || endMinute > 1440 || startMinute >= endMinute ||
+            (locationLabel !== undefined && !validText(locationLabel, 160))) throw Error();
+        ids.add(meeting.id);
+        for (const day of days) {
+          if (!Number.isInteger(day) || day < 1 || day > 7) throw Error();
+          week.push({ day, startMinute, endMinute, locationLabel, code: course.code, title: course.title });
+        }
+      }
+    }
+    return week.sort((a, b) => a.day - b.day || a.startMinute - b.startMinute)
+      .map((item) => ({ ...item, day: ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'][item.day - 1] }));
+  }
+}
+
+// Hash only the literal CSS and function invocation below. The worker runtime
+// test recomputes both digests and checks the landmark coordinates for drift.
+function offlineGuide() {
+  const html = `<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Campus landmarks · Campus SmartMap</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f5f7f2;color:#153930;font:1rem/1.45 system-ui,sans-serif}
+main{max-width:66rem;margin:auto;padding:1rem}
+header,nav{display:flex;align-items:center;justify-content:space-between;gap:.75rem;flex-wrap:wrap}
+header{border-bottom:1px solid #cedcd2;padding-bottom:.8rem}
+header strong{letter-spacing:-.03em;font-size:1.15rem}
+a,button{color:#12543d;font-weight:650;cursor:pointer}
+a{padding:.7rem .2rem;text-underline-offset:.2em}
+:focus-visible{outline:3px solid #1d4ed8;outline-offset:3px}
+#retry,#toggle{border-radius:2rem;padding:.7rem 1.1rem;background:#15583f;color:white;text-decoration:none}
+nav{justify-content:flex-end;font-size:.95rem}
+nav [aria-current]{color:#153930;text-decoration:none}
+nav span{margin-right:auto;color:#775010;background:#fff0c8;border-radius:2rem;padding:.3rem .8rem;font-weight:650;font-size:.875rem}
+h1{font-size:clamp(1.65rem,4vw,2.3rem);letter-spacing:-.045em;line-height:1.15;margin:.6rem 0}
+p{margin:.5rem 0 1.2rem;color:#476158}
+input,button{font:inherit;border:1px solid #99b3a6;background:white;padding:.75rem 1rem;border-radius:.85rem}
+input{width:100%;margin-bottom:1rem}
+button{font-weight:650}
+#places button{display:block;width:100%;text-align:left;border-color:#d6e1d9;margin-bottom:.4rem}
+#places [aria-pressed=true]{border-color:#166344;background:#e0f1e6;box-shadow:inset 4px 0 #166344}
+[hidden],#places button[hidden]{display:none}
+small{display:block;color:#425d53;font-weight:450;font-size:.875rem}
+figure{margin:0 0 1rem;border-radius:1rem;overflow:hidden;border:1px solid #cddcd2;background:white}
+svg{display:block;width:100%;background:#e1efe5;fill:#255044;font:bold 36px system-ui;text-anchor:middle}
+#pins g{cursor:pointer}
+circle{fill:#25634f;stroke:white;stroke-width:6}
+.chosen circle{fill:#f8b835;stroke:#153930;stroke-width:9}
+.chosen text{fill:#092c20;text-decoration:underline}
+figcaption,li{padding:1rem}
+figcaption strong{font-size:1.1rem}
+#schedule{max-width:38rem;margin:2rem auto;overflow-wrap:anywhere}
+#status{margin-top:1.25rem}
+ul{padding:0;list-style:none;border-radius:1rem;overflow:hidden}
+li{background:white}
+li+li{border-top:1px solid #cddcd2}
+li strong{display:block;color:#166344;margin-bottom:.3rem}
+@media(min-width:48rem){
+#locator{display:grid;grid-template-columns:1.2fr 1fr;column-gap:1.5rem;align-items:start}
+#locator[hidden]{display:none}
+#locator h1,#locator p{grid-column:1/-1}
+figure{grid-column:1;grid-row:3/5;position:sticky;top:1rem}
+}
+</style></head>
+<body><main>
+<header><strong>Campus SmartMap</strong><a id="retry" href="">Try again</a></header>
+<nav aria-label="Offline guide"><span>Offline</span><a id="map-link" href="/">Map</a><a id="schedule-link" href="/schedule">Guest schedule</a></nav>
+<noscript>Enable JavaScript for the offline guide or reconnect and try again.</noscript>
+<section id="locator" hidden>
+<h1>VSU Baybay landmarks</h1>
+<p>Explore seven landmarks. Distances are straight lines. Reconnect for walking routes.</p>
+<input id="search" type="search" aria-label="Search landmarks" placeholder="Search by name or initials" autocomplete="off">
+<figure id="diagram">
+<svg viewBox="0 0 1060 800" role="img" aria-label="North-up campus diagram. Choose a landmark in the list for coordinates and direction.">
+<defs><pattern id="grid" width="100" height="100" patternUnits="userSpaceOnUse" x="58" y="72">
+<path d="M0 100V0H100" stroke="#b9d5c6" stroke-width="3" fill="none"/></pattern></defs>
+<rect width="1060" height="800" fill="url(#grid)"/>
+<path d="M70 32l24 70-24-14-24 14Z"/><text x="70" y="148">N</text>
+<path d="M902 728v14h100v-14" stroke="#255044" stroke-width="6" fill="none"/>
+<text x="952" y="710">100 m</text><g id="pins"></g></svg>
+<figcaption id="selection" aria-live="polite"></figcaption>
+</figure>
+<div id="places"></div>
+</section>
+<section id="schedule" hidden>
+<h1>Guest schedule</h1>
+<p>Read-only classes saved as a guest in this browser. Anyone sharing this browser can view them. Reconnect for account classes and edits.</p>
+<button id="toggle" aria-expanded="false" aria-controls="classes">Show guest classes</button>
+<p id="status" role="status"></p><ul id="classes"></ul>
+</section>
+</main><script>(${startOfflineGuide})();</script></body></html>`;
+  return new Response(html, {
+    headers: {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'Referrer-Policy': 'no-referrer',
+      'Content-Security-Policy': "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; style-src 'sha256-jebNLt0JTdcG4STDdy0fdjNUDiPOQ753pi0b5voh944='; script-src 'sha256-zObyFPcp6GdXGk/mRtMvIH6SG1lN7HxBq0krnDUSRtQ='",
     },
   });
 }
@@ -293,9 +579,28 @@ function anonymousRequest(url, headers) {
   return new Request(url, { credentials: 'omit', cache: 'no-store', redirect: 'error', headers });
 }
 
+// v1 anonymous copies predate nonce checks. Retire them on activation and
+// reject late writes from a previous controller.
+const ANONYMOUS_SHELL_VERSION = '2';
+
+function hasNoncePolicy(response) {
+  return ['Content-Security-Policy', 'Content-Security-Policy-Report-Only']
+    .some((name) => /'nonce-/i.test(response.headers.get(name) || ''));
+}
+
+function containsNonce(body) {
+  // Conservatively skip even escaped inline Flight attributes.
+  return /\bnonce\b/i.test(body);
+}
+
+async function hasNonceBody(response) {
+  const body = await runBoundedPrecacheOperation('check shell body', () => response.clone().text());
+  return containsNonce(body);
+}
+
 function isAnonymousShell(response, matchesType) {
   return isPublicResponse(response) && matchesType(response) &&
-    response.headers.get(ANONYMOUS_SHELL_HEADER) === '1';
+    !hasNoncePolicy(response) && response.headers.get(ANONYMOUS_SHELL_HEADER) === ANONYMOUS_SHELL_VERSION;
 }
 
 function isNextRscRequest(url, request) {
@@ -396,7 +701,7 @@ async function cachePageResponse(
   optionalAssetTasks
 ) {
   if (request.credentials !== 'omit' || !isPublicShell(new URL(request.url)) ||
-      !isPublicResponse(response) || !isHtmlResponse(response)) {
+      !isPublicResponse(response) || !isHtmlResponse(response) || hasNoncePolicy(response)) {
     discardPrecacheResponse(response);
     return;
   }
@@ -408,12 +713,13 @@ async function cachePageResponse(
   headers.delete('Content-Encoding');
   headers.delete('ETag');
   headers.set('X-SmartMap-Offline-Cache', '1');
-  headers.set(ANONYMOUS_SHELL_HEADER, '1');
+  headers.set(ANONYMOUS_SHELL_HEADER, ANONYMOUS_SHELL_VERSION);
 
   const html = await runBoundedPrecacheOperation(
     `read ${request.url} response body`,
     () => response.text()
   );
+  if (containsNonce(html)) return;
   const withOfflineMarker = html.includes('name="vsu-offline-cache"')
     ? html
     : html.includes('<head>')
@@ -436,7 +742,7 @@ async function matchAnonymousShell(name, key, matchesType) {
   try {
     const cache = await caches.open(name);
     const cached = await cache.match(key);
-    if (isAnonymousShell(cached, matchesType)) return cached;
+    if (isAnonymousShell(cached, matchesType) && !await hasNonceBody(cached)) return cached;
   } catch {
     // Treat unavailable Cache Storage as an offline miss.
   }
@@ -467,12 +773,13 @@ async function warmRsc(cacheKey) {
   const url = new URL(cacheKey.url);
   url.searchParams.set('_rsc', '');
   const response = await fetchForPrecache(anonymousRequest(url, { RSC: '1' }));
-  if (!isPublicResponse(response) || !isRscResponse(response)) {
+  if (!isPublicResponse(response) || !isRscResponse(response) || hasNoncePolicy(response) ||
+      await hasNonceBody(response)) {
     discardPrecacheResponse(response);
     return;
   }
   const headers = new Headers(response.headers);
-  headers.set(ANONYMOUS_SHELL_HEADER, '1');
+  headers.set(ANONYMOUS_SHELL_HEADER, ANONYMOUS_SHELL_VERSION);
   headers.delete('Content-Encoding');
   headers.delete('Content-Length');
   const cache = await caches.open(RSC_CACHE_NAME);
@@ -1055,7 +1362,11 @@ self.addEventListener('fetch', (event) => {
         return response;
       }).catch(async () => {
         const page = cacheable && await matchCachedHtml(url.pathname);
-        return page || await matchCachedHtml('/offline') || offlineRetryPage();
+        if (page) return page;
+        // Never substitute an interactive document for Flight, a callback,
+        // filtered URL or a privileged page.
+        if (!url.search && ['/', '/schedule', '/offline'].includes(url.pathname)) return offlineGuide();
+        return await matchCachedHtml('/offline') || offlineRetryPage();
       })
     );
     return;
