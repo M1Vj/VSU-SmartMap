@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
@@ -388,6 +389,27 @@ test("offline reads reject unmarked and sensitive HTML, Flight and static entrie
       assert.doesNotMatch(await response!.text(), /private/);
     }
   }
+});
+
+test("a cold offline navigation offers a script-free, no-store retry without reflecting the URL", async () => {
+  const harness = createSwHarness({ fetchImpl: async () => { throw new Error("offline"); } });
+  const { response } = await harness.dispatchFetch(
+    makeFakeRequest("https://smartmap.test/schedule?private=do-not-echo", { mode: "navigate" }),
+  );
+  assert.equal(response?.status, 503);
+  assert.equal(response.headers.get("Cache-Control"), "no-store");
+  assert.equal(response.headers.get("Referrer-Policy"), "no-referrer");
+  const html = await response.text();
+  assert.match(html, /<main[ >]/);
+  assert.match(html, /<a href="">Try again<\/a>/);
+  assert.match(html, /href="\/schedule"/);
+  assert.match(html, /href="\/"/);
+  assert.doesNotMatch(html, /<script|do-not-echo|http-equiv|\son\w+=/i);
+  const css = html.match(/<style>([\s\S]+?)<\/style>/)?.[1];
+  assert.ok(css);
+  const digest = createHash("sha256").update(css).digest("base64");
+  assert.equal(response.headers.get("Content-Security-Policy"),
+    `default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; style-src 'sha256-${digest}'`);
 });
 
 test("private responses never warm pages or their chunks, including at install", async () => {

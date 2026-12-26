@@ -81,6 +81,46 @@ function createOfflineUnavailableResponse(contentType) {
   });
 }
 
+// Available even when every Next document is private or no-store. No scripts,
+// cached data or request values are needed to retry the original URL.
+function offlineRetryPage() {
+  const html = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Page unavailable offline · Campus SmartMap</title>
+<style>
+body{margin:0;background:#f1f6f2;color:#18332b;font:1rem/1.55 system-ui,sans-serif}
+main{max-width:27rem;margin:10vh auto;padding:1.5rem}
+strong{color:#166534}
+h1{font-size:1.75rem;line-height:1.2;margin:.75rem 0}
+a{display:inline-block;padding:.75rem 0;margin-right:1rem;color:#155c35;font-weight:600}
+a:focus-visible{outline:3px solid #1d4ed8;outline-offset:4px}
+a[href=""]{background:#166534;color:white;text-decoration:none;padding:.75rem 1.5rem;border-radius:2rem}
+nav{margin-top:2rem;border-top:1px solid #bbcec2;padding-top:1rem}
+</style>
+</head>
+<body><main id="main-content">
+<strong>Campus SmartMap</strong>
+<h1>This page isn’t available offline</h1>
+<p>Check your connection, then try again. If your map or schedule is open in another tab, keep it open.</p>
+<a href="">Try again</a>
+<nav aria-label="Other pages">More pages to try after reconnecting<br>
+<a href="/">Campus map</a><a href="/schedule">My schedule</a>
+</nav>
+</main></body></html>`;
+  return new Response(html, {
+    status: 503,
+    headers: {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'Referrer-Policy': 'no-referrer',
+      'Content-Security-Policy': "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; style-src 'sha256-AUzGwIAJpFHImh8jGGaMbcZF6YNLKjSzfFwnTn5LYYc='",
+    },
+  });
+}
+
 function isMapTileRequest(url) {
   if (url.hostname === 'server.arcgisonline.com') {
     return /\/MapServer\/tile\/\d+\/\d+\/\d+(?:\.[a-z0-9]+)?$/i.test(url.pathname);
@@ -1015,12 +1055,7 @@ self.addEventListener('fetch', (event) => {
         return response;
       }).catch(async () => {
         const page = cacheable && await matchCachedHtml(url.pathname);
-        return page || await matchCachedHtml('/offline') || new Response(
-          '<!doctype html><html lang="en"><meta name="viewport" content="width=device-width">' +
-          '<title>Offline</title><main><h1>You are offline</h1><p>Reconnect to continue.</p>' +
-          '<a href="">Try again</a> · <a href="/">Open campus map</a></main></html>',
-          { status: 503, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' } }
-        );
+        return page || await matchCachedHtml('/offline') || offlineRetryPage();
       })
     );
     return;

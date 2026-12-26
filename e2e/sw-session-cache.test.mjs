@@ -1,5 +1,6 @@
 // Standalone loopback fixture. No application server, account or database required.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
@@ -10,14 +11,14 @@ const worker = readFileSync(new URL("../public/sw.js", import.meta.url));
 const legacy = "/boarding-houses/green-gate";
 const fresh = "/boarding-houses/oak-tree";
 
-async function startFixture(t, privateShells = false) {
+async function startFixture(t, privateShells = false, activeScript = worker) {
   const server = createServer((req, res) => {
     const path = new URL(req.url, "http://127.0.0.1").pathname;
     function send(type, body, policy = "public, max-age=0") {
       res.writeHead(200, { "Content-Type": type, "Cache-Control": policy });
       res.end(body);
     }
-    if (path === "/sw.js") return send("application/javascript", worker, "no-store");
+    if (path === "/sw.js") return send("application/javascript", activeScript, "no-store");
     if (path === "/manifest.json") return send("application/json", "{}");
     if (path.startsWith("/icons/")) return send("image/png", "icon");
     if (path === "/_next/static/app.js") return send("application/javascript", "window.chunkLoaded=true");
@@ -34,7 +35,10 @@ async function startFixture(t, privateShells = false) {
   t.after(() => { server.close(); server.closeAllConnections(); });
   await once(server, "listening");
   const origin = `http://127.0.0.1:${server.address().port}`;
-  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_EXECUTABLE_PATH });
+  const browser = await chromium.launch({
+    executablePath: process.env.CHROMIUM_EXECUTABLE_PATH,
+    args: ["--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1", "--no-proxy-server"],
+  });
   t.after(() => browser.close());
   const context = await browser.newContext(privateShells ? { viewport: { width: 390, height: 844 } } : {});
   await context.addCookies([{ name: "synthetic", value: "yes", url: origin, httpOnly: true }]);
@@ -53,16 +57,23 @@ async function startFixture(t, privateShells = false) {
   }, path);
 
   await page.goto(origin + "/setup");
-  await page.evaluate(async (legacy) => {
-    for (const [name, type] of [["html", "text/html"], ["rsc", "text/x-component"]]) {
-      const cache = await caches.open(`vsu-smartmap-${name}-v18`);
-      await cache.put(legacy, new Response("old private", {
-        headers: { "Content-Type": type, "Cache-Control": "private, no-store" },
-      }));
-    }
+  const seedSentinels = () => page.evaluate(async () => {
     for (const name of ["unrelated", "map-tiles-v2", "map-assets-v1", "vsu-smartmap-v18"]) {
       await (await caches.open(name)).put("/sentinel", new Response("keep"));
     }
+  });
+  if (activeScript === worker) {
+    await seedSentinels();
+    await page.evaluate(async (legacy) => {
+      for (const [name, type] of [["html", "text/html"], ["rsc", "text/x-component"]]) {
+        const cache = await caches.open(`vsu-smartmap-${name}-v18`);
+        await cache.put(legacy, new Response("old private", {
+          headers: { "Content-Type": type, "Cache-Control": "private, no-store" },
+        }));
+      }
+    }, legacy);
+  }
+  await page.evaluate(async () => {
     const registration = await navigator.serviceWorker.register("/sw.js?offline=1");
     if (!navigator.serviceWorker.controller) {
       await new Promise((resolve, reject) => {
@@ -77,8 +88,14 @@ async function startFixture(t, privateShells = false) {
         });
       });
     }
-  }, legacy);
-  return { page, context, errors, navigate, flight, allowPublicShells() { privateShells = false; } };
+  });
+  // The historical worker deletes unrelated caches on its own first activation.
+  if (activeScript !== worker) await seedSentinels();
+  return {
+    page, context, errors, navigate, flight,
+    allowPublicShells() { privateShells = false; },
+    serveUpdate() { activeScript = worker; },
+  };
 }
 
 test("a signed-out browser never replays signed-in HTML or Flight", { timeout: 30_000 }, async (t) => {
@@ -138,5 +155,73 @@ test("no-store shells allow installation, offline retry and recovery", { timeout
   assert.equal(await navigate("/schedule"), "public/schedule");
   assert.equal(await navigate(fresh), "public/offline");
   assert.equal(await navigate("/?facility=test"), "public/");
+  assert.deepEqual(errors, []);
+});
+
+// Supply the historical script separately so the app never ships a vulnerable worker.
+test("accepting an update retires entries written by a controlling v18 worker", {
+  skip: !process.env.SMARTMAP_OLD_SW && "Set SMARTMAP_OLD_SW to public/sw.js from a23363b5",
+  timeout: 45_000,
+}, async (t) => {
+  const previous = readFileSync(process.env.SMARTMAP_OLD_SW);
+  assert.equal(createHash("sha256").update(previous).digest("hex"),
+    "f902ef79b2326b559a02c10290c415c72b732ec12c781ff5f79e882d259e5fe5");
+  const { context, page, navigate, flight, serveUpdate, errors } = await startFixture(t, true, previous);
+  // Keep this tab and its controller alive across logout, installation and activation.
+  assert.equal(await navigate(legacy), "signed-in" + legacy);
+  assert.deepEqual(await flight(legacy), [200, "signed-in" + legacy]);
+  await page.waitForFunction(async (path) =>
+    !!await (await caches.open("vsu-smartmap-html-v18")).match(path), legacy);
+  await page.evaluate(() => { window.original = navigator.serviceWorker.controller; });
+  const probe = await context.newPage();
+  probe.on("pageerror", (error) => errors.push(error.message));
+  const url = page.url();
+  const documentBody = async () => {
+    const response = await probe.goto(url);
+    assert.ok(response.fromServiceWorker());
+    return [response.status(), await probe.locator("body").innerText()];
+  };
+  await context.clearCookies();
+  serveUpdate();
+  await page.evaluate(async () => {
+    window.registration = await navigator.serviceWorker.ready;
+    await window.registration.update();
+  });
+  // Retain the exact waiting worker, just like the app's update action.
+  const waiting = await page.waitForFunction(() => {
+    const worker = window.registration.waiting;
+    return worker?.state === "installed" && worker;
+  });
+
+  // Negative control. Merely installing the fix cannot change the active worker.
+  await context.setOffline(true);
+  assert.deepEqual(await documentBody(), [200, "signed-in" + legacy]);
+  assert.deepEqual(await flight(legacy), [200, "signed-in" + legacy]);
+  await page.evaluate(async (worker) => {
+    if (navigator.serviceWorker.controller !== window.original) throw Error("Premature activation");
+    const changed = new Promise((resolve) =>
+      navigator.serviceWorker.addEventListener("controllerchange", () => resolve(), { once: true }));
+    worker.postMessage({ type: "SKIP_WAITING" });
+    await changed;
+  }, waiting);
+  await page.waitForFunction(() => navigator.serviceWorker.controller !== window.original &&
+    navigator.serviceWorker.controller?.state === "activated");
+  const [status, body] = await documentBody();
+  assert.equal(status, 503);
+  assert.match(body, /Try again/);
+  assert.doesNotMatch(body, /signed-in/);
+  assert.deepEqual(await flight(legacy), [503, ""]);
+  await page.evaluate(async () => {
+    for (const name of ["vsu-smartmap-html-v18", "vsu-smartmap-rsc-v18"]) {
+      if ((await (await caches.open(name)).keys()).length) throw Error("Legacy entries survived");
+    }
+    for (const name of ["unrelated", "map-tiles-v2", "map-assets-v1", "vsu-smartmap-v18"]) {
+      const entry = await (await caches.open(name)).match("/sentinel");
+      if (await entry?.text() !== "keep") throw Error("Lost " + name);
+    }
+  });
+  await context.setOffline(false);
+  assert.deepEqual(await documentBody(), [200, "public" + legacy]);
+  assert.deepEqual(await flight(legacy), [200, "public" + legacy]);
   assert.deepEqual(errors, []);
 });

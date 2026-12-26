@@ -58,6 +58,7 @@ import { cn } from "@/lib/utils";
 
 type BoardingHouseDetailPageProps = {
   params: Promise<{ slug: string }>;
+  searchParams: Promise<{ auth_error?: string | string[] }>;
 };
 
 const HTTP_SCHEME = /^https?:\/\//i;
@@ -189,9 +190,10 @@ async function signOfferingImages(
 
 export default async function BoardingHouseDetailPage({
   params,
+  searchParams,
 }: BoardingHouseDetailPageProps) {
   const { slug } = await params;
-  const listing = await loadListing(slug);
+  const [listing, query] = await Promise.all([loadListing(slug), searchParams]);
 
   const [galleryPhotos, offerings, reviewsResult, session, peerListings] =
     await Promise.all([
@@ -372,6 +374,7 @@ export default async function BoardingHouseDetailPage({
                 listingId={listing.id}
                 slug={slug}
                 isAuthenticated={Boolean(session)}
+                callbackFailed={query.auth_error === "oauth"}
               />
             </section>
           </article>
