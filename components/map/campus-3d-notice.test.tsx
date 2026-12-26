@@ -22,6 +22,7 @@ const DOM_KEYS = [
   "Node",
   "DocumentFragment",
   "Event",
+  "EventTarget",
   "CustomEvent",
   "MouseEvent",
   "KeyboardEvent",
