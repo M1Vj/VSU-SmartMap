@@ -17,6 +17,7 @@ import {
   CHAT_STORAGE_KEY,
   clearChatSessionStorage,
 } from "@/lib/chat/session";
+import { getSupabaseBrowserClient } from "@/lib/supabase/browser-client";
 
 export { CHAT_CONVERSATION_ID_KEY } from "@/lib/chat/session";
 
@@ -275,6 +276,40 @@ export function useChat({ streaming = true }: UseChatOptions = {}) {
       window.removeEventListener(CHAT_RESET_EVENT, handleSessionReset);
       window.removeEventListener("storage", handleCrossTabReset);
     };
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+
+    try {
+      const client = getSupabaseBrowserClient() as {
+        auth?: {
+          onAuthStateChange?: (
+            callback: (event: string, session: { user?: { id?: string } } | null) => void,
+          ) => { data?: { subscription?: { unsubscribe?: () => void } } };
+        };
+      };
+      if (!client.auth?.onAuthStateChange) return;
+
+      let currentUserId: string | null | undefined;
+      const { data } = client.auth.onAuthStateChange((_event, session) => {
+        const nextUserId = session?.user?.id ?? null;
+        if (currentUserId !== undefined && currentUserId !== nextUserId) {
+          requestIdRef.current += 1;
+          abortControllerRef.current?.abort();
+          abortControllerRef.current = null;
+          conversationIdRef.current = null;
+          skipNextPersistRef.current = true;
+          clearChatSessionStorage();
+          setState({ messages: [], isLoading: false, error: null });
+        }
+        currentUserId = nextUserId;
+      });
+
+      return () => data?.subscription?.unsubscribe?.();
+    } catch {
+      return;
+    }
   }, []);
 
   useEffect(() => {
