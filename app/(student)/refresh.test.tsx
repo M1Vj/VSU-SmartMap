@@ -110,6 +110,43 @@ test("map keeps usable saved directions when refreshing edges fails", async (t) 
   assert.equal(saveGraph.mock.callCount(), 0);
 });
 
+test("map settles and retries after the facilities request rejects", async (t) => {
+  cached = null;
+  cachedGraph = null;
+  facilities = async () => {
+    throw new Error("network unavailable");
+  };
+  const view = await mount(t, "map");
+
+  assert.match(view.querySelector('[role="alert"]')?.textContent ?? "", /Unable to load map data/i);
+  const retry = [...view.querySelectorAll("button")].find((button) => /try again/i.test(button.textContent ?? ""));
+  assert.ok(retry);
+
+  facilities = async () => success(updated);
+  await act(async () => retry.click());
+
+  assert.match(view.textContent, /Renamed Library/);
+  assert.doesNotMatch(view.textContent, /Unable to load map data/i);
+});
+
+test("directory exposes an accessible retry control after an uncached failure", async (t) => {
+  cached = null;
+  facilities = async () => failure;
+  const view = await mount(t, "directory");
+
+  const alert = view.querySelector('[role="alert"]');
+  assert.match(alert?.textContent ?? "", /Failed to load facilities/i);
+  const retry = [...view.querySelectorAll("button")].find((button) => /try again/i.test(button.textContent ?? ""));
+  assert.ok(retry);
+  assert.equal(retry?.getAttribute("type"), "button");
+
+  facilities = async () => success(updated);
+  await act(async () => retry.click());
+
+  assert.match(view.textContent, /Renamed Library/);
+  assert.doesNotMatch(view.textContent, /Failed to load facilities/i);
+});
+
 test("negative control shows no stale-cache warning when no facilities are usable", async (t) => {
   cached = null;
   const request = Promise.withResolvers<unknown>();

@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { getFacilitiesLite } from "@/lib/supabase/queries/facilities";
 import { DirectoryContainer } from "@/components/directory";
 import { CategoryFilters } from "@/components/map/category-filters";
+import { Button } from "@/components/ui/button";
 import { getCachedFacilities, setCachedFacilities } from "@/lib/cache/facilities-cache";
 import { useApp } from "@/lib/context/app-context";
 import type { Facility } from "@/lib/types";
@@ -28,6 +29,7 @@ export default function DirectoryPage() {
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [refreshState, setRefreshState] = useState<FacilityRefreshState>("loading");
+  const [reloadKey, setReloadKey] = useState(0);
 
   useEffect(() => {
     let cancelled = false;
@@ -89,12 +91,15 @@ export default function DirectoryPage() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [reloadKey]);
 
   if (error && facilities.length === 0) {
     return (
-      <div className="flex flex-col items-center justify-center py-12 text-center">
+      <div className="flex flex-col items-center justify-center gap-4 py-12 text-center">
         <p className="text-lg text-destructive" role="alert">{error}</p>
+        <Button type="button" onClick={() => setReloadKey((value) => value + 1)}>
+          Try again
+        </Button>
       </div>
     );
   }

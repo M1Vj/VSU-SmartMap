@@ -498,10 +498,8 @@ function MapTab() {
         };
 
         const fetchFacilities = async (fallbackCache: Facility[] | null) => {
-          const { data, error: fetchError } = await getFacilitiesLite();
-          if (cancelled) return;
-
-          if (fetchError || !data) {
+          const handleFailure = () => {
+            if (cancelled) return;
             if (fallbackCache && fallbackCache.length > 0) {
               setError(null);
               setFacilityRefreshState("stale");
@@ -512,17 +510,29 @@ function MapTab() {
               setFiltered([]);
             }
             setIsLoading(false);
-            return;
-          }
+          };
 
-          // Cast Lite objects to Facility for now since coordinates/etc match.
-          // The components will need to handle missing descriptions if they try to access them.
-          // We'll fix the cache logic to handle Lite objects in a moment or cast it.
-          setCachedFacilities(data as unknown as Facility[]);
-          applyFacilitySnapshot(data as unknown as Facility[]);
-          setError(null);
-          setFacilityRefreshState("fresh");
-          setIsLoading(false);
+          try {
+            const { data, error: fetchError } = await getFacilitiesLite();
+            if (cancelled) return;
+
+            if (fetchError || !data) {
+              handleFailure();
+              return;
+            }
+
+            // Cast Lite objects to Facility for now since coordinates/etc match.
+            // The components will need to handle missing descriptions if they try to access them.
+            // We'll fix the cache logic to handle Lite objects in a moment or cast it.
+            setCachedFacilities(data as unknown as Facility[]);
+            applyFacilitySnapshot(data as unknown as Facility[]);
+            setError(null);
+            setFacilityRefreshState("fresh");
+            setIsLoading(false);
+          } catch (loadError) {
+            console.warn("Failed to load facilities", loadError);
+            handleFailure();
+          }
         };
 
         void Promise.all([fetchFacilities(cached), loadNavigation()]);
