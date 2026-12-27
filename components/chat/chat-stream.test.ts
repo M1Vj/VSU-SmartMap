@@ -58,6 +58,20 @@ function unmount() {
   }
 }
 
+function createTestWindow() {
+  const listeners = new Map<string, Set<EventListener>>();
+  return {
+    addEventListener(type: string, listener: EventListener) {
+      const entries = listeners.get(type) ?? new Set<EventListener>();
+      entries.add(listener);
+      listeners.set(type, entries);
+    },
+    removeEventListener(type: string, listener: EventListener) {
+      listeners.get(type)?.delete(listener);
+    },
+  };
+}
+
 type SyntheticResponse =
   | Frame[]
   | { frames: Frame[]; failAfterFrames: true }
@@ -79,7 +93,7 @@ function setup(t: TestContext, responses: SyntheticResponse[]) {
   const signals: AbortSignal[] = [];
   const oldWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
   const oldStorage = Object.getOwnPropertyDescriptor(globalThis, "sessionStorage");
-  Object.defineProperty(globalThis, "window", { value: {}, configurable: true });
+  Object.defineProperty(globalThis, "window", { value: createTestWindow(), configurable: true });
   Object.defineProperty(globalThis, "sessionStorage", {
     value: {
       getItem: (key: string) => saved.get(key) ?? null,
@@ -297,7 +311,7 @@ test("stale aborted request does not clobber newer request state or leave empty 
   const saved = new Map<string, string>();
   const oldWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
   const oldStorage = Object.getOwnPropertyDescriptor(globalThis, "sessionStorage");
-  Object.defineProperty(globalThis, "window", { value: {}, configurable: true });
+  Object.defineProperty(globalThis, "window", { value: createTestWindow(), configurable: true });
   Object.defineProperty(globalThis, "sessionStorage", {
     value: {
       getItem: (key: string) => saved.get(key) ?? null,
@@ -408,7 +422,7 @@ test("stopGeneration and unmount abort active requests cleanly", async (t) => {
 
   const oldWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
   const oldStorage = Object.getOwnPropertyDescriptor(globalThis, "sessionStorage");
-  Object.defineProperty(globalThis, "window", { value: {}, configurable: true });
+  Object.defineProperty(globalThis, "window", { value: createTestWindow(), configurable: true });
   Object.defineProperty(globalThis, "sessionStorage", {
     value: {
       getItem: () => null,
