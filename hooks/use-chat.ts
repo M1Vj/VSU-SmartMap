@@ -13,7 +13,9 @@ import type {
 import {
   CHAT_CONVERSATION_ID_KEY,
   CHAT_RESET_EVENT,
+  CHAT_RESET_SIGNAL_KEY,
   CHAT_STORAGE_KEY,
+  clearChatSessionStorage,
 } from "@/lib/chat/session";
 
 export { CHAT_CONVERSATION_ID_KEY } from "@/lib/chat/session";
@@ -253,11 +255,26 @@ export function useChat({ streaming = true }: UseChatOptions = {}) {
       abortControllerRef.current = null;
       conversationIdRef.current = null;
       skipNextPersistRef.current = true;
+      clearChatSessionStorage();
       setState({ messages: [], isLoading: false, error: null });
     };
 
+    const handleCrossTabReset = (event: StorageEvent) => {
+      if (
+        event.storageArea === window.localStorage &&
+        event.key === CHAT_RESET_SIGNAL_KEY &&
+        event.newValue
+      ) {
+        handleSessionReset();
+      }
+    };
+
     window.addEventListener(CHAT_RESET_EVENT, handleSessionReset);
-    return () => window.removeEventListener(CHAT_RESET_EVENT, handleSessionReset);
+    window.addEventListener("storage", handleCrossTabReset);
+    return () => {
+      window.removeEventListener(CHAT_RESET_EVENT, handleSessionReset);
+      window.removeEventListener("storage", handleCrossTabReset);
+    };
   }, []);
 
   useEffect(() => {

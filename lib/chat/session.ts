@@ -1,6 +1,7 @@
 export const CHAT_STORAGE_KEY = "vsu-smartmap-chat";
 export const CHAT_CONVERSATION_ID_KEY = "vsu-smartmap-chat-conversation-id";
 export const CHAT_RESET_EVENT = "vsu-smartmap:chat-reset";
+export const CHAT_RESET_SIGNAL_KEY = "vsu-smartmap-chat-reset-signal";
 
 const CHAT_STORAGE_KEYS = [CHAT_STORAGE_KEY, CHAT_CONVERSATION_ID_KEY] as const;
 
@@ -38,5 +39,12 @@ export function resetChatSession() {
     window.dispatchEvent(new window.Event(CHAT_RESET_EVENT));
   } catch {
     // Ignore event failures in restricted browser contexts.
+  }
+  try {
+    // Signal other tabs without placing chat content in shared storage.
+    window.localStorage.setItem(CHAT_RESET_SIGNAL_KEY, String(Date.now()));
+    window.localStorage.removeItem(CHAT_RESET_SIGNAL_KEY);
+  } catch {
+    // Ignore storage failures in restricted browser contexts.
   }
 }

@@ -247,6 +247,29 @@ test("resetChatSession clears active messages and both current and legacy storag
   assert.equal(window.localStorage.getItem(CHAT_CONVERSATION_ID_KEY), null);
 });
 
+test("useChat clears in-memory state when another tab broadcasts an account reset", async (t) => {
+  const harness = await setupUseChatHarness(t, true);
+  window.sessionStorage.setItem("vsu-smartmap-chat", JSON.stringify([{
+    id: "current",
+    role: "user",
+    content: "private account message",
+    timestamp: new Date().toISOString(),
+  }]));
+
+  await act(async () => {
+    window.dispatchEvent(new window.StorageEvent("storage", {
+      key: "vsu-smartmap-chat-reset-signal",
+      newValue: String(Date.now()),
+      storageArea: window.localStorage,
+    }));
+    await Promise.resolve();
+  });
+
+  assert.deepEqual(harness.state.messages, []);
+  assert.equal(window.sessionStorage.getItem("vsu-smartmap-chat"), null);
+  assert.equal(window.sessionStorage.getItem(CHAT_CONVERSATION_ID_KEY), null);
+});
+
 function createControllableSseResponse() {
   const encoder = new TextEncoder();
   let controller!: ReadableStreamDefaultController<Uint8Array>;
