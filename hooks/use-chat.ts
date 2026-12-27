@@ -47,11 +47,12 @@ function createMessageId(): string {
     : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
 }
 
-function getSafeLocalStorage(): StorageLike | null {
+function getSafeChatStorage(): StorageLike | null {
   if (typeof window === "undefined") return null;
   try {
-    if (typeof localStorage !== "undefined") return localStorage;
-    return window.localStorage ?? null;
+    // Chat history is intentionally tab-scoped. Origin-wide localStorage can
+    // expose one student's conversation when a shared browser changes users.
+    return window.sessionStorage ?? null;
   } catch {
     return null;
   }
@@ -161,7 +162,7 @@ function applyTruncation(messages: TrackedChatMessage[]): TrackedChatMessage[] {
 }
 
 function loadMessagesFromStorage(): TrackedChatMessage[] {
-  const storage = getSafeLocalStorage();
+  const storage = getSafeChatStorage();
   if (!storage) return [];
   try {
     const stored = storage.getItem(CHAT_STORAGE_KEY);
@@ -180,7 +181,7 @@ function loadMessagesFromStorage(): TrackedChatMessage[] {
 }
 
 function saveMessagesToStorage(messages: TrackedChatMessage[]) {
-  const storage = getSafeLocalStorage();
+  const storage = getSafeChatStorage();
   if (!storage) return;
   try {
     const persistable = messages
@@ -195,7 +196,7 @@ function saveMessagesToStorage(messages: TrackedChatMessage[]) {
 }
 
 function clearMessagesFromStorage() {
-  const storage = getSafeLocalStorage();
+  const storage = getSafeChatStorage();
   if (!storage) return;
   try {
     storage.removeItem?.(CHAT_STORAGE_KEY);
@@ -221,7 +222,7 @@ export function useChat({ streaming = true }: UseChatOptions = {}) {
 
   useEffect(() => {
     if (!initialized.current) {
-      conversationIdRef.current = getOrCreateConversationId(getSafeLocalStorage());
+      conversationIdRef.current = getOrCreateConversationId(getSafeChatStorage());
       const storedMessages = loadMessagesFromStorage();
       if (storedMessages.length > 0) {
         setState((prev) => ({ ...prev, messages: storedMessages }));
@@ -297,7 +298,7 @@ export function useChat({ streaming = true }: UseChatOptions = {}) {
       try {
         const conversationId =
           conversationIdRef.current ??
-          (conversationIdRef.current = getOrCreateConversationId(getSafeLocalStorage()));
+          (conversationIdRef.current = getOrCreateConversationId(getSafeChatStorage()));
 
         const res = await fetch("/api/chat", {
           method: "POST",
@@ -619,7 +620,7 @@ export function useChat({ streaming = true }: UseChatOptions = {}) {
     abortControllerRef.current?.abort();
     abortControllerRef.current = null;
     clearMessagesFromStorage();
-    conversationIdRef.current = rotateConversationId(getSafeLocalStorage());
+    conversationIdRef.current = rotateConversationId(getSafeChatStorage());
     setState({
       messages: [],
       isLoading: false,

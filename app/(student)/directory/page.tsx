@@ -8,9 +8,11 @@ import { getCachedFacilities, setCachedFacilities } from "@/lib/cache/facilities
 import { useApp } from "@/lib/context/app-context";
 import type { Facility } from "@/lib/types";
 
+type FacilityRefreshState = "loading" | "fresh" | "stale" | "unavailable";
+
 function DirectorySkeleton() {
   return (
-    <div className="space-y-6 animate-pulse">
+    <div className="space-y-6 animate-pulse" role="status" aria-busy="true" aria-label="Loading facilities">
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
         {Array.from({ length: 8 }).map((_, i) => (
           <div key={i} className="h-48 rounded-xl bg-muted" />
@@ -25,12 +27,14 @@ export default function DirectoryPage() {
   const [facilities, setFacilities] = useState<Facility[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [refreshState, setRefreshState] = useState<FacilityRefreshState>("loading");
 
   useEffect(() => {
     let cancelled = false;
 
     const load = async () => {
       setIsLoading(true);
+      setRefreshState("loading");
 
       const cached = await getCachedFacilities();
       if (cancelled) return;
@@ -49,9 +53,11 @@ export default function DirectoryPage() {
           if (fallbackCached && fallbackCached.length > 0) {
             setFacilities(fallbackCached);
             setError(null);
+            setRefreshState("stale");
           } else {
             setError("Failed to load facilities. Please try again later.");
             setFacilities([]);
+            setRefreshState("unavailable");
           }
           setIsLoading(false);
           return;
@@ -60,6 +66,7 @@ export default function DirectoryPage() {
         void setCachedFacilities(data as unknown as Facility[]);
         setFacilities(data as unknown as Facility[]);
         setError(null);
+        setRefreshState("fresh");
         setIsLoading(false);
       } catch {
         if (cancelled) return;
@@ -68,9 +75,11 @@ export default function DirectoryPage() {
         if (fallbackCached && fallbackCached.length > 0) {
           setFacilities(fallbackCached);
           setError(null);
+          setRefreshState("stale");
         } else {
           setError("Failed to load facilities. Please try again later.");
           setFacilities([]);
+          setRefreshState("unavailable");
         }
         setIsLoading(false);
       }
@@ -85,7 +94,7 @@ export default function DirectoryPage() {
   if (error && facilities.length === 0) {
     return (
       <div className="flex flex-col items-center justify-center py-12 text-center">
-        <p className="text-lg text-destructive">{error}</p>
+        <p className="text-lg text-destructive" role="alert">{error}</p>
       </div>
     );
   }
@@ -114,6 +123,22 @@ export default function DirectoryPage() {
             />
           </div>
         </header>
+
+        {refreshState === "loading" && facilities.length > 0 && (
+          <p className="mb-4 text-sm text-muted-foreground" role="status" aria-live="polite">
+            Refreshing facilities…
+          </p>
+        )}
+        {refreshState === "stale" && facilities.length > 0 && (
+          <p className="mb-4 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-sm text-foreground" role="status" aria-live="polite">
+            Saved facilities may be out of date. You can keep browsing the saved directory.
+          </p>
+        )}
+        {refreshState === "fresh" && (
+          <p className="sr-only" role="status" aria-live="polite">
+            Facilities refreshed successfully.
+          </p>
+        )}
 
         {isLoading && facilities.length === 0 ? (
           <DirectorySkeleton />

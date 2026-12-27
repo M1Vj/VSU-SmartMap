@@ -115,7 +115,11 @@ test("extractSseDataPayload extracts data lines and ignores [DONE] and comments"
   assert.equal(extractSseDataPayload(": keep-alive"), null);
 });
 
-async function setupUseChatHarness(t: TestContext, streaming = true) {
+async function setupUseChatHarness(
+  t: TestContext,
+  streaming = true,
+  seed?: { legacyMessages?: unknown },
+) {
   const require = createRequire(import.meta.url);
   const { JSDOM } = require("jsdom") as {
     JSDOM: new (
@@ -133,6 +137,7 @@ async function setupUseChatHarness(t: TestContext, streaming = true) {
     "document",
     "navigator",
     "localStorage",
+    "sessionStorage",
     "Element",
     "HTMLElement",
     "DocumentFragment",
@@ -148,6 +153,9 @@ async function setupUseChatHarness(t: TestContext, streaming = true) {
       configurable: true,
       writable: true,
     });
+  }
+  if (seed?.legacyMessages) {
+    dom.window.localStorage.setItem("vsu-smartmap-chat", JSON.stringify(seed.legacyMessages));
   }
   const previousAct = Object.getOwnPropertyDescriptor(
     globalThis,
@@ -196,6 +204,22 @@ async function setupUseChatHarness(t: TestContext, streaming = true) {
     },
   };
 }
+
+test("useChat ignores legacy origin-wide chat history", async (t) => {
+  const harness = await setupUseChatHarness(t, true, {
+    legacyMessages: [
+      {
+        id: "legacy-user",
+        role: "user",
+        content: "A previous student message",
+        timestamp: new Date().toISOString(),
+      },
+    ],
+  });
+
+  assert.deepEqual(harness.state.messages, []);
+  assert.doesNotMatch(window.sessionStorage.getItem("vsu-smartmap-chat") ?? "", /previous student/);
+});
 
 function createControllableSseResponse() {
   const encoder = new TextEncoder();
@@ -419,7 +443,7 @@ test("useChat protects against out-of-order responses when a newer message abort
   assert.equal(harness.state.messages.at(-1)?.content, "Fresh second answer");
 });
 
-test("useChat stopGeneration mid-stream never persists partial assistant text to localStorage or sends it in history", async (t) => {
+test("useChat stopGeneration mid-stream never persists partial assistant text to sessionStorage or sends it in history", async (t) => {
   const harness = await setupUseChatHarness(t, true);
   const firstSse = createControllableSseResponse();
   const secondSse = createControllableSseResponse();
@@ -454,7 +478,7 @@ test("useChat stopGeneration mid-stream never persists partial assistant text to
     (harness.state.messages[1] as { isStreaming?: boolean } | undefined)?.isStreaming,
     true,
   );
-  const storedWhileStreaming = localStorage.getItem("vsu-smartmap-chat") ?? "";
+  const storedWhileStreaming = sessionStorage.getItem("vsu-smartmap-chat") ?? "";
   assert.equal(storedWhileStreaming.includes("Partial unverified text"), false);
 
   await act(async () => {
@@ -468,7 +492,7 @@ test("useChat stopGeneration mid-stream never persists partial assistant text to
     harness.state.messages.some((m) => m.content.includes("Partial unverified text")),
     false,
   );
-  const storedAfterStop = localStorage.getItem("vsu-smartmap-chat") ?? "";
+  const storedAfterStop = sessionStorage.getItem("vsu-smartmap-chat") ?? "";
   assert.equal(storedAfterStop.includes("Partial unverified text"), false);
 
   let secondPromise!: Promise<boolean>;

@@ -160,6 +160,7 @@ const ReportRouteDialog = dynamic(
 );
 
 const DIRECTIONS_UNAVAILABLE_MESSAGE = "Directions are unavailable right now. The map still works.";
+type RefreshState = "loading" | "fresh" | "stale" | "unavailable";
 
 export default function HomePage() {
   return (
@@ -222,6 +223,8 @@ function MapTab() {
   const consumedBoardingHouseParamRef = useRef<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(true);
+  const [facilityRefreshState, setFacilityRefreshState] = useState<RefreshState>("loading");
+  const [navigationRefreshState, setNavigationRefreshState] = useState<RefreshState>("loading");
   // Bumping this re-runs the initial load. Without it the only way out of the
   // "Unable to load map data" overlay was for the student to reload the page.
   const [reloadKey, setReloadKey] = useState(0);
@@ -382,6 +385,8 @@ function MapTab() {
 
       const load = async () => {
         setNavigationGraphError(null);
+        setFacilityRefreshState("loading");
+        setNavigationRefreshState("loading");
         const [cached, cachedNav] = await Promise.all([
           getCachedFacilities(),
           getCachedNavigationGraph(),
@@ -395,9 +400,19 @@ function MapTab() {
           setIsLoading(true);
         }
 
+        const cachedGraph = cachedNav
+          ? filterGraphToRoutingBoundary(cachedNav.nodes, cachedNav.edges)
+          : null;
+        const cachedGraphAvailable = Boolean(cachedGraph?.nodes.length && cachedGraph.edges.length);
+        if (cachedGraph && !cancelled) setGraphData(cachedGraph);
+        if (cached?.length) setFacilityRefreshState("loading");
+        if (cachedGraphAvailable) setNavigationRefreshState("loading");
+
         if (!cached?.length && isOfflineCacheSession()) {
           setError("Map data has not been cached on this device yet. Reconnect once to save the campus map for offline use.");
           setNavigationGraphError(DIRECTIONS_UNAVAILABLE_MESSAGE);
+          setFacilityRefreshState("unavailable");
+          setNavigationRefreshState("unavailable");
           setItems([]);
           setFiltered([]);
           setIsLoading(false);
@@ -405,12 +420,6 @@ function MapTab() {
         }
 
         const loadNavigation = async () => {
-           const cachedGraph = cachedNav
-             ? filterGraphToRoutingBoundary(cachedNav.nodes, cachedNav.edges)
-             : null;
-           const cachedGraphAvailable = Boolean(cachedGraph?.nodes.length && cachedGraph.edges.length);
-           if (cachedGraph && !cancelled) setGraphData(cachedGraph);
-           
            try {
              const [nodesRes, edgesRes] = await Promise.all([
                getMapNodes(),
@@ -432,14 +441,21 @@ function MapTab() {
              if (remoteGraph?.nodes.length && remoteGraph.edges.length && nodesRes.data && edgesRes.data) {
                setGraphData(remoteGraph);
                setNavigationGraphError(null);
+               setNavigationRefreshState("fresh");
                await setCachedNavigationGraph(nodesRes.data, edgesRes.data);
              } else if (!cachedGraphAvailable) {
+               setNavigationRefreshState("unavailable");
                setNavigationGraphError(DIRECTIONS_UNAVAILABLE_MESSAGE);
                toast.error(DIRECTIONS_UNAVAILABLE_MESSAGE);
+             } else {
+               setNavigationRefreshState("stale");
              }
            } catch (e) {
              console.warn("Failed to sync navigation graph", e);
-             if (!cancelled && !cachedGraphAvailable) {
+             if (!cancelled && cachedGraphAvailable) {
+               setNavigationRefreshState("stale");
+             } else if (!cancelled) {
+               setNavigationRefreshState("unavailable");
                setNavigationGraphError(DIRECTIONS_UNAVAILABLE_MESSAGE);
                toast.error(DIRECTIONS_UNAVAILABLE_MESSAGE);
              }
@@ -488,7 +504,9 @@ function MapTab() {
           if (fetchError || !data) {
             if (fallbackCache && fallbackCache.length > 0) {
               setError(null);
+              setFacilityRefreshState("stale");
             } else {
+              setFacilityRefreshState("unavailable");
               setError("Unable to load map data. Please try again later.");
               setItems([]);
               setFiltered([]);
@@ -503,6 +521,7 @@ function MapTab() {
           setCachedFacilities(data as unknown as Facility[]);
           applyFacilitySnapshot(data as unknown as Facility[]);
           setError(null);
+          setFacilityRefreshState("fresh");
           setIsLoading(false);
         };
 
@@ -659,6 +678,8 @@ function MapTab() {
           }}
           graphData={graphData}
           navigationGraphError={navigationGraphError}
+          facilityRefreshState={facilityRefreshState}
+          navigationRefreshState={navigationRefreshState}
           pendingNavigationFacility={pendingNavigationFacility}
           onPendingNavigationConsumed={clearPendingNavigationFacility}
           suggestOpen={suggestOpen}
@@ -702,6 +723,8 @@ function MapView({
   onClearSelection,
   graphData,
   navigationGraphError,
+  facilityRefreshState,
+  navigationRefreshState,
   pendingNavigationFacility,
   onPendingNavigationConsumed,
   suggestOpen,
@@ -718,6 +741,8 @@ function MapView({
   onClearSelection: () => void;
   graphData: { nodes: MapNode[], edges: MapEdge[] };
   navigationGraphError: string | null;
+  facilityRefreshState: RefreshState;
+  navigationRefreshState: RefreshState;
   pendingNavigationFacility: Facility | null;
   onPendingNavigationConsumed: () => void;
   suggestOpen: boolean;
@@ -1386,6 +1411,34 @@ function MapView({
 
   return (
     <div className="relative h-full w-full">
+      {(facilityRefreshState === "stale" || navigationRefreshState === "stale") && (
+        <div
+          className="pointer-events-none absolute left-[calc(0.75rem+env(safe-area-inset-left,0px))] top-[calc(var(--map-top-anchor)+3.5rem)] z-[1000] max-w-[min(21rem,calc(100vw-1.5rem))] rounded-lg border border-amber-500/30 bg-background/95 px-3 py-2 text-xs text-foreground shadow-lg backdrop-blur md:left-4 md:top-20"
+          role="status"
+          aria-live="polite"
+          data-map-refresh-status
+        >
+          {facilityRefreshState === "stale" && navigationRefreshState === "stale"
+            ? "Saved facilities and directions may be out of date. You can keep using saved map data."
+            : facilityRefreshState === "stale"
+              ? "Saved facilities may be out of date. You can keep using the saved map."
+              : "Saved routes may be out of date. Existing saved routes remain available."}
+        </div>
+      )}
+      {(facilityRefreshState === "loading" || navigationRefreshState === "loading") && (
+        <p className="sr-only" role="status" aria-live="polite">
+          Refreshing saved map data…
+        </p>
+      )}
+      {(facilityRefreshState === "fresh" || navigationRefreshState === "fresh") && (
+        <p className="sr-only" role="status" aria-live="polite">
+          {facilityRefreshState === "fresh" && navigationRefreshState === "fresh"
+            ? "Facilities and directions refreshed successfully."
+            : facilityRefreshState === "fresh"
+              ? "Facilities refreshed successfully."
+              : "Directions refreshed successfully."}
+        </p>
+      )}
       <div className="relative h-full w-full overflow-hidden" data-campus-viewport>
         <MapContainerClient className="h-full w-full">
           <MapSelectionLayer
@@ -1730,7 +1783,7 @@ function MapView({
       </div>
 
       {isLoading && (
-        <div className="absolute inset-0 z-30 flex flex-col items-center justify-center gap-3 bg-background/80 backdrop-blur-sm" aria-label="Loading map">
+        <div className="absolute inset-0 z-30 flex flex-col items-center justify-center gap-3 bg-background/80 backdrop-blur-sm" role="status" aria-busy="true" aria-label="Loading map">
           <div className="h-10 w-10 animate-spin rounded-full border-2 border-muted-foreground/30 border-t-primary" />
           <p className="text-sm text-muted-foreground">Loading map and locations...</p>
         </div>

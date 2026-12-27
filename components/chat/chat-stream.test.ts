@@ -78,9 +78,9 @@ function setup(t: TestContext, responses: SyntheticResponse[]) {
   }> = [];
   const signals: AbortSignal[] = [];
   const oldWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
-  const oldStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  const oldStorage = Object.getOwnPropertyDescriptor(globalThis, "sessionStorage");
   Object.defineProperty(globalThis, "window", { value: {}, configurable: true });
-  Object.defineProperty(globalThis, "localStorage", {
+  Object.defineProperty(globalThis, "sessionStorage", {
     value: {
       getItem: (key: string) => saved.get(key) ?? null,
       setItem: (key: string, value: string) => saved.set(key, value),
@@ -88,12 +88,16 @@ function setup(t: TestContext, responses: SyntheticResponse[]) {
     },
     configurable: true,
   });
+  Object.defineProperty(globalThis.window, "sessionStorage", {
+    value: globalThis.sessionStorage,
+    configurable: true,
+  });
   t.after(() => {
     unmount();
     if (oldWindow) Object.defineProperty(globalThis, "window", oldWindow);
     else Reflect.deleteProperty(globalThis, "window");
-    if (oldStorage) Object.defineProperty(globalThis, "localStorage", oldStorage);
-    else Reflect.deleteProperty(globalThis, "localStorage");
+    if (oldStorage) Object.defineProperty(globalThis, "sessionStorage", oldStorage);
+    else Reflect.deleteProperty(globalThis, "sessionStorage");
   });
   t.mock.method(globalThis, "fetch", async (input: string, init: RequestInit) => {
     assert.equal(input, "/api/chat");
@@ -292,9 +296,9 @@ test("stale aborted request does not clobber newer request state or leave empty 
 
   const saved = new Map<string, string>();
   const oldWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
-  const oldStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  const oldStorage = Object.getOwnPropertyDescriptor(globalThis, "sessionStorage");
   Object.defineProperty(globalThis, "window", { value: {}, configurable: true });
-  Object.defineProperty(globalThis, "localStorage", {
+  Object.defineProperty(globalThis, "sessionStorage", {
     value: {
       getItem: (key: string) => saved.get(key) ?? null,
       setItem: (key: string, value: string) => saved.set(key, value),
@@ -302,13 +306,17 @@ test("stale aborted request does not clobber newer request state or leave empty 
     },
     configurable: true,
   });
+  Object.defineProperty(globalThis.window, "sessionStorage", {
+    value: globalThis.sessionStorage,
+    configurable: true,
+  });
 
   t.after(() => {
     unmount();
     if (oldWindow) Object.defineProperty(globalThis, "window", oldWindow);
     else Reflect.deleteProperty(globalThis, "window");
-    if (oldStorage) Object.defineProperty(globalThis, "localStorage", oldStorage);
-    else Reflect.deleteProperty(globalThis, "localStorage");
+    if (oldStorage) Object.defineProperty(globalThis, "sessionStorage", oldStorage);
+    else Reflect.deleteProperty(globalThis, "sessionStorage");
   });
 
   let callCount = 0;
@@ -399,9 +407,9 @@ test("stopGeneration and unmount abort active requests cleanly", async (t) => {
   cleanups.length = 0;
 
   const oldWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
-  const oldStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  const oldStorage = Object.getOwnPropertyDescriptor(globalThis, "sessionStorage");
   Object.defineProperty(globalThis, "window", { value: {}, configurable: true });
-  Object.defineProperty(globalThis, "localStorage", {
+  Object.defineProperty(globalThis, "sessionStorage", {
     value: {
       getItem: () => null,
       setItem: () => {},
@@ -409,13 +417,17 @@ test("stopGeneration and unmount abort active requests cleanly", async (t) => {
     },
     configurable: true,
   });
+  Object.defineProperty(globalThis.window, "sessionStorage", {
+    value: globalThis.sessionStorage,
+    configurable: true,
+  });
 
   t.after(() => {
     unmount();
     if (oldWindow) Object.defineProperty(globalThis, "window", oldWindow);
     else Reflect.deleteProperty(globalThis, "window");
-    if (oldStorage) Object.defineProperty(globalThis, "localStorage", oldStorage);
-    else Reflect.deleteProperty(globalThis, "localStorage");
+    if (oldStorage) Object.defineProperty(globalThis, "sessionStorage", oldStorage);
+    else Reflect.deleteProperty(globalThis, "sessionStorage");
   });
 
   const signals: AbortSignal[] = [];

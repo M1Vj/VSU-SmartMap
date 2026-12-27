@@ -51,13 +51,13 @@ export class ErrorBoundary extends Component<Props, State> {
           <div className="rounded-full bg-destructive/10 p-4">
             <AlertCircle className="h-8 w-8 text-destructive" />
           </div>
-          <div className="space-y-2">
+          <div className="space-y-2" role="alert">
             <h3 className="text-lg font-semibold tracking-tight">Something went wrong</h3>
             <p className="text-sm text-muted-foreground w-full max-w-md mx-auto">
-              {this.state.error?.message || "An unexpected error occurred. Please try again."}
+              This part of SmartMap couldn&apos;t load. Try again to restore it.
             </p>
           </div>
-          <Button onClick={this.handleReset} variant="outline">
+          <Button type="button" onClick={this.handleReset} variant="outline">
             Try again
           </Button>
         </div>
