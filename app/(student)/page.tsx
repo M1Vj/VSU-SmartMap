@@ -409,10 +409,17 @@ function MapTab() {
         if (cachedGraphAvailable) setNavigationRefreshState("loading");
 
         if (!cached?.length && isOfflineCacheSession()) {
-          setError("Map data has not been cached on this device yet. Reconnect once to save the campus map for offline use.");
-          setNavigationGraphError(DIRECTIONS_UNAVAILABLE_MESSAGE);
+          setError(cachedGraphAvailable
+            ? "Facilities are not cached. Reconnect to load them."
+            : "Map data has not been cached on this device yet. Reconnect once to save the campus map for offline use.");
           setFacilityRefreshState("unavailable");
-          setNavigationRefreshState("unavailable");
+          if (cachedGraphAvailable) {
+            setNavigationGraphError(null);
+            setNavigationRefreshState("stale");
+          } else {
+            setNavigationGraphError(DIRECTIONS_UNAVAILABLE_MESSAGE);
+            setNavigationRefreshState("unavailable");
+          }
           setItems([]);
           setFiltered([]);
           setIsLoading(false);
@@ -1800,7 +1807,12 @@ function MapView({
       )}
 
       {error && (
-        <div className="absolute inset-0 z-40 flex flex-col items-center justify-center gap-3 bg-background/60 px-4 backdrop-blur-sm">
+        <div className={cn(
+          "absolute z-40 flex items-center justify-center gap-3 px-4",
+          navigationRefreshState === "stale"
+            ? "inset-x-0 bottom-24 mx-auto w-fit rounded-md bg-background py-2"
+            : "inset-0 flex-col bg-background/60 backdrop-blur-sm",
+        )}>
           <p className="max-w-sm rounded-md bg-destructive/10 px-4 py-2 text-center text-sm font-medium text-destructive" role="alert">
             {error}
           </p>

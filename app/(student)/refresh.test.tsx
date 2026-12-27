@@ -48,11 +48,12 @@ for (const [name, namedExports] of Object.entries({
   mock.module(name, { namedExports });
 }
 
-async function mount(t: TestContext, page: "map" | "directory") {
+async function mount(t: TestContext, page: "map" | "directory", offline = false) {
   const { JSDOM } = createRequire(import.meta.url)("jsdom") as {
     JSDOM: new (html: string) => { window: Window & typeof globalThis };
   };
   const dom = new JSDOM("<main></main>");
+  if (offline) Object.defineProperty(dom.window.navigator, "onLine", { value: false });
   const globals = { window: dom.window, document: dom.window.document,
     navigator: dom.window.navigator, IS_REACT_ACT_ENVIRONMENT: true };
   const previous = Object.getOwnPropertyDescriptors(globalThis);
@@ -108,6 +109,26 @@ test("map keeps usable saved directions when refreshing edges fails", async (t) 
   assert.match(view.textContent, /saved routes may be out of date/i);
   assert.doesNotMatch(view.textContent, /saved facilities|unavailable/i);
   assert.equal(saveGraph.mock.callCount(), 0);
+});
+
+test("offline map keeps cached directions when facilities are not cached", async (t) => {
+  cached = null;
+  const view = await mount(t, "map", true);
+  const alert = view.querySelector('[role="alert"]');
+  assert.match(alert?.textContent ?? "", /Facilities are not cached/i);
+  assert.equal(alert?.parentElement?.classList.contains("inset-0"), false);
+
+  assert.ok(view.querySelector('[data-path="saved-path"]'));
+  assert.match(view.querySelector('[data-map-refresh-status]')?.textContent ?? "", /saved routes may be out of date/i);
+});
+
+test("offline map without either cache shows the map error and no saved routes", async (t) => {
+  cached = null;
+  cachedGraph = null;
+  const view = await mount(t, "map", true);
+  assert.match(view.querySelector('[role="alert"]')?.textContent ?? "", /Map data has not been cached/i);
+  assert.doesNotMatch(view.textContent, /saved routes/i);
+  assert.equal(view.querySelector("[data-path]"), null);
 });
 
 test("map settles and retries after the facilities request rejects", async (t) => {
