@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { AuthChangeEvent, Session } from "@supabase/supabase-js";
 
 import { signInWithGoogle } from "@/lib/auth/oauth";
+import { resetChatSession } from "@/lib/chat/session";
 import { db } from "@/lib/db";
 import { removeLocalScheduleAccountData } from "@/lib/schedule/account-local-data";
 import { accountScheduleScope, GUEST_SCHEDULE_SCOPE, type ScheduleScope } from "@/lib/schedule/scope";
@@ -30,6 +31,7 @@ export function useScheduleAccount(enabled: boolean) {
   const [authError, setAuthError] = useState("");
   const authErrorKind = useRef<"none" | "oauth" | "auth" | "unavailable" | "signout">("none");
   const authGeneration = useRef(0);
+  const resolvedUserId = useRef<string | null | undefined>(undefined);
   const consentGeneration = useRef(createScheduleAccountGeneration());
   const consentToken = useRef(0);
 
@@ -88,6 +90,11 @@ export function useScheduleAccount(enabled: boolean) {
         navigator.onLine,
       );
       if (!alive || current !== authGeneration.current) return;
+      const nextUserId = next.kind === "authenticated" ? next.userId : null;
+      if (resolvedUserId.current !== undefined && resolvedUserId.current !== nextUserId) {
+        resetChatSession();
+      }
+      resolvedUserId.current = nextUserId;
       setAccount(next);
       if (next.kind !== "authenticated") {
         consentGate.invalidate();
@@ -163,6 +170,7 @@ export function useScheduleAccount(enabled: boolean) {
   }, [account]);
 
   const signOut = useCallback(async () => {
+    resetChatSession();
     try {
       await signOutGuestFirst(
         () => {

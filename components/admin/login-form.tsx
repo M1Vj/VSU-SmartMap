@@ -9,6 +9,7 @@ import { Button } from '@/components/ui/button';
 import { Label } from '@/components/ui/label';
 import { AlertCircle } from 'lucide-react';
 import { toast } from 'sonner';
+import { resetChatSession } from '@/lib/chat/session';
 
 function SubmitButton() {
   const { pending } = useFormStatus();
@@ -24,6 +25,7 @@ export function LoginForm() {
 
   async function handleSubmit(formData: FormData) {
     setError('');
+    resetChatSession();
     const result = await login(formData);
     if (result?.error) {
       setError(result.error);

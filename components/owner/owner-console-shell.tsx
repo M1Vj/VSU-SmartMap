@@ -8,6 +8,7 @@ import { Building2, LayoutDashboard, LogOut, Plus } from "lucide-react";
 import { createClient } from "@/lib/supabase/client";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
+import { resetChatSession } from "@/lib/chat/session";
 
 type OwnerConsoleShellProps = {
   children: React.ReactNode;
@@ -28,6 +29,7 @@ export function OwnerConsoleShell({
 
   async function handleSignOut() {
     setSigningOut(true);
+    resetChatSession();
     try {
       const supabase = createClient();
       await supabase.auth.signOut();

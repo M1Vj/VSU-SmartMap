@@ -13,6 +13,7 @@ import {
   rotateConversationId,
   useChat,
 } from "./use-chat.ts";
+import { resetChatSession } from "@/lib/chat/session";
 
 test("getOrCreateConversationId persists and reuses a stable UUID", () => {
   const values = new Map<string, string>();
@@ -118,7 +119,7 @@ test("extractSseDataPayload extracts data lines and ignores [DONE] and comments"
 async function setupUseChatHarness(
   t: TestContext,
   streaming = true,
-  seed?: { legacyMessages?: unknown },
+  seed?: { legacyMessages?: unknown; sessionMessages?: unknown },
 ) {
   const require = createRequire(import.meta.url);
   const { JSDOM } = require("jsdom") as {
@@ -156,6 +157,9 @@ async function setupUseChatHarness(
   }
   if (seed?.legacyMessages) {
     dom.window.localStorage.setItem("vsu-smartmap-chat", JSON.stringify(seed.legacyMessages));
+  }
+  if (seed?.sessionMessages) {
+    dom.window.sessionStorage.setItem("vsu-smartmap-chat", JSON.stringify(seed.sessionMessages));
   }
   const previousAct = Object.getOwnPropertyDescriptor(
     globalThis,
@@ -219,6 +223,28 @@ test("useChat ignores legacy origin-wide chat history", async (t) => {
 
   assert.deepEqual(harness.state.messages, []);
   assert.doesNotMatch(window.sessionStorage.getItem("vsu-smartmap-chat") ?? "", /previous student/);
+});
+
+test("resetChatSession clears active messages and both current and legacy storage", async (t) => {
+  const harness = await setupUseChatHarness(t, true, {
+    legacyMessages: [{ id: "legacy", role: "user", content: "legacy account", timestamp: new Date().toISOString() }],
+    sessionMessages: [{ id: "current", role: "user", content: "current account", timestamp: new Date().toISOString() }],
+  });
+  window.sessionStorage.setItem(CHAT_CONVERSATION_ID_KEY, "11111111-1111-4111-8111-111111111111");
+  window.localStorage.setItem(CHAT_CONVERSATION_ID_KEY, "22222222-2222-4222-8222-222222222222");
+
+  assert.match(harness.state.messages[0]?.content ?? "", /current account/);
+
+  await act(async () => {
+    resetChatSession();
+    await Promise.resolve();
+  });
+
+  assert.deepEqual(harness.state.messages, []);
+  assert.equal(window.sessionStorage.getItem("vsu-smartmap-chat"), null);
+  assert.equal(window.sessionStorage.getItem(CHAT_CONVERSATION_ID_KEY), null);
+  assert.equal(window.localStorage.getItem("vsu-smartmap-chat"), null);
+  assert.equal(window.localStorage.getItem(CHAT_CONVERSATION_ID_KEY), null);
 });
 
 function createControllableSseResponse() {

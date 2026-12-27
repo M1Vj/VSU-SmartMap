@@ -10,9 +10,13 @@ import type {
   FacilityMatch,
   EventMatch,
 } from "@/lib/types";
+import {
+  CHAT_CONVERSATION_ID_KEY,
+  CHAT_RESET_EVENT,
+  CHAT_STORAGE_KEY,
+} from "@/lib/chat/session";
 
-const CHAT_STORAGE_KEY = "vsu-smartmap-chat";
-export const CHAT_CONVERSATION_ID_KEY = "vsu-smartmap-chat-conversation-id";
+export { CHAT_CONVERSATION_ID_KEY } from "@/lib/chat/session";
 
 type StorageLike = Pick<Storage, "getItem" | "setItem"> & {
   removeItem?: Storage["removeItem"];
@@ -219,6 +223,7 @@ export function useChat({ streaming = true }: UseChatOptions = {}) {
   const initialized = useRef(false);
   const conversationIdRef = useRef<string | null>(null);
   const requestIdRef = useRef(0);
+  const skipNextPersistRef = useRef(false);
 
   useEffect(() => {
     if (!initialized.current) {
@@ -240,6 +245,26 @@ export function useChat({ streaming = true }: UseChatOptions = {}) {
   }, []);
 
   useEffect(() => {
+    if (typeof window === "undefined") return;
+
+    const handleSessionReset = () => {
+      requestIdRef.current += 1;
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
+      conversationIdRef.current = null;
+      skipNextPersistRef.current = true;
+      setState({ messages: [], isLoading: false, error: null });
+    };
+
+    window.addEventListener(CHAT_RESET_EVENT, handleSessionReset);
+    return () => window.removeEventListener(CHAT_RESET_EVENT, handleSessionReset);
+  }, []);
+
+  useEffect(() => {
+    if (skipNextPersistRef.current) {
+      skipNextPersistRef.current = false;
+      return;
+    }
     if (initialized.current && !state.isLoading) {
       saveMessagesToStorage(state.messages);
     }

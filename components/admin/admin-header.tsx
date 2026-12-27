@@ -5,6 +5,7 @@ import { createClient } from '@/lib/supabase/client';
 import { Button } from '@/components/ui/button';
 import { Menu, LogOut } from 'lucide-react';
 import { HelpGuideButton } from '@/components/help/help-guide-dialog';
+import { resetChatSession } from '@/lib/chat/session';
 
 interface AdminHeaderProps {
   onMenuClick: () => void;
@@ -15,6 +16,7 @@ export function AdminHeader({ onMenuClick }: AdminHeaderProps) {
   const router = useRouter();
 
   const handleLogout = async () => {
+    resetChatSession();
     await supabase.auth.signOut();
     router.push('/admin/login');
     router.refresh();
