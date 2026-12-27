@@ -31,7 +31,7 @@ export function useScheduleAccount(enabled: boolean) {
   const [authError, setAuthError] = useState("");
   const authErrorKind = useRef<"none" | "oauth" | "auth" | "unavailable" | "signout">("none");
   const authGeneration = useRef(0);
-  const resolvedUserId = useRef<string | null | undefined>(undefined);
+  const resolvedUserId = useRef<string | null>(null);
   const consentGeneration = useRef(createScheduleAccountGeneration());
   const consentToken = useRef(0);
 
@@ -91,7 +91,7 @@ export function useScheduleAccount(enabled: boolean) {
       );
       if (!alive || current !== authGeneration.current) return;
       const nextUserId = next.kind === "authenticated" ? next.userId : null;
-      if (resolvedUserId.current !== undefined && resolvedUserId.current !== nextUserId) {
+      if (resolvedUserId.current !== nextUserId) {
         resetChatSession();
       }
       resolvedUserId.current = nextUserId;

@@ -1,5 +1,6 @@
 'use client';
 
+import { useEffect } from 'react';
 import { useRouter } from 'next/navigation';
 import { createClient } from '@/lib/supabase/client';
 import { Button } from '@/components/ui/button';
@@ -14,6 +15,12 @@ interface AdminHeaderProps {
 export function AdminHeader({ onMenuClick }: AdminHeaderProps) {
   const supabase = createClient();
   const router = useRouter();
+
+  useEffect(() => {
+    // The login action redirects on success, so clear a prior public chat only
+    // after the authenticated admin shell has mounted.
+    resetChatSession();
+  }, []);
 
   const handleLogout = async () => {
     resetChatSession();

@@ -97,7 +97,15 @@ export default function DirectoryPage() {
     return (
       <div className="flex flex-col items-center justify-center gap-4 py-12 text-center">
         <p className="text-lg text-destructive" role="alert">{error}</p>
-        <Button type="button" onClick={() => setReloadKey((value) => value + 1)}>
+        <Button
+          type="button"
+          onClick={() => {
+            setError(null);
+            setIsLoading(true);
+            setRefreshState("loading");
+            setReloadKey((value) => value + 1);
+          }}
+        >
           Try again
         </Button>
       </div>
