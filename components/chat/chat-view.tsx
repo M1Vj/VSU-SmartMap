@@ -46,6 +46,7 @@ export function ChatView() {
   const [isNearBottom, setIsNearBottom] = useState(true);
   const {
     messages,
+    isReady,
     isLoading,
     sendMessage,
     stopGeneration,
@@ -150,7 +151,7 @@ export function ChatView() {
   };
 
   const isSubmitBlocked =
-    !isLimitInitialized || isLoading || isLimitReached || isAppOffline;
+    !isReady || !isLimitInitialized || isLoading || isLimitReached || isAppOffline;
 
   const handleSendMessage = async (message: string) => {
     if (isSubmitBlocked) return;
@@ -280,8 +281,8 @@ export function ChatView() {
         onSubmit={handleSendMessage}
         onStop={stopGeneration}
         isLoading={isLoading}
-        disabled={!isLimitInitialized || isLoading || isAppOffline}
-        placeholder={isAppOffline ? "Chat is unavailable offline" : undefined}
+        disabled={!isReady || !isLimitInitialized || isLoading || isAppOffline}
+        placeholder={isAppOffline ? "Chat is unavailable offline" : !isReady ? "Waiting for account verification…" : undefined}
         remaining={isLimitInitialized ? remaining : undefined}
         limit={limit}
       />

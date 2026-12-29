@@ -1,64 +1,40 @@
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
-import test, { type TestContext } from "node:test";
+import test, { mock, type TestContext } from "node:test";
 import { act, createElement } from "react";
 
-import {
-  buildChatRequestBody,
-  CHAT_CONVERSATION_ID_KEY,
-  extractSseDataPayload,
-  getOrCreateConversationId,
-  parseFollowUps,
-  readFeedbackCredentials,
-  rotateConversationId,
-  useChat,
-} from "./use-chat.ts";
-import { resetChatSession } from "@/lib/chat/session";
+import { CHAT_CONVERSATION_ID_KEY, CHAT_STORAGE_KEY, resetChatSession } from "@/lib/chat/session";
 
-test("getOrCreateConversationId persists and reuses a stable UUID", () => {
-  const values = new Map<string, string>();
-  const storage = {
-    getItem: (key: string) => values.get(key) ?? null,
-    setItem: (key: string, value: string) => values.set(key, value),
-  };
-  const generated = "a285a87d-15a2-4b4d-8685-817eb1495a8a";
-
-  assert.equal(getOrCreateConversationId(storage, () => generated), generated);
-  assert.equal(getOrCreateConversationId(storage, () => "should-not-run"), generated);
+type AuthCallback = (event: string, session: { user: { id: string } } | null) => void;
+let authCallback: AuthCallback;
+let verifiedId: string | null;
+mock.module("@/lib/supabase/browser-client", {
+  namedExports: {
+    getSupabaseBrowserClient: () => ({ auth: {
+      onAuthStateChange(callback: AuthCallback) {
+        authCallback = callback;
+        return { data: { subscription: { unsubscribe() {} } } };
+      },
+      async getUser() {
+        return { data: { user: verifiedId ? { id: verifiedId } : null }, error: null };
+      },
+    } }),
+  },
 });
+const hookModule = import("./use-chat.ts");
+const savedId = "a285a87d-15a2-4b4d-8685-817eb1495a8a";
+const privateMessages = [{ id: "old", role: "user", content: "private message", timestamp: new Date().toISOString() }];
 
-test("getOrCreateConversationId and rotateConversationId survive storage errors", () => {
-  const throwingStorage = {
-    getItem: () => {
-      throw new Error("SecurityError");
-    },
-    setItem: () => {
-      throw new Error("QuotaExceededError");
-    },
-  };
-  const first = "11111111-1111-4111-8111-111111111111";
-  const second = "22222222-2222-4222-8222-222222222222";
+async function identify(id: string | null, verified: string | null = id) {
+  verifiedId = verified;
+  await act(async () => {
+    authCallback("INITIAL_SESSION", id ? { user: { id } } : null);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  });
+}
 
-  assert.equal(getOrCreateConversationId(throwingStorage, () => first), first);
-  assert.equal(rotateConversationId(throwingStorage, () => second), second);
-  assert.equal(rotateConversationId(null, () => second), second);
-});
-
-test("rotateConversationId overwrites stored conversation ID with a fresh UUID", () => {
-  const values = new Map<string, string>();
-  const storage = {
-    getItem: (key: string) => values.get(key) ?? null,
-    setItem: (key: string, value: string) => values.set(key, value),
-  };
-  const first = "a285a87d-15a2-4b4d-8685-817eb1495a8a";
-  const second = "b396b98e-26b3-4c5e-9796-928fc2506b9b";
-
-  assert.equal(getOrCreateConversationId(storage, () => first), first);
-  assert.equal(rotateConversationId(storage, () => second), second);
-  assert.equal(values.get(CHAT_CONVERSATION_ID_KEY), second);
-});
-
-test("buildChatRequestBody includes the stable conversation ID", () => {
+test("buildChatRequestBody includes the stable conversation ID", async () => {
+  const { buildChatRequestBody } = await hookModule;
   assert.deepEqual(
     buildChatRequestBody({
       message: "Where is the library?",
@@ -77,7 +53,8 @@ test("buildChatRequestBody includes the stable conversation ID", () => {
   );
 });
 
-test("readFeedbackCredentials accepts only complete string credentials", () => {
+test("readFeedbackCredentials accepts only complete string credentials", async () => {
+  const { readFeedbackCredentials } = await hookModule;
   assert.deepEqual(
     readFeedbackCredentials({
       turnId: "turn-1",
@@ -89,7 +66,8 @@ test("readFeedbackCredentials accepts only complete string credentials", () => {
   assert.equal(readFeedbackCredentials({ turnId: "turn-1" }), undefined);
 });
 
-test("parseFollowUps extracts and deduplicates followUp and followUps", () => {
+test("parseFollowUps extracts and deduplicates followUp and followUps", async () => {
+  const { parseFollowUps } = await hookModule;
   assert.deepEqual(
     parseFollowUps({
       followUp: "  Where is CET? ",
@@ -107,7 +85,8 @@ test("parseFollowUps extracts and deduplicates followUp and followUps", () => {
   assert.deepEqual(parseFollowUps(null), { followUp: null });
 });
 
-test("extractSseDataPayload extracts data lines and ignores [DONE] and comments", () => {
+test("extractSseDataPayload extracts data lines and ignores [DONE] and comments", async () => {
+  const { extractSseDataPayload } = await hookModule;
   assert.equal(
     extractSseDataPayload('event: message\ndata: {"type":"chunk","content":"Hi"}'),
     '{"type":"chunk","content":"Hi"}',
@@ -119,7 +98,7 @@ test("extractSseDataPayload extracts data lines and ignores [DONE] and comments"
 async function setupUseChatHarness(
   t: TestContext,
   streaming = true,
-  seed?: { legacyMessages?: unknown; sessionMessages?: unknown },
+  seed?: { legacyMessages?: unknown; sessionMessages?: unknown; owner?: string; defer?: boolean; legacy?: boolean },
 ) {
   const require = createRequire(import.meta.url);
   const { JSDOM } = require("jsdom") as {
@@ -159,7 +138,7 @@ async function setupUseChatHarness(
     dom.window.localStorage.setItem("vsu-smartmap-chat", JSON.stringify(seed.legacyMessages));
   }
   if (seed?.sessionMessages) {
-    dom.window.sessionStorage.setItem("vsu-smartmap-chat", JSON.stringify(seed.sessionMessages));
+    dom.window.sessionStorage.setItem("vsu-smartmap-chat", JSON.stringify(seed.legacy ? seed.sessionMessages : { owner: seed.owner ?? "user:a", conversationId: savedId, messages: seed.sessionMessages }));
   }
   const previousAct = Object.getOwnPropertyDescriptor(
     globalThis,
@@ -176,6 +155,7 @@ async function setupUseChatHarness(
   assert.ok(mount);
   const root = createRoot(mount);
 
+  const { useChat } = await hookModule;
   let latest!: ReturnType<typeof useChat>;
   function Harness() {
     latest = useChat({ streaming });
@@ -202,6 +182,7 @@ async function setupUseChatHarness(
     }
   });
 
+  if (!seed?.defer) await identify("a");
   return {
     get state() {
       return latest;
@@ -567,3 +548,75 @@ test("useChat stopGeneration mid-stream never persists partial assistant text to
     false,
   );
 });
+
+for (const [label, owner, user, restore] of [
+  ["same account", "user:a", "a", true],
+  ["missed account switch", "user:a", "b", false],
+  ["signed out", "user:a", null, false],
+  ["same anonymous tab", "anonymous", null, true],
+  ["anonymous to signed in", "anonymous", "a", false],
+  ["unowned legacy record", "legacy", "a", false],
+] as const) {
+  test("first mount verifies messages and ID before reuse: " + label, async (t) => {
+    const harness = await setupUseChatHarness(t, false, {
+      sessionMessages: privateMessages, owner, defer: true, legacy: owner === "legacy",
+    });
+    window.sessionStorage.setItem(CHAT_CONVERSATION_ID_KEY, savedId);
+    assert.deepEqual(harness.state.messages, []);
+    assert.equal(await harness.state.sendMessage("premature"), false);
+    await identify(user);
+    assert.equal(harness.state.messages.length, restore ? 1 : 0);
+    let sent!: { conversationId: string; history: unknown[] };
+    t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+      sent = JSON.parse(String(init.body));
+      return Response.json({ content: "fresh reply" });
+    });
+    await act(async () => { assert.ok(await harness.state.sendMessage("new question")); });
+    assert.equal(sent.conversationId === savedId, restore);
+    assert.equal(sent.history.length, restore ? 1 : 0);
+    const stored = JSON.parse(sessionStorage.getItem(CHAT_STORAGE_KEY)!);
+    assert.equal(stored.owner, user ? "user:" + user : "anonymous");
+    assert.equal(stored.conversationId, sent.conversationId);
+  });
+}
+
+test("a cached auth callback alone cannot prove ownership", async (t) => {
+  const harness = await setupUseChatHarness(t, false, { sessionMessages: privateMessages, defer: true });
+  await identify("a", "b");
+  assert.deepEqual(harness.state.messages, []);
+  assert.equal(await harness.state.sendMessage("unverified"), false);
+});
+
+for (const transition of ["account", "sign out", "sign in", "cross tab", "local reset"]) {
+  test("rejects late replies and stale callbacks during " + transition, async (t) => {
+    const harness = await setupUseChatHarness(t, false, { defer: true });
+    await identify(transition === "sign in" ? null : "a");
+    let finish!: (response: Response) => void;
+    let signal!: AbortSignal;
+    t.mock.method(globalThis, "fetch", (_url: string, init: RequestInit) => {
+      signal = init.signal!;
+      return new Promise<Response>((resolve) => { finish = resolve; });
+    });
+    let pending!: Promise<boolean>;
+    await act(async () => { pending = harness.state.sendMessage("private question"); });
+    const stale = harness.state;
+    if (transition === "cross tab" || transition === "local reset") {
+      await act(async () => {
+        if (transition === "local reset") resetChatSession();
+        else window.dispatchEvent(new window.StorageEvent("storage", {
+          key: "vsu-smartmap-chat-reset-signal", newValue: "reset", storageArea: localStorage,
+        }));
+      });
+      await identify("b");
+    } else await identify(transition === "sign out" ? null : "b");
+    assert.equal(signal.aborted, true);
+    await act(async () => {
+      finish(Response.json({ content: "late private reply" }));
+      assert.equal(await pending, false);
+      assert.equal(await stale.retryLastMessage(), false);
+      assert.equal(await stale.sendMessage("old handler"), false);
+    });
+    assert.deepEqual(harness.state.messages, []);
+    assert.doesNotMatch(sessionStorage.getItem(CHAT_STORAGE_KEY) ?? "", /private/);
+  });
+}

@@ -35,6 +35,15 @@ mock.module("react", {
   },
 });
 
+mock.module("@/lib/chat/owner", {
+  namedExports: {
+    watchChatOwner(callback: (owner: string) => void) {
+      callback("anonymous");
+      return () => {};
+    },
+  },
+});
+
 const hookModule = import("../../hooks/use-chat.ts");
 
 function render(invokeHook: Awaited<typeof hookModule>["useChat"], options?: { streaming?: boolean }) {
@@ -48,6 +57,7 @@ function render(invokeHook: Awaited<typeof hookModule>["useChat"], options?: { s
     const cleanup = effect();
     cleanups[index] = typeof cleanup === "function" ? cleanup : undefined;
   });
+  if (effects.length) return render(invokeHook, options);
   return hook;
 }
 
@@ -159,7 +169,7 @@ function setup(t: TestContext, responses: SyntheticResponse[]) {
       },
     }, { highWaterMark: 0 }), { headers: { "Content-Type": "text/event-stream" } });
   });
-  const storedAssistant = () => (JSON.parse(saved.get("vsu-smartmap-chat") ?? "[]") as ChatMessage[])
+  const storedAssistant = () => ((JSON.parse(saved.get("vsu-smartmap-chat") ?? "{}").messages ?? []) as ChatMessage[])
     .filter((message) => message.role === "assistant");
   return { requests, signals, saved, storedAssistant };
 }
@@ -282,17 +292,18 @@ test("non-streaming JSON response parses both followUp and followUps", async (t)
   assert.deepEqual(assistants[0].followUps, ["Directions to Main Library?", "Library hours?"]);
 });
 
-test("clearMessages rotates CHAT_CONVERSATION_ID_KEY for subsequent requests", async (t) => {
-  const { useChat, CHAT_CONVERSATION_ID_KEY } = await hookModule;
+test("clearMessages rotates the stored conversation ID for subsequent requests", async (t) => {
+  const { useChat } = await hookModule;
   const { requests, saved } = setup(t, [[final], [final]]);
 
   assert.equal(await render(useChat).sendMessage("First question"), true);
-  const firstConversationId = saved.get(CHAT_CONVERSATION_ID_KEY);
+  render(useChat);
+  const firstConversationId = JSON.parse(saved.get("vsu-smartmap-chat")!).conversationId;
   assert.ok(firstConversationId);
   assert.equal(requests[0].conversationId, firstConversationId);
 
   render(useChat).clearMessages();
-  const rotatedConversationId = saved.get(CHAT_CONVERSATION_ID_KEY);
+  const rotatedConversationId = JSON.parse(saved.get("vsu-smartmap-chat")!).conversationId;
   assert.ok(rotatedConversationId);
   assert.notEqual(rotatedConversationId, firstConversationId);
 

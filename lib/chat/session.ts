@@ -48,3 +48,15 @@ export function resetChatSession() {
     // Ignore storage failures in restricted browser contexts.
   }
 }
+
+/** Never assign a new owner to a previous session, even if removal is blocked. */
+export function discardForeignChat(owner: string) {
+  try {
+    const storage = window.sessionStorage;
+    storage.removeItem(CHAT_CONVERSATION_ID_KEY);
+    const raw = storage.getItem(CHAT_STORAGE_KEY);
+    if (raw && JSON.parse(raw)?.owner !== owner) clearChatSessionStorage();
+  } catch {
+    clearChatSessionStorage();
+  }
+}
