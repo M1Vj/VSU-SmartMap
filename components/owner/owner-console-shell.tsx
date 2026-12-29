@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { Building2, LayoutDashboard, LogOut, Plus } from "lucide-react";
@@ -24,11 +24,22 @@ export function OwnerConsoleShell({
   const pathname = usePathname();
   const router = useRouter();
   const [signingOut, setSigningOut] = useState(false);
+  const resolvedAccountRef = useRef<string | null | undefined>(undefined);
 
   const isLoginRoute = pathname === "/owner/login";
 
   useEffect(() => {
-    if (!isLoginRoute && userEmail) resetChatSession();
+    if (isLoginRoute || !userEmail) {
+      if (resolvedAccountRef.current !== undefined && resolvedAccountRef.current !== null) {
+        resetChatSession();
+      }
+      resolvedAccountRef.current = null;
+      return;
+    }
+    if (resolvedAccountRef.current !== undefined && resolvedAccountRef.current !== userEmail) {
+      resetChatSession();
+    }
+    resolvedAccountRef.current = userEmail;
   }, [isLoginRoute, userEmail]);
 
   async function handleSignOut() {

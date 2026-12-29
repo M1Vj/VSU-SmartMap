@@ -1,26 +1,50 @@
 'use client';
 
-import { useEffect } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import { createClient } from '@/lib/supabase/client';
 import { Button } from '@/components/ui/button';
 import { Menu, LogOut } from 'lucide-react';
 import { HelpGuideButton } from '@/components/help/help-guide-dialog';
 import { resetChatSession } from '@/lib/chat/session';
+import type { AuthChangeEvent, Session } from '@supabase/supabase-js';
 
 interface AdminHeaderProps {
   onMenuClick: () => void;
 }
 
 export function AdminHeader({ onMenuClick }: AdminHeaderProps) {
-  const supabase = createClient();
+  const supabase = useMemo(() => createClient(), []);
   const router = useRouter();
+  const resolvedUserId = useRef<string | null | undefined>(undefined);
 
   useEffect(() => {
-    // The login action redirects on success, so clear a prior public chat only
-    // after the authenticated admin shell has mounted.
-    resetChatSession();
-  }, []);
+    let active = true;
+    const resolve = async (session?: Session | null) => {
+      const id = session?.user?.id ?? (await supabase.auth.getUser()).data.user?.id ?? null;
+      if (!active) return;
+      if (resolvedUserId.current !== undefined && resolvedUserId.current !== id) {
+        resetChatSession();
+      }
+      resolvedUserId.current = id;
+    };
+    void resolve();
+    const { data } = supabase.auth.onAuthStateChange((event: AuthChangeEvent, session: Session | null) => {
+      if (event === 'INITIAL_SESSION' && !session) return;
+      if (event === 'SIGNED_OUT' && !session) {
+        if (resolvedUserId.current !== undefined && resolvedUserId.current !== null) {
+          resetChatSession();
+        }
+        resolvedUserId.current = null;
+        return;
+      }
+      void resolve(session);
+    });
+    return () => {
+      active = false;
+      data.subscription.unsubscribe();
+    };
+  }, [supabase]);
 
   const handleLogout = async () => {
     resetChatSession();

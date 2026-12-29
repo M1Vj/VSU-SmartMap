@@ -9,6 +9,7 @@ export type ChatOwnerWatch = (() => void) & { retryVerification: () => void };
 const listeners = new Set<Listener>();
 const statusListeners = new Set<StatusListener>();
 let verified: ChatOwner | null = null;
+let lastConfirmedOwner: ChatOwner | null = null;
 let currentStatus: ChatVerificationStatus = "pending";
 let stop: (() => void) | undefined;
 
@@ -30,6 +31,7 @@ export function watchChatOwner(listener: Listener, onStatus?: StatusListener): C
         stop?.();
         stop = undefined;
         verified = null;
+        lastConfirmedOwner = null;
         currentStatus = "pending";
       }
     };
@@ -66,17 +68,32 @@ function startWatching() {
       if (!active || subscription !== currentSubscription) return;
       const version = ++generation;
       const id = session?.user?.id;
-      const next = session === null && (event === "INITIAL_SESSION" || event === "SIGNED_OUT")
-        ? "anonymous" : typeof id === "string" && id.trim() ? `user:${id}` as const : null;
-      if (verified && next !== verified) {
+      // Supabase may report INITIAL_SESSION with a null session after a
+      // retryable refresh failure. That is an unknown identity, not proof of
+      // sign-out, so keep the cached owner and fail closed until verification
+      // succeeds. Only an explicit SIGNED_OUT event may become anonymous.
+      const next = event === "SIGNED_OUT" && session === null
+        ? "anonymous"
+        : event === "INITIAL_SESSION" && session === null && lastConfirmedOwner === null
+          ? "anonymous"
+        : typeof id === "string" && id.trim()
+          ? `user:${id}` as const
+          : null;
+      const isConfirmedSignOut = event === "SIGNED_OUT" && session === null;
+      if (verified && (isConfirmedSignOut || (next && next !== verified))) {
         publish(null);
-        clearChatSessionStorage();
+        if (isConfirmedSignOut || next) clearChatSessionStorage();
+      } else if (verified && !next) {
+        // Remove the owner from in-memory access while retaining the encrypted
+        // session record for a later successful retry.
+        publish(null);
       }
       if (!next) {
         publishStatus("failed");
         return;
       }
       if (next === "anonymous") {
+        lastConfirmedOwner = next;
         publish(next);
         publishStatus("ready");
         return;
@@ -91,6 +108,7 @@ function startWatching() {
         try {
           const { data, error } = await client.auth.getUser();
           if (active && version === generation && !error && data.user?.id === id) {
+            lastConfirmedOwner = next;
             publish(next);
             publishStatus("ready");
           } else if (active && version === generation) {

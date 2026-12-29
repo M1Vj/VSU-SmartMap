@@ -23,6 +23,13 @@ const GENERIC_AUTH_ERROR = "Google sign-in is unavailable. Please try again.";
 
 export type { ScheduleAccountState } from "@/lib/schedule/sync/account-state";
 
+export function shouldResetChatForScheduleAccount(
+  previousUserId: string | null | undefined,
+  nextUserId: string | null,
+): boolean {
+  return previousUserId !== undefined && previousUserId !== nextUserId;
+}
+
 export function useScheduleAccount(enabled: boolean) {
   const [account, setAccount] = useState<ScheduleAccountState>(
     enabled ? { kind: "loading" } : { kind: "guest" },
@@ -31,7 +38,7 @@ export function useScheduleAccount(enabled: boolean) {
   const [authError, setAuthError] = useState("");
   const authErrorKind = useRef<"none" | "oauth" | "auth" | "unavailable" | "signout">("none");
   const authGeneration = useRef(0);
-  const resolvedUserId = useRef<string | null>(null);
+  const resolvedUserId = useRef<string | null | undefined>(undefined);
   const consentGeneration = useRef(createScheduleAccountGeneration());
   const consentToken = useRef(0);
 
@@ -91,7 +98,7 @@ export function useScheduleAccount(enabled: boolean) {
       );
       if (!alive || current !== authGeneration.current) return;
       const nextUserId = next.kind === "authenticated" ? next.userId : null;
-      if (resolvedUserId.current !== nextUserId) {
+      if (shouldResetChatForScheduleAccount(resolvedUserId.current, nextUserId)) {
         resetChatSession();
       }
       resolvedUserId.current = nextUserId;

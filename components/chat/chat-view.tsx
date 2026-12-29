@@ -66,6 +66,8 @@ export function ChatView() {
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const isNearBottomRef = useRef(true);
   const endRef = useRef<HTMLDivElement>(null);
+  const verificationRetryRef = useRef<HTMLButtonElement>(null);
+  const retryHeldFocusRef = useRef(false);
 
   const hasMessages = messages.length > 0;
 
@@ -152,6 +154,18 @@ export function ChatView() {
     setShowDisclaimer(false);
   };
 
+  const handleVerificationRetry = () => {
+    retryHeldFocusRef.current = verificationRetryRef.current === document.activeElement;
+    retryVerification();
+  };
+
+  useEffect(() => {
+    if (verificationStatus !== "ready" || !retryHeldFocusRef.current) return;
+    retryHeldFocusRef.current = false;
+    if (verificationRetryRef.current !== document.activeElement) return;
+    document.getElementById("chat-message")?.focus();
+  }, [verificationStatus]);
+
   const isSubmitBlocked =
     !isReady || !isLimitInitialized || isLoading || isLimitReached || isAppOffline;
 
@@ -202,18 +216,35 @@ export function ChatView() {
         </div>
       )}
 
-      {verificationStatus === "failed" && (
-        <div
-          role="status"
-          aria-live="polite"
-          className="flex max-w-full items-center justify-between gap-3 border-b bg-muted/60 px-4 py-3 text-sm text-muted-foreground"
+      <div
+        role="status"
+        aria-live="polite"
+        aria-busy={verificationStatus === "pending"}
+        className={verificationStatus === "ready"
+          ? "sr-only"
+          : "flex max-w-full items-center justify-between gap-3 border-b bg-muted/60 px-4 py-3 text-sm text-muted-foreground"}
+      >
+        <span>
+          {verificationStatus === "pending"
+            ? "Verifying your account…"
+            : verificationStatus === "failed"
+              ? "Account verification failed. Retry to enable chat."
+              : "Account verified."}
+        </span>
+        <Button
+          ref={verificationRetryRef}
+          type="button"
+          size="sm"
+          variant="secondary"
+          disabled={verificationStatus === "pending"}
+          tabIndex={verificationStatus === "ready" ? -1 : undefined}
+          aria-hidden={verificationStatus === "ready" ? true : undefined}
+          aria-busy={verificationStatus === "pending"}
+          onClick={handleVerificationRetry}
         >
-          <span>Account verification failed. Retry to enable chat.</span>
-          <Button type="button" size="sm" variant="secondary" onClick={retryVerification}>
-            Retry
-          </Button>
-        </div>
-      )}
+          {verificationStatus === "pending" ? "Verifying…" : "Retry"}
+        </Button>
+      </div>
 
       <div ref={scrollContainerRef} className="relative min-h-0 flex-1 overflow-hidden">
         <ScrollArea className="h-full overflow-hidden">

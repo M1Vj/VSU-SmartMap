@@ -216,6 +216,28 @@ test("verification failure stays fail-closed until retry succeeds", async (t) =>
   assert.equal(await harness.state.sendMessage("works"), true);
 });
 
+test("ambiguous null INITIAL_SESSION fails closed without deleting saved chat, while SIGNED_OUT clears it", async (t) => {
+  const harness = await setupUseChatHarness(t, false);
+  window.sessionStorage.setItem(CHAT_STORAGE_KEY, JSON.stringify({
+    owner: "user:a",
+    conversationId: savedId,
+    messages: privateMessages,
+  }));
+  const saved = window.sessionStorage.getItem(CHAT_STORAGE_KEY);
+  assert.ok(saved);
+
+  await act(async () => {
+    authCallback("INITIAL_SESSION", null);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  });
+  assert.equal(harness.state.verificationStatus, "failed");
+  assert.equal(harness.state.isReady, false);
+  assert.equal(window.sessionStorage.getItem(CHAT_STORAGE_KEY), saved);
+
+  authCallback("SIGNED_OUT", null);
+  assert.equal(window.sessionStorage.getItem(CHAT_STORAGE_KEY), null);
+});
+
 test("useChat ignores legacy origin-wide chat history", async (t) => {
   const harness = await setupUseChatHarness(t, true, {
     legacyMessages: [
