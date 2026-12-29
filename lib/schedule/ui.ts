@@ -188,6 +188,11 @@ export interface MeetingGridBlock {
   columnCount: number;
 }
 
+// Keep lane allocation and rendered geometry in lockstep. The grid component
+// uses these values when clamping very short meetings for legibility.
+export const WEEK_GRID_HEIGHT_PX = 1200;
+export const WEEK_GRID_MIN_BLOCK_HEIGHT_PX = 44;
+
 export const MAX_WEEK_GRID_OCCURRENCES = 224;
 const ISO_WEEKDAYS: IsoWeekday[] = [1, 2, 3, 4, 5, 6, 7];
 
@@ -621,6 +626,11 @@ export function assignMeetingColumns(
   courses: readonly ScheduleCourse[],
   day: IsoWeekday,
 ): MeetingGridBlock[] {
+  const visualMinutes = (meeting: ScheduleMeeting) => {
+    const minimumMinutes =
+      (WEEK_GRID_MIN_BLOCK_HEIGHT_PX / WEEK_GRID_HEIGHT_PX) * 1440;
+    return Math.min(1440, Math.max(meeting.endMinute, meeting.startMinute + minimumMinutes));
+  };
   const entries = courses
     .flatMap((course) =>
       course.meetings
@@ -647,19 +657,20 @@ export function assignMeetingColumns(
   };
 
   for (const entry of entries) {
+    const entryVisualEnd = visualMinutes(entry.meeting);
     if (entry.meeting.startMinute >= groupEnd) {
       flush();
       groupEnd = -1;
     }
     const used = new Set(
       group
-        .filter((item) => item.meeting.endMinute > entry.meeting.startMinute)
+        .filter((item) => visualMinutes(item.meeting) > entry.meeting.startMinute)
         .map((item) => item.column),
     );
     let column = 0;
     while (used.has(column)) column += 1;
     group.push({ ...entry, column });
-    groupEnd = Math.max(groupEnd, entry.meeting.endMinute);
+    groupEnd = Math.max(groupEnd, entryVisualEnd);
   }
   flush();
   return result;

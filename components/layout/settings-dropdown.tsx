@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import dynamic from "next/dynamic";
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { useSearchParams } from "next/navigation";
 import { useTheme } from "next-themes";
 import { usePinLaunch } from "@/components/map/play-from-pin";
@@ -99,6 +99,7 @@ export function SettingsDropdown() {
   const [bugDialogOpen, setBugDialogOpen] = useState(false);
   const [routeDialogOpen, setRouteDialogOpen] = useState(false);
   const [helpDialogOpen, setHelpDialogOpen] = useState(false);
+  const settingsTriggerRef = useRef<HTMLButtonElement>(null);
   const searchParams = useSearchParams();
 
   useEffect(() => {
@@ -118,6 +119,13 @@ export function SettingsDropdown() {
     setDefaultTransportMode(val as TransportMode);
   };
 
+  const closeBugDialog = (open: boolean) => {
+    setBugDialogOpen(open);
+    if (!open) {
+      window.requestAnimationFrame(() => settingsTriggerRef.current?.focus());
+    }
+  };
+
   if (!mounted) {
     return (
       <Button variant="ghost" size="icon" className="w-9 h-9" disabled>
@@ -131,7 +139,7 @@ export function SettingsDropdown() {
     <>
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
-          <Button variant="ghost" size="icon" className="w-9 h-9" aria-label="Settings">
+          <Button ref={settingsTriggerRef} variant="ghost" size="icon" className="w-9 h-9" aria-label="Settings" data-settings-layout={isCompactSettings ? "compact" : "desktop"}>
             <Settings className="h-[1.2rem] w-[1.2rem] transition-transform duration-500" />
             <span className="sr-only">Settings</span>
           </Button>
@@ -319,7 +327,7 @@ export function SettingsDropdown() {
         <ReportRouteDialog open onOpenChange={setRouteDialogOpen} />
       )}
       {bugDialogOpen && (
-        <ReportBugDialog open onOpenChange={setBugDialogOpen} />
+        <ReportBugDialog open onOpenChange={closeBugDialog} />
       )}
       {helpDialogOpen && (
         <HelpGuideDialog open onOpenChange={setHelpDialogOpen} />

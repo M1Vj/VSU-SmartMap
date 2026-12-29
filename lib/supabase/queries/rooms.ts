@@ -163,6 +163,9 @@ export async function searchRooms(params: {
   client?: MaybeClient;
 }): Promise<BaseResult<RoomRow[] | RoomRowWithFacility[]>> {
   const client = await resolveClient(params.client);
+  if (!client || typeof (client as unknown as { from?: unknown }).from !== "function") {
+    return { data: null, error: toPostgrestError("Room search is unavailable") };
+  }
   const query = client
     .from("rooms")
     .select(params.includeFacility ? selectWithFacility() : selectBase())

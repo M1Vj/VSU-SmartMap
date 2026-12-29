@@ -101,6 +101,9 @@ export async function getFacilitiesForChat(
   client?: MaybeClient
 ): Promise<BaseResult<FacilityChatContext[]>> {
   const resolved = await resolveClient(client);
+  if (!resolved || typeof (resolved as unknown as { from?: unknown }).from !== "function") {
+    return { data: null, error: normalizeError({ name: "PostgrestError", message: "Facility data is not configured", details: "", hint: "", code: "PGRST_NOT_CONFIGURED" }) };
+  }
   const { data, error } = await resolved
     .from("facilities")
     .select("id, name, code, category, description, rooms:rooms(room_code, name)")
@@ -140,6 +143,9 @@ export async function getFacilities(params?: {
   client?: MaybeClient;
 }): Promise<BaseResult<Facility[]>> {
   const client = await resolveClient(params?.client);
+  if (!client || typeof (client as unknown as { from?: unknown }).from !== "function") {
+    return { data: null, error: normalizeError({ name: "PostgrestError", message: "Facility data is not configured", details: "", hint: "", code: "PGRST_NOT_CONFIGURED" }) };
+  }
   const query = client.from("facilities").select(selectBase());
 
   if (params?.category) {
@@ -184,6 +190,9 @@ export async function getFacilitiesLite(params?: {
   client?: MaybeClient;
 }): Promise<BaseResult<FacilityLite[]>> {
   const client = await resolveClient(params?.client);
+  if (!client || typeof (client as unknown as { from?: unknown }).from !== "function") {
+    return { data: null, error: normalizeError({ name: "PostgrestError", message: "Facility data is not configured", details: "", hint: "", code: "PGRST_NOT_CONFIGURED" }) };
+  }
   const query = client.from("facilities").select(
     "id, code, name, slug, description, category, has_rooms, latitude, longitude, image_url"
   );

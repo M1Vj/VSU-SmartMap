@@ -30,6 +30,9 @@ export interface ScheduleIcsImportResult {
   totalEvents: number;
 }
 
+const ICS_CODE_PROPERTY = "X-VSU-SMARTMAP-CODE";
+const ICS_TITLE_PROPERTY = "X-VSU-SMARTMAP-TITLE";
+
 const DAY_CODES: Readonly<Record<IsoWeekday, string>> = {
   1: "MO",
   2: "TU",
@@ -223,6 +226,8 @@ export function exportScheduleIcs(
       `DTEND;TZID=Asia/Manila:${compactDate(meetingEndDate)}T${localTime(meeting.endMinute)}`,
       `RRULE:FREQ=WEEKLY;BYDAY=${meeting.days.map((day) => DAY_CODES[day]).join(",")};UNTIL=${until}`,
       `SUMMARY:${escapeText(`${course.code} - ${course.title}`)}`,
+      `${ICS_CODE_PROPERTY}:${escapeText(course.code)}`,
+      `${ICS_TITLE_PROPERTY}:${escapeText(course.title)}`,
       ...(description ? [`DESCRIPTION:${escapeText(description)}`] : []),
       `LOCATION:${escapeText(meeting.locationLabel?.trim() || "Campus facility")}`,
       "END:VEVENT",
@@ -424,6 +429,21 @@ function splitSummary(summary: string): { code: string; title: string } {
   };
 }
 
+function explicitIdentity(
+  code: string | undefined,
+  title: string | undefined,
+): { code: string; title: string } | undefined {
+  const normalizedCode = code?.trim() ?? "";
+  const normalizedTitle = title?.trim() ?? "";
+  if (
+    normalizedCode.length === 0 ||
+    normalizedTitle.length === 0 ||
+    normalizedCode.length > SCHEDULE_LIMITS.code ||
+    normalizedTitle.length > SCHEDULE_LIMITS.title
+  ) return undefined;
+  return { code: normalizedCode, title: normalizedTitle };
+}
+
 function parseDescription(description: string): {
   instructor?: string;
   notes?: string;
@@ -499,10 +519,16 @@ export function parseScheduleIcs(
   }
 
   interface RawEvent {
+    uid?: ParsedIcsProperty;
     summary?: ParsedIcsProperty;
+    code?: ParsedIcsProperty;
+    title?: ParsedIcsProperty;
     dtstart?: ParsedIcsProperty;
     dtend?: ParsedIcsProperty;
     rrule?: ParsedIcsProperty;
+    exdate?: ParsedIcsProperty;
+    rdate?: ParsedIcsProperty;
+    recurrenceId?: ParsedIcsProperty;
     location?: ParsedIcsProperty;
     description?: ParsedIcsProperty;
   }
@@ -541,10 +567,16 @@ export function parseScheduleIcs(
 
     const prop = parseIcsLine(rawLine);
     if (!prop) continue;
-    if (prop.name === "SUMMARY") currentEvent.summary = prop;
+    if (prop.name === "UID") currentEvent.uid = prop;
+    else if (prop.name === "SUMMARY") currentEvent.summary = prop;
+    else if (prop.name === ICS_CODE_PROPERTY) currentEvent.code = prop;
+    else if (prop.name === ICS_TITLE_PROPERTY) currentEvent.title = prop;
     else if (prop.name === "DTSTART") currentEvent.dtstart = prop;
     else if (prop.name === "DTEND") currentEvent.dtend = prop;
     else if (prop.name === "RRULE") currentEvent.rrule = prop;
+    else if (prop.name === "EXDATE") currentEvent.exdate = prop;
+    else if (prop.name === "RDATE") currentEvent.rdate = prop;
+    else if (prop.name === "RECURRENCE-ID") currentEvent.recurrenceId = prop;
     else if (prop.name === "LOCATION") currentEvent.location = prop;
     else if (prop.name === "DESCRIPTION") currentEvent.description = prop;
   }
@@ -582,6 +614,12 @@ export function parseScheduleIcs(
       warnings.push("Skipped an event without a summary title.");
       continue;
     }
+    if (event.exdate || event.rdate || event.recurrenceId) {
+      skippedCount += 1;
+      const kind = event.recurrenceId ? "a dated recurrence override" : "date-specific recurrence exceptions";
+      warnings.push(`Skipped "${rawSummary}" because ${kind} cannot be represented in a weekly schedule.`);
+      continue;
+    }
     if (!event.dtstart || !event.dtend) {
       skippedCount += 1;
       warnings.push(`Skipped "${rawSummary}" because start or end time is missing.`);
@@ -602,6 +640,20 @@ export function parseScheduleIcs(
 
     const startVal = parsedStart.value;
     const endVal = parsedEnd.value;
+    const startTz = startVal.tzid?.trim();
+    const endTz = endVal.tzid?.trim();
+    const supportedManila = (value: string | undefined) =>
+      !value || value === "Asia/Manila";
+    if (!supportedManila(startTz) || !supportedManila(endTz)) {
+      skippedCount += 1;
+      warnings.push(`Skipped "${rawSummary}" because its time zone is unsupported. Use UTC, Asia/Manila, or floating Manila time.`);
+      continue;
+    }
+    if (startVal.isUtc !== endVal.isUtc) {
+      skippedCount += 1;
+      warnings.push(`Skipped "${rawSummary}" because its start and end use mixed UTC and local time frames.`);
+      continue;
+    }
     let startMinute: number;
     let endMinute: number;
     let fallbackWeekday: IsoWeekday;
@@ -634,7 +686,11 @@ export function parseScheduleIcs(
 
     const rruleDays = event.rrule ? parseRruleDays(event.rrule.value) : [];
     const days = rruleDays.length > 0 ? rruleDays : [fallbackWeekday];
-    const { code, title } = splitSummary(rawSummary);
+    const identity = explicitIdentity(
+      event.code ? unescapeIcsText(event.code.value) : undefined,
+      event.title ? unescapeIcsText(event.title.value) : undefined,
+    );
+    const { code, title } = identity ?? splitSummary(rawSummary);
     const { instructor, notes } = event.description
       ? parseDescription(unescapeIcsText(event.description.value))
       : {};
