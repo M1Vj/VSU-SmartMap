@@ -85,7 +85,7 @@ export function ScheduleTransferDialog({
       onRestoreReady(parseScheduleBackup(contents), "json");
     } catch (cause) {
       if (readVersion.current !== version) return;
-        setError({ source: "json", message: cause instanceof Error ? cause.message : "Unable to read this backup." });
+      setError({ source: "json", message: cause instanceof Error ? cause.message : "Unable to read this backup." });
     }
   };
 
@@ -109,7 +109,7 @@ export function ScheduleTransferDialog({
       setIcsImportPreview(parsed);
     } catch (cause) {
       if (readVersion.current !== version) return;
-        setError({ source: "ics", message: cause instanceof Error ? cause.message : "Unable to read this calendar file." });
+      setError({ source: "ics", message: cause instanceof Error ? cause.message : "Unable to read this calendar file." });
     }
   };
 
@@ -234,6 +234,7 @@ export function ScheduleTransferDialog({
                 <Input
                   type="file"
                   accept="text/calendar,.ics"
+                  aria-describedby="schedule-ics-error"
                   className="sr-only"
                   onChange={(event) => {
                     void selectIcsFile(event.target.files?.[0]);
@@ -266,6 +267,9 @@ export function ScheduleTransferDialog({
                     Ready to import {icsImportPreview.courses.length}{" "}
                     {icsImportPreview.courses.length === 1 ? "course" : "courses"} from ICS
                   </p>
+                  {icsImportPreview.warnings.slice(0, 3).map((warning, index) => (
+                    <p key={index} className="break-words text-sm">{warning}</p>
+                  ))}
                   {icsImportPreview.skippedCount > 0 ? (
                     <p className="mt-1 text-xs text-amber-700 dark:text-amber-400">
                       Skipped {icsImportPreview.skippedCount}{" "}
