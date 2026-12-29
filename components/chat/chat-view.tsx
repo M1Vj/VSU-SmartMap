@@ -47,6 +47,8 @@ export function ChatView() {
   const {
     messages,
     isReady,
+    verificationStatus,
+    retryVerification,
     isLoading,
     sendMessage,
     stopGeneration,
@@ -197,6 +199,19 @@ export function ChatView() {
             Chat is unavailable offline. You can still read saved conversations, but new
             AI responses require reconnecting to the app.
           </span>
+        </div>
+      )}
+
+      {verificationStatus === "failed" && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="flex max-w-full items-center justify-between gap-3 border-b bg-muted/60 px-4 py-3 text-sm text-muted-foreground"
+        >
+          <span>Account verification failed. Retry to enable chat.</span>
+          <Button type="button" size="sm" variant="secondary" onClick={retryVerification}>
+            Retry
+          </Button>
         </div>
       )}
 

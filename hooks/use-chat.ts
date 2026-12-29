@@ -11,7 +11,7 @@ import type {
   EventMatch,
 } from "@/lib/types";
 import { CHAT_STORAGE_KEY, clearChatSessionStorage } from "@/lib/chat/session";
-import { watchChatOwner, type ChatOwner } from "@/lib/chat/owner";
+import { watchChatOwner, type ChatOwner, type ChatOwnerWatch, type ChatVerificationStatus } from "@/lib/chat/owner";
 
 type TrackedChatMessage = ChatMessage & {
   isStreaming?: boolean;
@@ -159,6 +159,8 @@ export function useChat({ streaming = true }: UseChatOptions = {}) {
   const abortControllerRef = useRef<AbortController | null>(null);
   const conversationRef = useRef<Conversation | null>(null);
   const requestIdRef = useRef(0);
+  const verificationHandleRef = useRef<ChatOwnerWatch | null>(null);
+  const [verificationStatus, setVerificationStatus] = useState<ChatVerificationStatus>("pending");
 
   useEffect(() => {
     const invalidate = () => {
@@ -178,8 +180,10 @@ export function useChat({ streaming = true }: UseChatOptions = {}) {
         isLoading: false,
         error: null,
       });
-    });
+    }, setVerificationStatus);
+    verificationHandleRef.current = unsubscribe;
     return () => {
+      verificationHandleRef.current = null;
       unsubscribe();
       invalidate();
     };
@@ -618,8 +622,14 @@ export function useChat({ streaming = true }: UseChatOptions = {}) {
     );
   }, [state.messages, state.conversation, executeRequest]);
 
+  const retryVerification = useCallback(() => {
+    verificationHandleRef.current?.retryVerification();
+  }, []);
+
   return {
     isReady: Boolean(state.conversation),
+    verificationStatus,
+    retryVerification,
     messages: state.messages,
     isLoading: state.isLoading,
     error: state.error,

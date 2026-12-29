@@ -8,6 +8,7 @@ import { CHAT_CONVERSATION_ID_KEY, CHAT_STORAGE_KEY, resetChatSession } from "@/
 type AuthCallback = (event: string, session: { user: { id: string } } | null) => void;
 let authCallback: AuthCallback;
 let verifiedId: string | null;
+let authFailure = false;
 mock.module("@/lib/supabase/browser-client", {
   namedExports: {
     getSupabaseBrowserClient: () => ({ auth: {
@@ -16,6 +17,7 @@ mock.module("@/lib/supabase/browser-client", {
         return { data: { subscription: { unsubscribe() {} } } };
       },
       async getUser() {
+        if (authFailure) throw new Error("verification unavailable");
         return { data: { user: verifiedId ? { id: verifiedId } : null }, error: null };
       },
     } }),
@@ -189,6 +191,30 @@ async function setupUseChatHarness(
     },
   };
 }
+
+test("verification failure stays fail-closed until retry succeeds", async (t) => {
+  t.after(() => { authFailure = false; verifiedId = null; });
+  authFailure = true;
+  const harness = await setupUseChatHarness(t, false, { defer: true });
+  await act(async () => {
+    await identify("a");
+  });
+
+  assert.equal(harness.state.verificationStatus, "failed");
+  assert.equal(harness.state.isReady, false);
+  assert.equal(await harness.state.sendMessage("blocked"), false);
+
+  authFailure = false;
+  await act(async () => {
+    harness.state.retryVerification();
+    await identify("a");
+  });
+
+  assert.equal(harness.state.verificationStatus, "ready");
+  assert.equal(harness.state.isReady, true);
+  t.mock.method(globalThis, "fetch", async () => new Response(JSON.stringify({ content: "ok" }), { status: 200, headers: { "Content-Type": "application/json" } }));
+  assert.equal(await harness.state.sendMessage("works"), true);
+});
 
 test("useChat ignores legacy origin-wide chat history", async (t) => {
   const harness = await setupUseChatHarness(t, true, {

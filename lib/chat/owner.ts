@@ -3,31 +3,54 @@ import { CHAT_RESET_EVENT, CHAT_RESET_SIGNAL_KEY, clearChatSessionStorage } from
 
 export type ChatOwner = "anonymous" | `user:${string}`;
 type Listener = (owner: ChatOwner | null) => void;
+export type ChatVerificationStatus = "pending" | "ready" | "failed";
+type StatusListener = (status: ChatVerificationStatus) => void;
+export type ChatOwnerWatch = (() => void) & { retryVerification: () => void };
 const listeners = new Set<Listener>();
+const statusListeners = new Set<StatusListener>();
 let verified: ChatOwner | null = null;
+let currentStatus: ChatVerificationStatus = "pending";
 let stop: (() => void) | undefined;
 
 // The shell and the chat view share one verification. A gap with no subscribers
 // invalidates the result, so a later mount cannot inherit an old auth baseline.
-export function watchChatOwner(listener: Listener) {
+export function watchChatOwner(listener: Listener, onStatus?: StatusListener): ChatOwnerWatch {
   listeners.add(listener);
+  if (onStatus) statusListeners.add(onStatus);
   if (listeners.size === 1) stop = startWatching();
-  else if (verified) listener(verified);
-  return () => {
-    listeners.delete(listener);
-    if (!listeners.size) {
-      stop?.();
-      stop = undefined;
-      verified = null;
-    }
+  else {
+    if (verified) listener(verified);
+    onStatus?.(currentStatus);
+  }
+  const unsubscribe = (() => {
+    return () => {
+      listeners.delete(listener);
+      if (onStatus) statusListeners.delete(onStatus);
+      if (!listeners.size) {
+        stop?.();
+        stop = undefined;
+        verified = null;
+        currentStatus = "pending";
+      }
+    };
+  })() as ChatOwnerWatch;
+  unsubscribe.retryVerification = () => {
+    if (listeners.size) startRetry?.();
   };
+  return unsubscribe;
 }
+
+let startRetry: (() => void) | undefined;
 
 function startWatching() {
   let generation = 0;
   let active = true;
   let subscription = 0;
   let unsubscribe: (() => void) | undefined;
+  const publishStatus = (status: ChatVerificationStatus) => {
+    currentStatus = status;
+    for (const listener of statusListeners) listener(status);
+  };
   const publish = (owner: ChatOwner | null) => {
     if (verified === owner) return;
     verified = owner;
@@ -37,7 +60,8 @@ function startWatching() {
   function subscribe() {
     const currentSubscription = ++subscription;
     const client = getSupabaseBrowserClient();
-    if (!client.auth?.onAuthStateChange) return;
+    publishStatus("pending");
+    if (!client.auth?.onAuthStateChange) { publishStatus("failed"); return; }
     const { data } = client.auth.onAuthStateChange((event: string, session: { user?: { id?: string } } | null) => {
       if (!active || subscription !== currentSubscription) return;
       const version = ++generation;
@@ -48,9 +72,17 @@ function startWatching() {
         publish(null);
         clearChatSessionStorage();
       }
-      if (!next || next === verified) return;
+      if (!next) {
+        publishStatus("failed");
+        return;
+      }
       if (next === "anonymous") {
         publish(next);
+        publishStatus("ready");
+        return;
+      }
+      if (next === verified) {
+        publishStatus("ready");
         return;
       }
       // Leave the auth callback before making another Supabase auth call.
@@ -58,8 +90,14 @@ function startWatching() {
         if (!active || version !== generation) return;
         try {
           const { data, error } = await client.auth.getUser();
-          if (active && version === generation && !error && data.user?.id === id) publish(next);
+          if (active && version === generation && !error && data.user?.id === id) {
+            publish(next);
+            publishStatus("ready");
+          } else if (active && version === generation) {
+            publishStatus("failed");
+          }
         } catch {
+          if (active && version === generation) publishStatus("failed");
           // Identity remains unknown. Never restore a cached account on error.
         }
       }, 0);
@@ -74,26 +112,28 @@ function startWatching() {
     unsubscribe?.();
     // Subscribe again for a fresh INITIAL_SESSION, including after a reset
     // from a different tab that did not cause a local sign-in event.
-    try { subscribe(); } catch { /* stay unverified */ }
+    try { subscribe(); } catch { publishStatus("failed"); /* stay unverified */ }
   }
   function storage(event: StorageEvent) {
     if (event.key === CHAT_RESET_SIGNAL_KEY && event.newValue) reset();
   }
   const retry = () => {
-    if (verified) return;
+    if (verified) { publishStatus("ready"); return; }
     generation++;
     unsubscribe?.();
-    try { subscribe(); } catch { /* stay unverified */ }
+    try { subscribe(); } catch { publishStatus("failed"); /* stay unverified */ }
   };
+  startRetry = retry;
   window.addEventListener("online", retry);
   window.addEventListener("focus", retry);
   window.addEventListener(CHAT_RESET_EVENT, reset);
   window.addEventListener("storage", storage);
-  try { subscribe(); } catch { /* stay unverified */ }
+  try { subscribe(); } catch { publishStatus("failed"); /* stay unverified */ }
   return () => {
     active = false;
     generation++;
     unsubscribe?.();
+    if (startRetry === retry) startRetry = undefined;
     window.removeEventListener("online", retry);
     window.removeEventListener("focus", retry);
     window.removeEventListener(CHAT_RESET_EVENT, reset);
