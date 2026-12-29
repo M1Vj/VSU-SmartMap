@@ -430,6 +430,48 @@ test("rejects non-weekly and alternating-week recurrence instead of flattening c
   assert.deepEqual(weekly.courses[0]?.meetings[0]?.days, [1]);
 });
 
+test("handles weekly RRULE UNTIL without silently discarding its cutoff", () => {
+  const make = (until: string) => [
+    "BEGIN:VCALENDAR", "BEGIN:VEVENT", "SUMMARY:CS - Weekly",
+    "DTSTART;TZID=Asia/Manila:20260105T090000",
+    "DTEND;TZID=Asia/Manila:20260105T100000",
+    `RRULE:FREQ=WEEKLY;BYDAY=MO;UNTIL=${until}`,
+    "END:VEVENT", "END:VCALENDAR",
+  ].join("\r\n");
+
+  const valid = parseScheduleIcs(make("20260228"));
+  assert.equal(valid.courses.length, 1);
+  assert.equal(valid.skippedCount, 0);
+  assert.match(valid.warnings[0] ?? "", /UNTIL=20260228/);
+  assert.match(valid.warnings[0] ?? "", /will not be retained/);
+
+  for (const until of ["20251231", "20260104", "20260230", "not-a-date", "20260201T250000Z"]) {
+    const parsed = parseScheduleIcs(make(until));
+    assert.equal(parsed.courses.length, 0, until);
+    assert.equal(parsed.skippedCount, 1, until);
+    assert.match(parsed.warnings[0] ?? "", /UNTIL/);
+  }
+
+  const utc = parseScheduleIcs([
+    "BEGIN:VCALENDAR", "BEGIN:VEVENT", "SUMMARY:CS - UTC Weekly",
+    "DTSTART:20260105T010000Z", "DTEND:20260105T020000Z",
+    "RRULE:FREQ=WEEKLY;BYDAY=MO;UNTIL=20260228T020000Z",
+    "END:VEVENT", "END:VCALENDAR",
+  ].join("\r\n"));
+  assert.equal(utc.courses.length, 1);
+  assert.match(utc.warnings[0] ?? "", /UNTIL=20260228T020000Z/);
+
+  const localStartUtcUntil = parseScheduleIcs([
+    "BEGIN:VCALENDAR", "BEGIN:VEVENT", "SUMMARY:CS - Manila Wall Clock",
+    "DTSTART;TZID=Asia/Manila:20260105T090000",
+    "DTEND;TZID=Asia/Manila:20260105T100000",
+    "RRULE:FREQ=WEEKLY;BYDAY=MO;UNTIL=20260105T013000Z",
+    "END:VEVENT", "END:VCALENDAR",
+  ].join("\r\n"));
+  assert.equal(localStartUtcUntil.courses.length, 1);
+  assert.equal(localStartUtcUntil.skippedCount, 0);
+});
+
 test("a detached override also excludes the weekly master sharing its UID", () => {
   const result = parseScheduleIcs([
     "BEGIN:VCALENDAR", "BEGIN:VEVENT", "UID:lab", "SUMMARY:CS Lab",

@@ -54,8 +54,10 @@ test("a new query hides old room-only cards before debounce and ignores a late r
     query = "";
     categories = [...FACILITY_CATEGORIES];
     await search("");
-    const liveRegion = mount.querySelector("[aria-live='polite']");
+    const liveRegion = mount.querySelector("[role='status']");
     assert.ok(liveRegion);
+    assert.equal(liveRegion.getAttribute("aria-live"), "polite");
+    assert.equal(liveRegion.getAttribute("aria-atomic"), "true");
     assert.equal(liveRegion.textContent, "");
 
     categories = ["academic"];
@@ -63,17 +65,20 @@ test("a new query hides old room-only cards before debounce and ignores a late r
     await debounce();
     await resolve("CS101");
     assert.equal(mount.querySelector("li")?.textContent, "CS101");
-    assert.match(mount.querySelector("[aria-live='polite']")!.textContent!, /Showing 1 of 1 facilities/);
+    assert.equal(mount.querySelector("[role='status']"), liveRegion);
+    assert.match(liveRegion.textContent!, /Showing 1 of 1 facilities/);
     await search("CS102");
     assert.equal(mount.querySelector("li"), null);
-    assert.match(mount.textContent!, /Searching rooms/);
+    assert.equal(mount.querySelector("[role='status']"), liveRegion);
+    assert.match(liveRegion.textContent!, /Searching rooms/);
     await debounce();
     await search("CS103");
     await debounce();
     await resolve("CS103");
     await resolve("CS102");
     assert.equal(mount.querySelector("li")?.textContent, "CS103");
-    assert.match(mount.querySelector("[aria-live]")!.textContent!, /1 matching room/);
+    assert.equal(mount.querySelector("[role='status']"), liveRegion);
+    assert.match(liveRegion.textContent!, /1 matching room/);
   } finally {
     await act(async () => root.unmount());
     dom.window.close();

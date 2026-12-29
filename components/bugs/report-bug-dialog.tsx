@@ -48,6 +48,10 @@ interface ReportBugDialogProps {
   onCloseAutoFocus?: ComponentPropsWithoutRef<typeof DialogScaffoldContent>["onCloseAutoFocus"];
 }
 
+export function shouldRestoreBugDialogFocus(dismissed: boolean): boolean {
+  return dismissed;
+}
+
 export function ReportBugDialog({ open, onOpenChange, onCloseAutoFocus }: ReportBugDialogProps) {
   const [isPending, startTransition] = useTransition();
   const [selectedImage, setSelectedImage] = useState<File | null>(null);
@@ -240,7 +244,7 @@ export function ReportBugDialog({ open, onOpenChange, onCloseAutoFocus }: Report
       <DialogScaffoldContent
         className="sm:max-w-[500px]"
         onCloseAutoFocus={(event) => {
-          if (dismissedRef.current) onCloseAutoFocus?.(event);
+          if (shouldRestoreBugDialogFocus(dismissedRef.current)) onCloseAutoFocus?.(event);
         }}
       >
         <DialogScaffoldHeader>

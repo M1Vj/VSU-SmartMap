@@ -393,12 +393,16 @@ function parseRruleCadence(rruleValue: string): {
   supported: boolean;
   days: IsoWeekday[];
   reason?: string;
+  until?: string;
+  untilError?: string;
 } {
   const parts = rruleValue.split(";");
   let frequency: string | undefined;
   let interval = 1;
   let days: IsoWeekday[] = [];
   let unsupportedPart: string | undefined;
+  let until: string | undefined;
+  let untilError: string | undefined;
   for (const part of parts) {
     const eq = part.indexOf("=");
     if (eq <= 0) continue;
@@ -419,20 +423,65 @@ function parseRruleCadence(rruleValue: string): {
         else unsupportedPart = `BYDAY=${value}`;
       }
       days = [...new Set(parsed)].sort((a, b) => a - b);
-    } else if (key !== "UNTIL") {
+    } else if (key === "UNTIL") {
+      if (until !== undefined) {
+        untilError = value;
+      } else {
+        until = value;
+      }
+    } else {
       unsupportedPart = `${key}=${value}`;
     }
   }
   if (unsupportedPart) {
-    return { supported: false, days, reason: unsupportedPart };
+    return { supported: false, days, reason: unsupportedPart, until, untilError };
   }
   if (frequency !== "WEEKLY") {
-    return { supported: false, days, reason: `FREQ=${frequency ?? "(missing)"}` };
+    return { supported: false, days, reason: `FREQ=${frequency ?? "(missing)"}`, until, untilError };
   }
   if (!Number.isInteger(interval) || interval !== 1) {
-    return { supported: false, days, reason: `INTERVAL=${String(interval)}` };
+    return { supported: false, days, reason: `INTERVAL=${String(interval)}`, until, untilError };
   }
-  return { supported: true, days };
+  return { supported: true, days, until, untilError };
+}
+
+interface ParsedRruleUntil {
+  raw: string;
+  dateOnly: boolean;
+  isUtc: boolean;
+  utcMs: number;
+  year: number;
+  month: number;
+  day: number;
+}
+
+function parseRruleUntil(value: string): ParsedRruleUntil | null {
+  const raw = value.trim().toUpperCase();
+  const dateOnlyMatch = /^(\d{4})(\d{2})(\d{2})$/.exec(raw);
+  const dateTimeMatch = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(Z)?$/.exec(raw);
+  if (!dateOnlyMatch && !dateTimeMatch) return null;
+  const year = Number((dateOnlyMatch ?? dateTimeMatch)![1]);
+  const month = Number((dateOnlyMatch ?? dateTimeMatch)![2]);
+  const day = Number((dateOnlyMatch ?? dateTimeMatch)![3]);
+  const hour = dateTimeMatch ? Number(dateTimeMatch[4]) : 0;
+  const minute = dateTimeMatch ? Number(dateTimeMatch[5]) : 0;
+  const second = dateTimeMatch ? Number(dateTimeMatch[6]) : 0;
+  if (hour > 23 || minute > 59 || second > 59) return null;
+  const date = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+  if (
+    date.getUTCFullYear() !== year ||
+    date.getUTCMonth() !== month - 1 ||
+    date.getUTCDate() !== day
+  ) return null;
+  return {
+    raw,
+    dateOnly: Boolean(dateOnlyMatch),
+    isUtc: Boolean(dateTimeMatch?.[7]),
+    utcMs: date.getTime(),
+    year,
+    month,
+    day,
+  };
 }
 
 function shiftWeekdays(days: readonly IsoWeekday[], offset: number): IsoWeekday[] {
@@ -658,8 +707,8 @@ export function parseScheduleIcs(
       warnings.push(`Skipped "${rawSummary}" because ${kind} cannot be represented in a weekly schedule.`);
       continue;
     }
-    if (event.rrule) {
-      const cadence = parseRruleCadence(event.rrule.value);
+    const cadence = event.rrule ? parseRruleCadence(event.rrule.value) : undefined;
+    if (cadence) {
       if (!cadence.supported) {
         skippedCount += 1;
         warnings.push(`Skipped "${rawSummary}" because recurrence cadence ${cadence.reason} is unsupported. Only weekly events with interval 1 can be represented without changing their schedule.`);
@@ -686,6 +735,28 @@ export function parseScheduleIcs(
 
     const startVal = parsedStart.value;
     const endVal = parsedEnd.value;
+    const parsedUntil = cadence?.until ? parseRruleUntil(cadence.until) : undefined;
+    if (cadence?.untilError || (cadence?.until && !parsedUntil)) {
+      skippedCount += 1;
+      warnings.push(`Skipped "${rawSummary}" because its RRULE UNTIL value is malformed.`);
+      continue;
+    }
+    if (parsedUntil) {
+      const startDateOnly = `${startVal.year}${String(startVal.month).padStart(2, "0")}${String(startVal.day).padStart(2, "0")}`;
+      const untilDateOnly = `${parsedUntil.year}${String(parsedUntil.month).padStart(2, "0")}${String(parsedUntil.day).padStart(2, "0")}`;
+      const untilComparableMs = parsedUntil.isUtc !== startVal.isUtc
+        ? parsedUntil.utcMs + (startVal.isUtc ? -8 : 8) * 60 * 60 * 1000
+        : parsedUntil.utcMs;
+      const expired = parsedUntil.dateOnly
+        ? untilDateOnly < startDateOnly
+        : untilComparableMs < startVal.utcMs;
+      if (expired) {
+        skippedCount += 1;
+        warnings.push(`Skipped "${rawSummary}" because its RRULE UNTIL cutoff is before DTSTART.`);
+        continue;
+      }
+      warnings.push(`Imported "${rawSummary}" with RRULE UNTIL=${parsedUntil.raw}; SmartMap stores weekly meeting slots without an end date, so this recurrence cutoff will not be retained.`);
+    }
     const startTz = startVal.tzid?.trim();
     const endTz = endVal.tzid?.trim();
     const supportedManila = (value: string | undefined) =>
@@ -730,7 +801,7 @@ export function parseScheduleIcs(
       continue;
     }
 
-    const rruleDays = event.rrule ? parseRruleCadence(event.rrule.value).days : [];
+    const rruleDays = cadence?.days ?? [];
     const utcWeekday = new Date(startVal.utcMs).getUTCDay() || 7;
     const days = rruleDays.length > 0
       ? startVal.isUtc
