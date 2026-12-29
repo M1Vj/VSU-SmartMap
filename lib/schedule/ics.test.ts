@@ -403,6 +403,33 @@ test("shifts UTC BYDAY entries into the Manila weekday", () => {
   assert.equal(parsed.courses[0]?.meetings[0]?.startMinute, 60);
 });
 
+test("rejects non-weekly and alternating-week recurrence instead of flattening cadence", () => {
+  const make = (rrule: string) => [
+    "BEGIN:VCALENDAR", "BEGIN:VEVENT", "SUMMARY:CS - Recurrence",
+    "DTSTART;TZID=Asia/Manila:20260105T090000",
+    "DTEND;TZID=Asia/Manila:20260105T100000",
+    `RRULE:${rrule}`, "END:VEVENT", "END:VCALENDAR",
+  ].join("\r\n");
+
+  for (const rrule of [
+    "FREQ=WEEKLY;INTERVAL=2;BYDAY=MO",
+    "FREQ=DAILY;BYDAY=MO",
+    "FREQ=MONTHLY;BYDAY=MO",
+    "FREQ=YEARLY;BYDAY=MO",
+    "FREQ=WEEKLY;BYDAY=1MO",
+    "FREQ=WEEKLY;BYDAY=MO;BYMONTH=1",
+  ]) {
+    const parsed = parseScheduleIcs(make(rrule));
+    assert.equal(parsed.courses.length, 0);
+    assert.equal(parsed.skippedCount, 1);
+    assert.match(parsed.warnings[0] ?? "", /recurrence cadence .*unsupported/i);
+  }
+
+  const weekly = parseScheduleIcs(make("FREQ=WEEKLY;BYDAY=MO"));
+  assert.equal(weekly.skippedCount, 0);
+  assert.deepEqual(weekly.courses[0]?.meetings[0]?.days, [1]);
+});
+
 test("a detached override also excludes the weekly master sharing its UID", () => {
   const result = parseScheduleIcs([
     "BEGIN:VCALENDAR", "BEGIN:VEVENT", "UID:lab", "SUMMARY:CS Lab",

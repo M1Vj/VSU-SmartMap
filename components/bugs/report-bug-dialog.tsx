@@ -222,6 +222,10 @@ export function ReportBugDialog({ open, onOpenChange, onCloseAutoFocus }: Report
         }
 
         toast.success("Bug report submitted successfully! Thank you for your feedback.");
+        // Successful submission follows the same focus-return path as Cancel
+        // and Escape. The parent still decides whether returning focus would
+        // steal an intentional focus target.
+        dismissedRef.current = true;
         onOpenChange(false);
       } catch (error) {
         console.error("Failed to submit bug report:", error);

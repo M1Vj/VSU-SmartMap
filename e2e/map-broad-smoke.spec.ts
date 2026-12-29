@@ -49,6 +49,44 @@ test.describe("Broad map interaction smoke", () => {
     await expect(settings).toBeFocused();
   });
 
+  test("returns keyboard focus to Settings after a mocked successful Report a Bug submission", async ({ page }) => {
+    await page.addInitScript(() => {
+      window.turnstile = {
+        render: (_container, options) => {
+          window.setTimeout(() => options.callback?.("mock-turnstile-token"), 0);
+          return "mock-turnstile-widget";
+        },
+        remove: () => {},
+        reset: () => {},
+      };
+    });
+    await page.route("**/*", async (route) => {
+      const request = route.request();
+      if (request.method() === "POST" && request.headers()["next-action"]) {
+        await route.fulfill({
+          status: 200,
+          headers: { "content-type": "text/x-component" },
+          body: '1:{"success":true,"data":{"id":"mock-report"}}',
+        });
+        return;
+      }
+      await route.continue();
+    });
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await openMap(page);
+    const settings = page.getByRole("button", { name: "Settings", exact: true });
+    await settings.press("Enter");
+    await page.getByRole("menuitem", { name: "Report a Bug", exact: true }).press("Enter");
+    const report = page.getByRole("dialog", { name: "Report a Bug", exact: true });
+    await expect(report).toBeVisible();
+    await report.getByLabel("Title").fill("Keyboard focus regression");
+    await report.getByLabel("Description").fill("Verify focus returns after a successful mocked submission.");
+    await report.getByRole("button", { name: "Submit Report", exact: true }).press("Enter");
+    await expect(report).toHaveCount(0);
+    await expect(settings).toBeFocused();
+  });
+
   for (const direction of [
     { name: "desktop to compact", from: { width: 1440, height: 900 }, to: { width: 393, height: 844 } },
     { name: "compact to desktop", from: { width: 393, height: 844 }, to: { width: 1440, height: 900 } },

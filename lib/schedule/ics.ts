@@ -389,22 +389,50 @@ function parseIcsDateTime(
   };
 }
 
-function parseRruleDays(rruleValue: string): IsoWeekday[] {
+function parseRruleCadence(rruleValue: string): {
+  supported: boolean;
+  days: IsoWeekday[];
+  reason?: string;
+} {
   const parts = rruleValue.split(";");
+  let frequency: string | undefined;
+  let interval = 1;
+  let days: IsoWeekday[] = [];
+  let unsupportedPart: string | undefined;
   for (const part of parts) {
     const eq = part.indexOf("=");
     if (eq <= 0) continue;
-    if (part.slice(0, eq).trim().toUpperCase() !== "BYDAY") continue;
-    const rawDays = part.slice(eq + 1).split(",");
-    const parsed: IsoWeekday[] = [];
-    for (const token of rawDays) {
-      const match = /([A-Z]{2})$/.exec(token.trim().toUpperCase());
-      const day = match ? CODE_TO_DAY[match[1]!] : undefined;
-      if (day) parsed.push(day);
+    const key = part.slice(0, eq).trim().toUpperCase();
+    const value = part.slice(eq + 1).trim().toUpperCase();
+    if (key === "FREQ") {
+      frequency = value;
+    } else if (key === "INTERVAL") {
+      interval = Number(value);
+    } else if (key === "BYDAY") {
+      const parsed: IsoWeekday[] = [];
+      for (const token of value.split(",")) {
+        const normalizedToken = token.trim();
+        const day = /^[A-Z]{2}$/.test(normalizedToken)
+          ? CODE_TO_DAY[normalizedToken]
+          : undefined;
+        if (day) parsed.push(day);
+        else unsupportedPart = `BYDAY=${value}`;
+      }
+      days = [...new Set(parsed)].sort((a, b) => a - b);
+    } else if (key !== "UNTIL") {
+      unsupportedPart = `${key}=${value}`;
     }
-    return [...new Set(parsed)].sort((a, b) => a - b);
   }
-  return [];
+  if (unsupportedPart) {
+    return { supported: false, days, reason: unsupportedPart };
+  }
+  if (frequency !== "WEEKLY") {
+    return { supported: false, days, reason: `FREQ=${frequency ?? "(missing)"}` };
+  }
+  if (!Number.isInteger(interval) || interval !== 1) {
+    return { supported: false, days, reason: `INTERVAL=${String(interval)}` };
+  }
+  return { supported: true, days };
 }
 
 function shiftWeekdays(days: readonly IsoWeekday[], offset: number): IsoWeekday[] {
@@ -630,6 +658,14 @@ export function parseScheduleIcs(
       warnings.push(`Skipped "${rawSummary}" because ${kind} cannot be represented in a weekly schedule.`);
       continue;
     }
+    if (event.rrule) {
+      const cadence = parseRruleCadence(event.rrule.value);
+      if (!cadence.supported) {
+        skippedCount += 1;
+        warnings.push(`Skipped "${rawSummary}" because recurrence cadence ${cadence.reason} is unsupported. Only weekly events with interval 1 can be represented without changing their schedule.`);
+        continue;
+      }
+    }
     if (!event.dtstart || !event.dtend) {
       skippedCount += 1;
       warnings.push(`Skipped "${rawSummary}" because start or end time is missing.`);
@@ -694,7 +730,7 @@ export function parseScheduleIcs(
       continue;
     }
 
-    const rruleDays = event.rrule ? parseRruleDays(event.rrule.value) : [];
+    const rruleDays = event.rrule ? parseRruleCadence(event.rrule.value).days : [];
     const utcWeekday = new Date(startVal.utcMs).getUTCDay() || 7;
     const days = rruleDays.length > 0
       ? startVal.isUtc
