@@ -266,8 +266,8 @@ export function getMeetingGridPosition(
 export function getSafeWeekGridBlockRect(
   startMinute: number,
   endMinute: number,
-  gridHeightPx = 1200,
-  minBlockHeightPx = 44,
+  gridHeightPx = WEEK_GRID_HEIGHT_PX,
+  minBlockHeightPx = WEEK_GRID_MIN_BLOCK_HEIGHT_PX,
 ): {
   topPercent: number;
   heightPercent: number;
@@ -626,10 +626,12 @@ export function assignMeetingColumns(
   courses: readonly ScheduleCourse[],
   day: IsoWeekday,
 ): MeetingGridBlock[] {
-  const visualMinutes = (meeting: ScheduleMeeting) => {
+  const visualRectMinutes = (meeting: ScheduleMeeting) => {
     const minimumMinutes =
       (WEEK_GRID_MIN_BLOCK_HEIGHT_PX / WEEK_GRID_HEIGHT_PX) * 1440;
-    return Math.min(1440, Math.max(meeting.endMinute, meeting.startMinute + minimumMinutes));
+    const height = Math.min(1440, Math.max(meeting.endMinute - meeting.startMinute, minimumMinutes));
+    const start = Math.min(meeting.startMinute, 1440 - height);
+    return { start, end: start + height };
   };
   const entries = courses
     .flatMap((course) =>
@@ -657,20 +659,20 @@ export function assignMeetingColumns(
   };
 
   for (const entry of entries) {
-    const entryVisualEnd = visualMinutes(entry.meeting);
-    if (entry.meeting.startMinute >= groupEnd) {
+    const entryRect = visualRectMinutes(entry.meeting);
+    if (entryRect.start >= groupEnd) {
       flush();
       groupEnd = -1;
     }
     const used = new Set(
       group
-        .filter((item) => visualMinutes(item.meeting) > entry.meeting.startMinute)
+        .filter((item) => visualRectMinutes(item.meeting).end > entryRect.start)
         .map((item) => item.column),
     );
     let column = 0;
     while (used.has(column)) column += 1;
     group.push({ ...entry, column });
-    groupEnd = Math.max(groupEnd, entryVisualEnd);
+    groupEnd = Math.max(groupEnd, entryRect.end);
   }
   flush();
   return result;

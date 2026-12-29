@@ -132,7 +132,7 @@ export function ScheduleWeekGrid({
               </div>
             );
           })}
-          <div className="relative h-[1200px] border-r">
+          <div className="relative border-r" style={{ height: WEEK_GRID_HEIGHT_PX }}>
             {Array.from({ length: 24 }, (_, index) => index * 60).map((minute) => (
               <span
                 key={minute}
@@ -148,7 +148,8 @@ export function ScheduleWeekGrid({
             return (
               <div
                 key={day}
-                className={`relative h-[1200px] overflow-hidden border-l ${
+                style={{ height: WEEK_GRID_HEIGHT_PX }}
+                className={`relative overflow-hidden border-l ${
                   isToday ? "bg-primary/[0.02]" : ""
                 }`}
               >

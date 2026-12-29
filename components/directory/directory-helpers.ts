@@ -17,6 +17,21 @@ export interface MatchedRoomChip {
   name?: string | null;
 }
 
+export interface DirectoryRoomSearchResult {
+  query: string;
+  matches: ReadonlyMap<string, readonly MatchedRoomChip[]>;
+}
+
+const EMPTY_ROOM_MATCHES: ReadonlyMap<string, readonly MatchedRoomChip[]> = new Map();
+
+/** Ignore a delayed response when it belongs to a query that is no longer active. */
+export function roomMatchesForActiveQuery(
+  result: DirectoryRoomSearchResult | null,
+  query: string,
+): ReadonlyMap<string, readonly MatchedRoomChip[]> {
+  return result?.query === query.trim() ? result.matches : EMPTY_ROOM_MATCHES;
+}
+
 export function hasActiveDirectoryFilters(
   searchQuery: string,
   selectedCategories: readonly FacilityCategory[],

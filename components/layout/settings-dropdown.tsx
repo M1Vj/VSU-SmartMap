@@ -96,10 +96,10 @@ export function SettingsDropdown() {
     toggleStudentDestination,
     resetStudentDestinations,
   } = useApp();
+  const settingsTriggerRef = useRef<HTMLButtonElement>(null);
   const [bugDialogOpen, setBugDialogOpen] = useState(false);
   const [routeDialogOpen, setRouteDialogOpen] = useState(false);
   const [helpDialogOpen, setHelpDialogOpen] = useState(false);
-  const settingsTriggerRef = useRef<HTMLButtonElement>(null);
   const searchParams = useSearchParams();
 
   useEffect(() => {
@@ -119,13 +119,6 @@ export function SettingsDropdown() {
     setDefaultTransportMode(val as TransportMode);
   };
 
-  const closeBugDialog = (open: boolean) => {
-    setBugDialogOpen(open);
-    if (!open) {
-      window.requestAnimationFrame(() => settingsTriggerRef.current?.focus());
-    }
-  };
-
   if (!mounted) {
     return (
       <Button variant="ghost" size="icon" className="w-9 h-9" disabled>
@@ -139,7 +132,14 @@ export function SettingsDropdown() {
     <>
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
-          <Button ref={settingsTriggerRef} variant="ghost" size="icon" className="w-9 h-9" aria-label="Settings" data-settings-layout={isCompactSettings ? "compact" : "desktop"}>
+          <Button
+            ref={settingsTriggerRef}
+            variant="ghost"
+            size="icon"
+            className="w-9 h-9"
+            aria-label="Settings"
+            data-settings-layout={isCompactSettings ? "compact" : "desktop"}
+          >
             <Settings className="h-[1.2rem] w-[1.2rem] transition-transform duration-500" />
             <span className="sr-only">Settings</span>
           </Button>
@@ -327,7 +327,22 @@ export function SettingsDropdown() {
         <ReportRouteDialog open onOpenChange={setRouteDialogOpen} />
       )}
       {bugDialogOpen && (
-        <ReportBugDialog open onOpenChange={closeBugDialog} />
+        <ReportBugDialog
+          open
+          onOpenChange={setBugDialogOpen}
+          onCloseAutoFocus={(event) => {
+            const trigger = settingsTriggerRef.current;
+            const active = document.activeElement;
+            const anotherControlHasFocus = active?.isConnected
+              && active !== document.body
+              && active !== document.documentElement
+              && active !== trigger;
+            if (!trigger?.isConnected || trigger.disabled || anotherControlHasFocus) return;
+            // The menu item that opened this dialog is no longer mounted.
+            event.preventDefault();
+            trigger.focus({ preventScroll: true });
+          }}
+        />
       )}
       {helpDialogOpen && (
         <HelpGuideDialog open onOpenChange={setHelpDialogOpen} />

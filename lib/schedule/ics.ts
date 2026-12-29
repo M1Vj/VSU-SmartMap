@@ -407,6 +407,11 @@ function parseRruleDays(rruleValue: string): IsoWeekday[] {
   return [];
 }
 
+function shiftWeekdays(days: readonly IsoWeekday[], offset: number): IsoWeekday[] {
+  return [...new Set(days.map((day) => (((day - 1 + offset) % 7 + 7) % 7 + 1) as IsoWeekday))]
+    .sort((a, b) => a - b);
+}
+
 function splitSummary(summary: string): { code: string; title: string } {
   const trimmed = summary.trim();
   for (const separator of [" - ", " – ", " — ", ": "]) {
@@ -607,6 +612,11 @@ export function parseScheduleIcs(
   const grouped: GroupedCourse[] = [];
   const groupIndexByKey = new Map<string, number>();
 
+  // An override can follow its master. Do not silently import that master as
+  // an uninterrupted weekly series when an occurrence has moved or vanished.
+  const overridden = new Set(rawEvents.flatMap((event) =>
+    event.recurrenceId && event.uid?.value ? [event.uid.value] : [],
+  ));
   for (const event of rawEvents) {
     const rawSummary = event.summary ? unescapeIcsText(event.summary.value).trim() : "";
     if (!rawSummary) {
@@ -614,7 +624,7 @@ export function parseScheduleIcs(
       warnings.push("Skipped an event without a summary title.");
       continue;
     }
-    if (event.exdate || event.rdate || event.recurrenceId) {
+    if (event.exdate || event.rdate || event.recurrenceId || (event.uid && overridden.has(event.uid.value))) {
       skippedCount += 1;
       const kind = event.recurrenceId ? "a dated recurrence override" : "date-specific recurrence exceptions";
       warnings.push(`Skipped "${rawSummary}" because ${kind} cannot be represented in a weekly schedule.`);
@@ -685,7 +695,12 @@ export function parseScheduleIcs(
     }
 
     const rruleDays = event.rrule ? parseRruleDays(event.rrule.value) : [];
-    const days = rruleDays.length > 0 ? rruleDays : [fallbackWeekday];
+    const utcWeekday = new Date(startVal.utcMs).getUTCDay() || 7;
+    const days = rruleDays.length > 0
+      ? startVal.isUtc
+        ? shiftWeekdays(rruleDays, fallbackWeekday - utcWeekday)
+        : rruleDays
+      : [fallbackWeekday];
     const identity = explicitIdentity(
       event.code ? unescapeIcsText(event.code.value) : undefined,
       event.title ? unescapeIcsText(event.title.value) : undefined,

@@ -24,6 +24,78 @@ test.describe("Broad map interaction smoke", () => {
     }
   });
 
+  test("returns keyboard focus to Settings after dismissing Report a Bug", async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await openMap(page);
+
+    const settings = page.getByRole("button", { name: "Settings", exact: true });
+    const reportItem = page.getByRole("menuitem", { name: "Report a Bug", exact: true });
+    const report = page.getByRole("dialog", { name: "Report a Bug", exact: true });
+
+    await expect(settings).toBeEnabled();
+    await settings.press("Enter");
+    await reportItem.press("Enter");
+    await expect(report).toBeVisible();
+    await report.getByRole("button", { name: "Cancel", exact: true }).press("Enter");
+    await expect(report).toHaveCount(0);
+    await expect(settings).toBeFocused();
+
+    await page.keyboard.press("Enter");
+    await expect(reportItem).toBeVisible();
+    await reportItem.press("Enter");
+    await expect(report).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(report).toHaveCount(0);
+    await expect(settings).toBeFocused();
+  });
+
+  for (const direction of [
+    { name: "desktop to compact", from: { width: 1440, height: 900 }, to: { width: 393, height: 844 } },
+    { name: "compact to desktop", from: { width: 393, height: 844 }, to: { width: 1440, height: 900 } },
+  ]) {
+    test(`restores Settings focus after resizing ${direction.name}`, async ({ page }) => {
+      await page.setViewportSize(direction.from);
+      await openMap(page);
+
+      const settings = page.getByRole("button", { name: "Settings", exact: true });
+      const reportItem = page.getByRole("menuitem", { name: "Report a Bug", exact: true });
+      const report = page.getByRole("dialog", { name: "Report a Bug", exact: true });
+      const focusedReport = report.and(page.locator(":focus-within"));
+      const navigationTabs = page.getByRole("menuitem", { name: "Navigation tabs", exact: true });
+      const tabsFor = (width: number) =>
+        navigationTabs.and(
+          page.locator(width <= 767 ? '[aria-expanded="false"]:not([aria-haspopup])' : '[aria-haspopup="menu"]'),
+        );
+
+      await expect(settings).toBeEnabled();
+      await settings.press("Enter");
+      await expect(tabsFor(direction.from.width)).toBeVisible();
+      await reportItem.press("Enter");
+      await expect(focusedReport).toBeVisible();
+      await page.setViewportSize(direction.to);
+      // The trigger is aria-hidden while the dialog is modal. Its DOM attribute
+      // records the Settings component's rendered layout, not just the viewport.
+      await expect(page.locator('button[aria-label="Settings"]')).toHaveAttribute(
+        "data-settings-layout",
+        direction.to.width <= 767 ? "compact" : "desktop",
+      );
+      await expect(focusedReport).toBeVisible();
+      await page.keyboard.press("Escape");
+      await expect(report).toHaveCount(0);
+      await expect(settings).toBeVisible();
+      await expect(settings).toBeFocused();
+
+      await page.keyboard.press("Enter");
+      await expect(reportItem).toBeVisible();
+      await expect(tabsFor(direction.to.width)).toBeVisible();
+      await reportItem.press("Enter");
+      await expect(focusedReport).toBeVisible();
+      await page.keyboard.press("Escape");
+      await expect(report).toHaveCount(0);
+      await expect(settings).toBeFocused();
+    });
+  }
+
   test("keeps controls, individual dots, and map interactions working in one session", async ({ page }) => {
     await page.setViewportSize(mobileViewport);
     await openMap(page);

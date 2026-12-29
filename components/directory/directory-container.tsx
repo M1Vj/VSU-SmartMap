@@ -13,7 +13,8 @@ import {
   facilityMatchesDirectorySearch,
   groupMatchedRoomsByFacility,
   hasActiveDirectoryFilters,
-  type MatchedRoomChip,
+  roomMatchesForActiveQuery,
+  type DirectoryRoomSearchResult,
 } from "./directory-helpers";
 
 
@@ -30,25 +31,28 @@ export function DirectoryContainer({ facilities }: DirectoryContainerProps) {
     selectFacility,
   } = useApp();
 
-  const [matchedRoomsByFacility, setMatchedRoomsByFacility] = useState<
-    Map<string, MatchedRoomChip[]>
-  >(() => new Map());
+  const [roomSearchResult, setRoomSearchResult] = useState<DirectoryRoomSearchResult | null>(null);
+  const trimmed = searchQuery.trim();
+  const roomSearchPending = trimmed.length >= 2 && roomSearchResult?.query !== trimmed;
 
   useEffect(() => {
-    const trimmed = searchQuery.trim();
     if (trimmed.length < 2) {
-      setMatchedRoomsByFacility(new Map());
+      setRoomSearchResult(null);
       return;
     }
 
     let cancelled = false;
+    setRoomSearchResult(null);
     const doRoomSearch = async () => {
       try {
         const { data, error } = await searchRooms({ term: trimmed, includeFacility: true });
         if (cancelled) return;
 
         if (!error && data) {
-          setMatchedRoomsByFacility(groupMatchedRoomsByFacility(data, trimmed));
+          setRoomSearchResult({
+            query: trimmed,
+            matches: groupMatchedRoomsByFacility(data, trimmed),
+          });
           return;
         }
       } catch {
@@ -59,9 +63,12 @@ export function DirectoryContainer({ facilities }: DirectoryContainerProps) {
       if (cancelled) return;
 
       if (cachedRooms && cachedRooms.length > 0) {
-        setMatchedRoomsByFacility(groupMatchedRoomsByFacility(cachedRooms, trimmed));
+        setRoomSearchResult({
+          query: trimmed,
+          matches: groupMatchedRoomsByFacility(cachedRooms, trimmed),
+        });
       } else {
-        setMatchedRoomsByFacility(new Map());
+        setRoomSearchResult({ query: trimmed, matches: new Map() });
       }
     };
 
@@ -70,7 +77,12 @@ export function DirectoryContainer({ facilities }: DirectoryContainerProps) {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [searchQuery]);
+  }, [trimmed]);
+
+  const matchedRoomsByFacility = roomMatchesForActiveQuery(
+    roomSearchResult,
+    searchQuery,
+  );
 
   const filteredFacilities = useMemo(() => {
     return facilities.filter((facility) => {
@@ -87,6 +99,10 @@ export function DirectoryContainer({ facilities }: DirectoryContainerProps) {
   }, [facilities, searchQuery, selectedCategories, matchedRoomsByFacility]);
 
   const hasActiveFilters = hasActiveDirectoryFilters(searchQuery, selectedCategories);
+  const matchedRoomCount = filteredFacilities.reduce(
+    (total, facility) => total + (matchedRoomsByFacility.get(facility.id)?.length ?? 0),
+    0,
+  );
 
   const handleViewOnMap = (facility: Facility) => {
     router.push(`/?facility=${encodeURIComponent(facility.id)}`, { scroll: false });
@@ -105,11 +121,17 @@ export function DirectoryContainer({ facilities }: DirectoryContainerProps) {
       <div className="space-y-4">
         {hasActiveFilters && (
           <p className="text-sm text-muted-foreground">
-            Showing {filteredFacilities.length} of {facilities.length} facilities
+            <span aria-live="polite" aria-atomic="true">
+              {roomSearchPending
+                ? "Searching rooms…"
+                : `Showing ${filteredFacilities.length} of ${facilities.length} facilities${
+                    matchedRoomCount > 0 ? ` and ${matchedRoomCount} matching room${matchedRoomCount === 1 ? "" : "s"}` : ""
+                  }`}
+            </span>
           </p>
         )}
 
-        {filteredFacilities.length === 0 && hasActiveFilters ? (
+        {filteredFacilities.length === 0 && roomSearchPending ? null : filteredFacilities.length === 0 && hasActiveFilters ? (
           <div className="flex flex-col items-center justify-center py-12 text-center">
             <p className="text-lg text-muted-foreground">
               No facilities match your filters.

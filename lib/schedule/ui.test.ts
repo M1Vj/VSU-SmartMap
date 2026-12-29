@@ -182,31 +182,48 @@ test("rejects invalid HTML time values", () => {
   assert.throws(() => timeValueToMinute("24:01"), /valid time/i);
 });
 
+const makeCourse = (
+  id: string,
+  startMinute: number,
+  endMinute: number,
+): ScheduleCourse => ({
+  id,
+  code: id,
+  title: id,
+  color: "blue",
+  createdAt: "2026-01-01T00:00:00.000Z",
+  updatedAt: "2026-01-01T00:00:00.000Z",
+  meetings: [{
+    id: `${id}00000-0000-4000-8000-000000000000`.slice(0, 36),
+    days: [1],
+    startMinute,
+    endMinute,
+  }],
+});
+
 test("assigns deterministic columns only to strict overlaps", () => {
-  const course = (id: string, startMinute: number, endMinute: number): ScheduleCourse => ({
-    id,
-    code: id,
-    title: id,
-    color: "blue",
-    createdAt: "2026-01-01T00:00:00.000Z",
-    updatedAt: "2026-01-01T00:00:00.000Z",
-    meetings: [{
-      id: `${id}00000-0000-4000-8000-000000000000`.slice(0, 36),
-      days: [1],
-      startMinute,
-      endMinute,
-    }],
-  });
   const blocks = assignMeetingColumns([
-    course("a", 540, 600),
-    course("b", 570, 630),
-    course("c", 600, 660),
+    makeCourse("a", 540, 600),
+    makeCourse("b", 570, 630),
+    makeCourse("c", 600, 660),
   ], 1);
 
   assert.deepEqual(
     blocks.map(({ course, column, columnCount }) => [course.code, column, columnCount]),
     [["a", 0, 2], ["b", 1, 2], ["c", 0, 2]],
   );
+});
+
+test("separates visually clamped short meetings without reporting conflicts", () => {
+  const courses = [
+    makeCourse("A", 540, 545),
+    makeCourse("B", 545, 550),
+    makeCourse("C", 1430, 1435),
+    makeCourse("D", 1435, 1440),
+  ];
+  const blocks = assignMeetingColumns(courses, 1);
+  assert.deepEqual(blocks.map((block) => block.columnCount), [2, 2, 2, 2]);
+  assert.equal(analyzeDayConflicts(courses, 1).totalPairCount, 0);
 });
 
 test("positions the full 00:00 through 24:00 meeting domain without clipping", () => {

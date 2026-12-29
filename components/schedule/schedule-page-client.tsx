@@ -157,6 +157,7 @@ export function SchedulePageClient() {
   }, [scheduleAccount.scope]);
 
   useEffect(() => {
+    loadedScopeRef.current = undefined;
     setLoading(true);
     setStorageError("");
     setLoadedCourses(null);
@@ -172,7 +173,9 @@ export function SchedulePageClient() {
         if (currentScopeRef.current !== subscribedScope) return;
         loadedScopeRef.current = undefined;
         setLoadedCourses(null);
-        setStorageError(error instanceof Error ? error.message : "The schedule could not be loaded.");
+        setTransferScope(undefined);
+        setConfirmation(undefined);
+        setStorageError(error instanceof Error && error.message ? error.message : "The schedule could not be loaded.");
         setLoading(false);
       },
     });
@@ -234,7 +237,6 @@ export function SchedulePageClient() {
   const scheduleReady =
     !loading &&
     !storageError &&
-    loadedScopeRef.current === scheduleAccount.scope &&
     loadedCourses?.scope === scheduleAccount.scope;
   const save = useCallback(async (value: unknown) => {
     const origin = editing?.scope;
