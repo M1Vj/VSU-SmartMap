@@ -3,13 +3,15 @@ import { createRequire } from "node:module";
 import test, { mock } from "node:test";
 import { act, createElement } from "react";
 import type { Facility } from "@/lib/types/facility";
+import { FACILITY_CATEGORIES } from "@/lib/types/facility";
 import type { DirectoryListProps } from "./directory-list";
 
 let query = "";
+let categories: string[] = [];
 const pending = new Map<string, (result: unknown) => void>();
 mock.module("next/navigation", { namedExports: { useRouter: () => ({}) } });
 mock.module("@/lib/context/app-context", { namedExports: {
-  useApp: () => ({ searchQuery: query, selectedCategories: ["academic"] }),
+  useApp: () => ({ searchQuery: query, selectedCategories: categories }),
 } });
 mock.module("@/lib/cache/rooms-cache", { namedExports: { getCachedRooms: async () => [] } });
 mock.module("@/lib/supabase/queries/rooms", { namedExports: {
@@ -49,10 +51,19 @@ test("a new query hides old room-only cards before debounce and ignores a late r
   };
   const debounce = () => new Promise((done) => setTimeout(done, 170));
   try {
+    query = "";
+    categories = [...FACILITY_CATEGORIES];
+    await search("");
+    const liveRegion = mount.querySelector("[aria-live='polite']");
+    assert.ok(liveRegion);
+    assert.equal(liveRegion.textContent, "");
+
+    categories = ["academic"];
     await search("CS101");
     await debounce();
     await resolve("CS101");
     assert.equal(mount.querySelector("li")?.textContent, "CS101");
+    assert.match(mount.querySelector("[aria-live='polite']")!.textContent!, /Showing 1 of 1 facilities/);
     await search("CS102");
     assert.equal(mount.querySelector("li"), null);
     assert.match(mount.textContent!, /Searching rooms/);

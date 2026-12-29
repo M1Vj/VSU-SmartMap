@@ -119,17 +119,17 @@ export function DirectoryContainer({ facilities }: DirectoryContainerProps) {
   return (
     <>
       <div className="space-y-4">
-        {hasActiveFilters && (
-          <p className="text-sm text-muted-foreground">
-            <span aria-live="polite" aria-atomic="true">
-              {roomSearchPending
+        <p className={hasActiveFilters ? "text-sm text-muted-foreground" : "sr-only"}>
+          <span aria-live="polite" aria-atomic="true">
+            {hasActiveFilters ? (
+              roomSearchPending
                 ? "Searching rooms…"
                 : `Showing ${filteredFacilities.length} of ${facilities.length} facilities${
                     matchedRoomCount > 0 ? ` and ${matchedRoomCount} matching room${matchedRoomCount === 1 ? "" : "s"}` : ""
-                  }`}
-            </span>
-          </p>
-        )}
+                  }`
+            ) : ""}
+          </span>
+        </p>
 
         {filteredFacilities.length === 0 && roomSearchPending ? null : filteredFacilities.length === 0 && hasActiveFilters ? (
           <div className="flex flex-col items-center justify-center py-12 text-center">
