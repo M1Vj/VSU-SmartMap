@@ -18,7 +18,7 @@ mock.module("@/lib/supabase/browser-client", {
   },
 });
 
-test("ChatSessionGuard clears a route-wide chat session on account transition", async (t) => {
+test("ChatSessionGuard preserves storage until an account transition is verified", async (t) => {
   const require = createRequire(import.meta.url);
   const { JSDOM } = require("jsdom") as { JSDOM: new (html: string, options: { url: string }) => { window: Window } };
   const dom = new JSDOM("<main></main>", { url: "https://smartmap.test/" });
@@ -44,7 +44,8 @@ test("ChatSessionGuard clears a route-wide chat session on account transition", 
   assert.equal(storage.getItem("vsu-smartmap-chat-conversation-id"), null);
   storage.setItem("vsu-smartmap-chat", JSON.stringify({ owner: "user:student-a" }));
   authCallbacks[0]("SIGNED_IN", { user: { id: "student-b" } });
-  assert.equal(storage.getItem("vsu-smartmap-chat"), null);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(storage.getItem("vsu-smartmap-chat"), JSON.stringify({ owner: "user:student-a" }));
 
   t.after(async () => {
     await act(async () => root.unmount());

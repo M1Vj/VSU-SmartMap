@@ -95,9 +95,9 @@ export async function resolveScheduleAuth(
     const cached = await adapter.getSessionUser();
     return cached
       ? authenticated(cached, false)
-      : { kind: "guest" };
+      : { kind: "guest", authRequired: true };
   } catch {
-    return { kind: "guest" };
+    return { kind: "guest", authRequired: true };
   }
 }
 

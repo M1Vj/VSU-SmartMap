@@ -20,8 +20,10 @@ export function AdminHeader({ onMenuClick }: AdminHeaderProps) {
 
   useEffect(() => {
     let active = true;
-    const resolve = async (session?: Session | null) => {
-      const id = session?.user?.id ?? (await supabase.auth.getUser()).data.user?.id ?? null;
+    const resolve = async (_session?: Session | null) => {
+      const result = await supabase.auth.getUser();
+      if (result.error) return;
+      const id = result.data.user?.id ?? null;
       if (!active) return;
       if (resolvedUserId.current !== undefined && resolvedUserId.current !== id) {
         resetChatSession();

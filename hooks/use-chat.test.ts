@@ -680,8 +680,13 @@ for (const [label, owner, user, restore] of [
     assert.equal(sent.conversationId === savedId, restore);
     assert.equal(sent.history.length, restore ? 1 : 0);
     const stored = JSON.parse(sessionStorage.getItem(CHAT_STORAGE_KEY)!);
-    assert.equal(stored.owner, user ? "user:" + user : "anonymous");
-    assert.equal(stored.conversationId, sent.conversationId);
+    if (label === "signed out") {
+      assert.equal(stored.owner, "user:a");
+      assert.equal(stored.conversationId, savedId);
+    } else {
+      assert.equal(stored.owner, user ? "user:" + user : "anonymous");
+      assert.equal(stored.conversationId, sent.conversationId);
+    }
   });
 }
 

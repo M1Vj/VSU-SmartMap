@@ -120,7 +120,7 @@ function startWatching() {
           ? `user:${id}` as const
           : null;
       const isConfirmedSignOut = event === "SIGNED_OUT" && session === null;
-      if (isConfirmedSignOut || (verified && next && next !== verified)) {
+      if (isConfirmedSignOut) {
         publish(null);
         clearChatSessionStorage();
       } else if (verified && !next) {
@@ -142,12 +142,15 @@ function startWatching() {
         publishStatus("ready");
         return;
       }
+      if (verified && next !== verified) publish(null);
+      if (event === "SIGNED_IN" && currentStatus === "failed") publishStatus("pending");
       // Leave the auth callback before making another Supabase auth call.
       setTimeout(async () => {
         if (!active || version !== generation) return;
         try {
           const { data, error } = await client.auth.getUser();
           if (active && version === generation && !error && data.user?.id === id) {
+            if (verified && next !== verified) clearChatSessionStorage();
             lastConfirmedOwner = next;
             publish(next);
             publishStatus("ready");

@@ -26,8 +26,9 @@ export type { ScheduleAccountState } from "@/lib/schedule/sync/account-state";
 export function shouldResetChatForScheduleAccount(
   previousUserId: string | null | undefined,
   nextUserId: string | null,
+  nextVerified = true,
 ): boolean {
-  return previousUserId !== undefined && previousUserId !== nextUserId;
+  return nextVerified && previousUserId !== undefined && previousUserId !== nextUserId;
 }
 
 export function useScheduleAccount(enabled: boolean) {
@@ -98,10 +99,13 @@ export function useScheduleAccount(enabled: boolean) {
       );
       if (!alive || current !== authGeneration.current) return;
       const nextUserId = next.kind === "authenticated" ? next.userId : null;
-      if (shouldResetChatForScheduleAccount(resolvedUserId.current, nextUserId)) {
+      const nextVerified = next.kind === "authenticated"
+        ? next.offlineVerified
+        : next.kind === "guest" && !next.authRequired;
+      if (shouldResetChatForScheduleAccount(resolvedUserId.current, nextUserId, nextVerified)) {
         resetChatSession();
       }
-      resolvedUserId.current = nextUserId;
+      if (nextVerified) resolvedUserId.current = nextUserId;
       setAccount(next);
       if (next.kind !== "authenticated") {
         consentGate.invalidate();

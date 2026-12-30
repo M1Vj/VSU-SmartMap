@@ -67,6 +67,7 @@ export function ChatView() {
   const isNearBottomRef = useRef(true);
   const endRef = useRef<HTMLDivElement>(null);
   const verificationRetryRef = useRef<HTMLButtonElement>(null);
+  const composerFallbackRef = useRef<HTMLDivElement>(null);
   const retryHeldFocusRef = useRef(false);
 
   const hasMessages = messages.length > 0;
@@ -164,7 +165,9 @@ export function ChatView() {
     if (verificationStatus !== "ready" || !retryHeldFocusRef.current) return;
     retryHeldFocusRef.current = false;
     if (verificationRetryRef.current !== document.activeElement) return;
-    document.getElementById("chat-message")?.focus();
+    const composer = document.getElementById("chat-message") as HTMLTextAreaElement | null;
+    if (composer && !composer.disabled) composer.focus();
+    else composerFallbackRef.current?.focus();
   }, [verificationStatus]);
 
   const isSubmitBlocked =
@@ -334,6 +337,22 @@ export function ChatView() {
         remaining={isLimitInitialized ? remaining : undefined}
         limit={limit}
       />
+      {isSubmitBlocked && (
+        <div
+          ref={composerFallbackRef}
+          tabIndex={-1}
+          role="status"
+          className="px-3 pb-2 text-xs text-muted-foreground outline-none"
+        >
+          {isAppOffline
+            ? "Chat is unavailable offline. Reconnect to continue."
+            : !isLimitInitialized
+              ? "Chat allowance is still loading."
+              : isLimitReached
+                ? "Daily chat limit reached."
+                : "Chat is unavailable while your account is being verified."}
+        </div>
+      )}
 
       <Dialog open={showDisclaimer} onOpenChange={setShowDisclaimer}>
         <DialogContent className="sm:max-w-md">

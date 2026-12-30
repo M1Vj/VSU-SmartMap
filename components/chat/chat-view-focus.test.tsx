@@ -7,6 +7,7 @@ let retryOutcome: "ready" | "failed" = "ready";
 let retryCalls = 0;
 let holdRetry = false;
 let releaseRetry: (() => void) | undefined;
+let limitStillLoading = false;
 
 mock.module("@/hooks/use-chat", { namedExports: {
   useChat: () => {
@@ -28,7 +29,7 @@ mock.module("@/hooks/use-chat", { namedExports: {
   },
 } });
 mock.module("@/hooks/use-chat-limit", { namedExports: {
-  useChatLimit: () => ({ remaining: 5, limit: 10, isLimitReached: false, increment: () => {}, isInitialized: true }),
+  useChatLimit: () => ({ remaining: 5, limit: 10, isLimitReached: false, increment: () => {}, isInitialized: !limitStillLoading }),
 } });
 mock.module("@/components/ui/scroll-area", { namedExports: {
   ScrollArea: ({ children }: { children: ReactNode }) => createElement("div", null, children),
@@ -57,7 +58,7 @@ for (const name of [
   } });
 }
 mock.module("./chat-input", { namedExports: {
-  ChatInput: () => createElement("textarea", { id: "chat-message" }),
+  ChatInput: ({ disabled }: { disabled?: boolean }) => createElement("textarea", { id: "chat-message", disabled }),
 } });
 mock.module("lucide-react", { namedExports: {
   ArrowDown: () => null, Bot: () => null, WifiOff: () => null,
@@ -119,7 +120,23 @@ test("retry success hands focus to the composer and repeated failure preserves R
     assert.equal(retryAgain.getAttribute("aria-disabled"), "false");
     assert.equal(retryAgain.hasAttribute("aria-hidden"), false);
     assert.equal(document.activeElement === retryAgain, true);
+
+    limitStillLoading = true;
+    retryOutcome = "ready";
+    await render("disabled");
+    const disabledRetry = [...document.querySelectorAll<HTMLButtonElement>("button")]
+      .find((button) => button.textContent === "Retry");
+    assert.ok(disabledRetry);
+    disabledRetry.focus();
+    await act(async () => {
+      disabledRetry.click();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+    const fallback = document.querySelector<HTMLElement>('[role="status"][tabindex="-1"]');
+    assert.ok(fallback);
+    assert.equal(document.activeElement, fallback);
   } finally {
+    limitStillLoading = false;
     await act(async () => root.unmount());
     dom.window.close();
     for (const [key, descriptor] of previous) {
