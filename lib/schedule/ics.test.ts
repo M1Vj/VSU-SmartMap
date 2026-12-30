@@ -430,6 +430,30 @@ test("rejects non-weekly and alternating-week recurrence instead of flattening c
   assert.deepEqual(weekly.courses[0]?.meetings[0]?.days, [1]);
 });
 
+test("accepts valid weekly WKST with interval 1 and rejects invalid or alternating WKST", () => {
+  const make = (rrule: string) => [
+    "BEGIN:VCALENDAR", "BEGIN:VEVENT", "SUMMARY:CS - WKST",
+    "DTSTART;TZID=Asia/Manila:20260105T090000",
+    "DTEND;TZID=Asia/Manila:20260105T100000",
+    `RRULE:${rrule}`, "END:VEVENT", "END:VCALENDAR",
+  ].join("\r\n");
+
+  const accepted = parseScheduleIcs(make("FREQ=WEEKLY;WKST=SU;BYDAY=MO,WE"));
+  assert.equal(accepted.courses.length, 1);
+  assert.equal(accepted.skippedCount, 0);
+  assert.deepEqual(accepted.courses[0]?.meetings[0]?.days, [1, 3]);
+
+  for (const rrule of [
+    "FREQ=WEEKLY;WKST=XX;BYDAY=MO",
+    "FREQ=WEEKLY;INTERVAL=2;WKST=SU;BYDAY=MO",
+  ]) {
+    const parsed = parseScheduleIcs(make(rrule));
+    assert.equal(parsed.courses.length, 0);
+    assert.equal(parsed.skippedCount, 1);
+    assert.match(parsed.warnings[0] ?? "", /recurrence cadence .*unsupported/i);
+  }
+});
+
 test("handles weekly RRULE UNTIL without silently discarding its cutoff", () => {
   const make = (until: string) => [
     "BEGIN:VCALENDAR", "BEGIN:VEVENT", "SUMMARY:CS - Weekly",

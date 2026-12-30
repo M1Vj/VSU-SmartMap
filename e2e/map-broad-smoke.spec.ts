@@ -66,7 +66,7 @@ test.describe("Broad map interaction smoke", () => {
         await route.fulfill({
           status: 200,
           headers: { "content-type": "text/x-component" },
-          body: '1:{"success":true,"data":{"id":"mock-report"}}',
+          body: '0:{"a":"$undefined"}\n1:{"success":true,"data":{"id":"mock-report"}}\n',
         });
         return;
       }

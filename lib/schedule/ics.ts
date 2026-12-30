@@ -430,6 +430,10 @@ function parseRruleCadence(rruleValue: string): {
       } else {
         until = value;
       }
+    } else if (key === "WKST") {
+      if (!Object.prototype.hasOwnProperty.call(CODE_TO_DAY, value)) {
+        unsupportedPart = `WKST=${value}`;
+      }
     } else {
       unsupportedPart = `${key}=${value}`;
     }
