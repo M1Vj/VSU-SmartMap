@@ -442,8 +442,10 @@ test("handles weekly RRULE UNTIL without silently discarding its cutoff", () => 
   const valid = parseScheduleIcs(make("20260228"));
   assert.equal(valid.courses.length, 1);
   assert.equal(valid.skippedCount, 0);
-  assert.match(valid.warnings[0] ?? "", /UNTIL=20260228/);
-  assert.match(valid.warnings[0] ?? "", /will not be retained/);
+  assert.equal(valid.warnings.length, 0);
+  assert.equal(valid.cutoffNotices.length, 1);
+  assert.match(valid.cutoffNotices[0] ?? "", /UNTIL=20260228/);
+  assert.match(valid.cutoffNotices[0] ?? "", /will not be retained/);
 
   for (const until of ["20251231", "20260104", "20260230", "not-a-date", "20260201T250000Z"]) {
     const parsed = parseScheduleIcs(make(until));
@@ -459,7 +461,8 @@ test("handles weekly RRULE UNTIL without silently discarding its cutoff", () => 
     "END:VEVENT", "END:VCALENDAR",
   ].join("\r\n"));
   assert.equal(utc.courses.length, 1);
-  assert.match(utc.warnings[0] ?? "", /UNTIL=20260228T020000Z/);
+  assert.equal(utc.cutoffNotices.length, 1);
+  assert.match(utc.cutoffNotices[0] ?? "", /UNTIL=20260228T020000Z/);
 
   const localStartUtcUntil = parseScheduleIcs([
     "BEGIN:VCALENDAR", "BEGIN:VEVENT", "SUMMARY:CS - Manila Wall Clock",
@@ -470,6 +473,37 @@ test("handles weekly RRULE UNTIL without silently discarding its cutoff", () => 
   ].join("\r\n"));
   assert.equal(localStartUtcUntil.courses.length, 1);
   assert.equal(localStartUtcUntil.skippedCount, 0);
+});
+
+test("rejects an empty RRULE UNTIL as malformed", () => {
+  const result = parseScheduleIcs([
+    "BEGIN:VCALENDAR", "BEGIN:VEVENT", "SUMMARY:CS - Empty cutoff",
+    "DTSTART;TZID=Asia/Manila:20260105T090000",
+    "DTEND;TZID=Asia/Manila:20260105T100000",
+    "RRULE:FREQ=WEEKLY;BYDAY=MO;UNTIL=",
+    "END:VEVENT", "END:VCALENDAR",
+  ].join("\r\n"));
+  assert.equal(result.courses.length, 0);
+  assert.equal(result.skippedCount, 1);
+  assert.match(result.warnings[0] ?? "", /UNTIL value is malformed/);
+});
+
+test("keeps cutoff notices visible beyond the three-warning preview cap", () => {
+  const result = parseScheduleIcs([
+    "BEGIN:VCALENDAR",
+    "BEGIN:VEVENT", "DTSTART;VALUE=DATE:20260801", "DTEND;VALUE=DATE:20260802", "END:VEVENT",
+    "BEGIN:VEVENT", "SUMMARY:Missing End", "DTSTART:20260803T090000", "END:VEVENT",
+    "BEGIN:VEVENT", "SUMMARY:Unsupported Zone", "DTSTART;TZID=America/New_York:20260803T090000", "DTEND;TZID=America/New_York:20260803T100000",
+    "RRULE:FREQ=WEEKLY;BYDAY=MO;UNTIL=20260901", "END:VEVENT",
+    "BEGIN:VEVENT", "SUMMARY:Valid Cutoff", "DTSTART;TZID=Asia/Manila:20260803T090000", "DTEND;TZID=Asia/Manila:20260803T100000",
+    "RRULE:FREQ=WEEKLY;BYDAY=MO;UNTIL=20260901", "END:VEVENT",
+    "END:VCALENDAR",
+  ].join("\r\n"));
+  assert.equal(result.totalEvents, 4);
+  assert.equal(result.warnings.length, 3);
+  assert.equal(result.cutoffNotices.length, 1);
+  assert.match(result.cutoffNotices[0] ?? "", /Valid Cutoff/);
+  assert.match(result.cutoffNotices[0] ?? "", /will not be retained/);
 });
 
 test("a detached override also excludes the weekly master sharing its UID", () => {

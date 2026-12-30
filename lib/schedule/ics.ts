@@ -26,6 +26,7 @@ export interface ScheduleIcsEventPreview {
 export interface ScheduleIcsImportResult {
   courses: ScheduleCourse[];
   warnings: string[];
+  cutoffNotices: string[];
   skippedCount: number;
   totalEvents: number;
 }
@@ -568,6 +569,7 @@ export function parseScheduleIcs(
     return {
       courses: [],
       warnings: ["The selected ICS file is empty."],
+      cutoffNotices: [],
       skippedCount: 0,
       totalEvents: 0,
     };
@@ -576,6 +578,7 @@ export function parseScheduleIcs(
     return {
       courses: [],
       warnings: ["The selected ICS file is too large."],
+      cutoffNotices: [],
       skippedCount: 0,
       totalEvents: 0,
     };
@@ -588,6 +591,7 @@ export function parseScheduleIcs(
   const lines = unfolded.split("\n");
 
   const warnings: string[] = [];
+  const cutoffNotices: string[] = [];
   let skippedCount = 0;
   let totalEvents = 0;
 
@@ -595,6 +599,7 @@ export function parseScheduleIcs(
     return {
       courses: [],
       warnings: ["This file does not look like a valid iCalendar (.ics) file."],
+      cutoffNotices: [],
       skippedCount: 0,
       totalEvents: 0,
     };
@@ -668,12 +673,14 @@ export function parseScheduleIcs(
     return {
       courses: [],
       warnings: ["No calendar events (VEVENT) were found in this file."],
+      cutoffNotices: [],
       skippedCount: 0,
       totalEvents: 0,
     };
   }
 
   interface GroupedCourse {
+    cutoffNotices: string[];
     code: string;
     title: string;
     instructor?: string;
@@ -735,8 +742,8 @@ export function parseScheduleIcs(
 
     const startVal = parsedStart.value;
     const endVal = parsedEnd.value;
-    const parsedUntil = cadence?.until ? parseRruleUntil(cadence.until) : undefined;
-    if (cadence?.untilError || (cadence?.until && !parsedUntil)) {
+    const parsedUntil = cadence?.until !== undefined ? parseRruleUntil(cadence.until) : undefined;
+    if (cadence?.untilError || (cadence?.until !== undefined && !parsedUntil)) {
       skippedCount += 1;
       warnings.push(`Skipped "${rawSummary}" because its RRULE UNTIL value is malformed.`);
       continue;
@@ -755,7 +762,6 @@ export function parseScheduleIcs(
         warnings.push(`Skipped "${rawSummary}" because its RRULE UNTIL cutoff is before DTSTART.`);
         continue;
       }
-      warnings.push(`Imported "${rawSummary}" with RRULE UNTIL=${parsedUntil.raw}; SmartMap stores weekly meeting slots without an end date, so this recurrence cutoff will not be retained.`);
     }
     const startTz = startVal.tzid?.trim();
     const endTz = endVal.tzid?.trim();
@@ -838,6 +844,7 @@ export function parseScheduleIcs(
         continue;
       }
       targetGroup = {
+        cutoffNotices: [],
         code,
         title,
         ...(instructor ? { instructor } : {}),
@@ -851,6 +858,9 @@ export function parseScheduleIcs(
       if (!targetGroup.notes && notes) targetGroup.notes = notes;
     }
 
+    if (parsedUntil) {
+      targetGroup.cutoffNotices.push(`Imported "${rawSummary}" with RRULE UNTIL=${parsedUntil.raw}; SmartMap stores weekly meeting slots without an end date, so this recurrence cutoff will not be retained.`);
+    }
     const duplicateMeeting = targetGroup.meetings.some(
       (m) =>
         m.startMinute === startMinute &&
@@ -897,6 +907,7 @@ export function parseScheduleIcs(
           now,
         ),
       );
+      cutoffNotices.push(...group.cutoffNotices);
     } catch {
       skippedCount += 1;
       warnings.push(`Skipped "${group.code} - ${group.title}" because it failed schedule validation.`);
@@ -906,6 +917,7 @@ export function parseScheduleIcs(
   return {
     courses,
     warnings,
+    cutoffNotices,
     skippedCount,
     totalEvents,
   };

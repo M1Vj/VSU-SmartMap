@@ -270,6 +270,9 @@ export function ScheduleTransferDialog({
                   {icsImportPreview.warnings.slice(0, 3).map((warning, index) => (
                     <p key={index} className="break-words text-sm">{warning}</p>
                   ))}
+                  {icsImportPreview.cutoffNotices.map((notice, index) => (
+                    <p key={`cutoff-${index}`} role="alert" className="break-words text-sm text-amber-700 dark:text-amber-400">{notice}</p>
+                  ))}
                   {icsImportPreview.skippedCount > 0 ? (
                     <p className="mt-1 text-xs text-amber-700 dark:text-amber-400">
                       Skipped {icsImportPreview.skippedCount}{" "}
