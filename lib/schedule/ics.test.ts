@@ -475,6 +475,20 @@ test("handles weekly RRULE UNTIL without silently discarding its cutoff", () => 
   assert.equal(localStartUtcUntil.skippedCount, 0);
 });
 
+
+test("rejects a duplicate empty RRULE UNTIL as malformed", () => {
+  const result = parseScheduleIcs([
+    "BEGIN:VCALENDAR", "BEGIN:VEVENT", "SUMMARY:CS - Duplicate empty cutoff",
+    "DTSTART;TZID=Asia/Manila:20260105T090000",
+    "DTEND;TZID=Asia/Manila:20260105T100000",
+    "RRULE:FREQ=WEEKLY;BYDAY=MO;UNTIL=20260901;UNTIL=",
+    "END:VEVENT", "END:VCALENDAR",
+  ].join("\r\n"));
+  assert.equal(result.courses.length, 0);
+  assert.equal(result.skippedCount, 1);
+  assert.match(result.warnings[0] ?? "", /UNTIL value is malformed/);
+});
+
 test("rejects an empty RRULE UNTIL as malformed", () => {
   const result = parseScheduleIcs([
     "BEGIN:VCALENDAR", "BEGIN:VEVENT", "SUMMARY:CS - Empty cutoff",

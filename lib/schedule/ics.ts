@@ -743,7 +743,7 @@ export function parseScheduleIcs(
     const startVal = parsedStart.value;
     const endVal = parsedEnd.value;
     const parsedUntil = cadence?.until !== undefined ? parseRruleUntil(cadence.until) : undefined;
-    if (cadence?.untilError || (cadence?.until !== undefined && !parsedUntil)) {
+    if (cadence?.untilError !== undefined || (cadence?.until !== undefined && !parsedUntil)) {
       skippedCount += 1;
       warnings.push(`Skipped "${rawSummary}" because its RRULE UNTIL value is malformed.`);
       continue;
