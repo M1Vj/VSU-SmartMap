@@ -366,3 +366,192 @@ test("parseScheduleIcs gracefully handles empty, invalid, and all-day events", (
   assert.equal(result.courses.length, 1);
   assert.equal(result.warnings.length, 2);
 });
+
+test("preserves delimiter-containing SmartMap course identity", () => {
+  const course = { ...BASE, code: "CS - LAB", title: "Intro - Computing" };
+  const parsed = parseScheduleIcs(exportScheduleIcs([course], OPTIONS));
+  assert.equal(parsed.courses[0]?.code, course.code);
+  assert.equal(parsed.courses[0]?.title, course.title);
+});
+
+test("rejects unsupported and mixed time zones and skips recurrence exceptions", () => {
+  const make = (start: string, end: string, extra = "") => [
+    "BEGIN:VCALENDAR", "BEGIN:VEVENT", "SUMMARY:CS - Intro", start, end, extra,
+    "END:VEVENT", "END:VCALENDAR",
+  ].filter(Boolean).join("\r\n");
+  for (const input of [
+    make("DTSTART;TZID=America/New_York:20260105T090000", "DTEND;TZID=America/New_York:20260105T100000"),
+    make("DTSTART:20260105T090000Z", "DTEND:20260105T100000"),
+    make("DTSTART:20260105T090000", "DTEND:20260105T100000", "EXDATE:20260112T090000"),
+    make("DTSTART:20260105T090000", "DTEND:20260105T100000", "RDATE:20260112T090000"),
+    make("DTSTART:20260105T090000", "DTEND:20260105T100000", "RECURRENCE-ID:20260112T090000"),
+  ]) {
+    const parsed = parseScheduleIcs(input);
+    assert.equal(parsed.courses.length, 0);
+    assert.equal(parsed.skippedCount, 1);
+    assert.equal(parsed.warnings.length, 1);
+  }
+});
+
+test("shifts UTC BYDAY entries into the Manila weekday", () => {
+  const parsed = parseScheduleIcs([
+    "BEGIN:VCALENDAR", "BEGIN:VEVENT", "SUMMARY:CS - Intro",
+    "DTSTART:20260105T170000Z", "DTEND:20260105T180000Z",
+    "RRULE:FREQ=WEEKLY;BYDAY=MO,WE", "END:VEVENT", "END:VCALENDAR",
+  ].join("\r\n"));
+  assert.deepEqual(parsed.courses[0]?.meetings[0]?.days, [2, 4]);
+  assert.equal(parsed.courses[0]?.meetings[0]?.startMinute, 60);
+});
+
+test("rejects non-weekly and alternating-week recurrence instead of flattening cadence", () => {
+  const make = (rrule: string) => [
+    "BEGIN:VCALENDAR", "BEGIN:VEVENT", "SUMMARY:CS - Recurrence",
+    "DTSTART;TZID=Asia/Manila:20260105T090000",
+    "DTEND;TZID=Asia/Manila:20260105T100000",
+    `RRULE:${rrule}`, "END:VEVENT", "END:VCALENDAR",
+  ].join("\r\n");
+
+  for (const rrule of [
+    "FREQ=WEEKLY;INTERVAL=2;BYDAY=MO",
+    "FREQ=DAILY;BYDAY=MO",
+    "FREQ=MONTHLY;BYDAY=MO",
+    "FREQ=YEARLY;BYDAY=MO",
+    "FREQ=WEEKLY;BYDAY=1MO",
+    "FREQ=WEEKLY;BYDAY=MO;BYMONTH=1",
+  ]) {
+    const parsed = parseScheduleIcs(make(rrule));
+    assert.equal(parsed.courses.length, 0);
+    assert.equal(parsed.skippedCount, 1);
+    assert.match(parsed.warnings[0] ?? "", /recurrence cadence .*unsupported/i);
+  }
+
+  const weekly = parseScheduleIcs(make("FREQ=WEEKLY;BYDAY=MO"));
+  assert.equal(weekly.skippedCount, 0);
+  assert.deepEqual(weekly.courses[0]?.meetings[0]?.days, [1]);
+});
+
+test("accepts valid weekly WKST with interval 1 and rejects invalid or alternating WKST", () => {
+  const make = (rrule: string) => [
+    "BEGIN:VCALENDAR", "BEGIN:VEVENT", "SUMMARY:CS - WKST",
+    "DTSTART;TZID=Asia/Manila:20260105T090000",
+    "DTEND;TZID=Asia/Manila:20260105T100000",
+    `RRULE:${rrule}`, "END:VEVENT", "END:VCALENDAR",
+  ].join("\r\n");
+
+  const accepted = parseScheduleIcs(make("FREQ=WEEKLY;WKST=SU;BYDAY=MO,WE"));
+  assert.equal(accepted.courses.length, 1);
+  assert.equal(accepted.skippedCount, 0);
+  assert.deepEqual(accepted.courses[0]?.meetings[0]?.days, [1, 3]);
+
+  for (const rrule of [
+    "FREQ=WEEKLY;WKST=XX;BYDAY=MO",
+    "FREQ=WEEKLY;INTERVAL=2;WKST=SU;BYDAY=MO",
+  ]) {
+    const parsed = parseScheduleIcs(make(rrule));
+    assert.equal(parsed.courses.length, 0);
+    assert.equal(parsed.skippedCount, 1);
+    assert.match(parsed.warnings[0] ?? "", /recurrence cadence .*unsupported/i);
+  }
+});
+
+test("handles weekly RRULE UNTIL without silently discarding its cutoff", () => {
+  const make = (until: string) => [
+    "BEGIN:VCALENDAR", "BEGIN:VEVENT", "SUMMARY:CS - Weekly",
+    "DTSTART;TZID=Asia/Manila:20260105T090000",
+    "DTEND;TZID=Asia/Manila:20260105T100000",
+    `RRULE:FREQ=WEEKLY;BYDAY=MO;UNTIL=${until}`,
+    "END:VEVENT", "END:VCALENDAR",
+  ].join("\r\n");
+
+  const valid = parseScheduleIcs(make("20260228"));
+  assert.equal(valid.courses.length, 1);
+  assert.equal(valid.skippedCount, 0);
+  assert.equal(valid.warnings.length, 0);
+  assert.equal(valid.cutoffNotices.length, 1);
+  assert.match(valid.cutoffNotices[0] ?? "", /UNTIL=20260228/);
+  assert.match(valid.cutoffNotices[0] ?? "", /will not be retained/);
+
+  for (const until of ["20251231", "20260104", "20260230", "not-a-date", "20260201T250000Z"]) {
+    const parsed = parseScheduleIcs(make(until));
+    assert.equal(parsed.courses.length, 0, until);
+    assert.equal(parsed.skippedCount, 1, until);
+    assert.match(parsed.warnings[0] ?? "", /UNTIL/);
+  }
+
+  const utc = parseScheduleIcs([
+    "BEGIN:VCALENDAR", "BEGIN:VEVENT", "SUMMARY:CS - UTC Weekly",
+    "DTSTART:20260105T010000Z", "DTEND:20260105T020000Z",
+    "RRULE:FREQ=WEEKLY;BYDAY=MO;UNTIL=20260228T020000Z",
+    "END:VEVENT", "END:VCALENDAR",
+  ].join("\r\n"));
+  assert.equal(utc.courses.length, 1);
+  assert.equal(utc.cutoffNotices.length, 1);
+  assert.match(utc.cutoffNotices[0] ?? "", /UNTIL=20260228T020000Z/);
+
+  const localStartUtcUntil = parseScheduleIcs([
+    "BEGIN:VCALENDAR", "BEGIN:VEVENT", "SUMMARY:CS - Manila Wall Clock",
+    "DTSTART;TZID=Asia/Manila:20260105T090000",
+    "DTEND;TZID=Asia/Manila:20260105T100000",
+    "RRULE:FREQ=WEEKLY;BYDAY=MO;UNTIL=20260105T013000Z",
+    "END:VEVENT", "END:VCALENDAR",
+  ].join("\r\n"));
+  assert.equal(localStartUtcUntil.courses.length, 1);
+  assert.equal(localStartUtcUntil.skippedCount, 0);
+});
+
+
+test("rejects a duplicate empty RRULE UNTIL as malformed", () => {
+  const result = parseScheduleIcs([
+    "BEGIN:VCALENDAR", "BEGIN:VEVENT", "SUMMARY:CS - Duplicate empty cutoff",
+    "DTSTART;TZID=Asia/Manila:20260105T090000",
+    "DTEND;TZID=Asia/Manila:20260105T100000",
+    "RRULE:FREQ=WEEKLY;BYDAY=MO;UNTIL=20260901;UNTIL=",
+    "END:VEVENT", "END:VCALENDAR",
+  ].join("\r\n"));
+  assert.equal(result.courses.length, 0);
+  assert.equal(result.skippedCount, 1);
+  assert.match(result.warnings[0] ?? "", /UNTIL value is malformed/);
+});
+
+test("rejects an empty RRULE UNTIL as malformed", () => {
+  const result = parseScheduleIcs([
+    "BEGIN:VCALENDAR", "BEGIN:VEVENT", "SUMMARY:CS - Empty cutoff",
+    "DTSTART;TZID=Asia/Manila:20260105T090000",
+    "DTEND;TZID=Asia/Manila:20260105T100000",
+    "RRULE:FREQ=WEEKLY;BYDAY=MO;UNTIL=",
+    "END:VEVENT", "END:VCALENDAR",
+  ].join("\r\n"));
+  assert.equal(result.courses.length, 0);
+  assert.equal(result.skippedCount, 1);
+  assert.match(result.warnings[0] ?? "", /UNTIL value is malformed/);
+});
+
+test("keeps cutoff notices visible beyond the three-warning preview cap", () => {
+  const result = parseScheduleIcs([
+    "BEGIN:VCALENDAR",
+    "BEGIN:VEVENT", "DTSTART;VALUE=DATE:20260801", "DTEND;VALUE=DATE:20260802", "END:VEVENT",
+    "BEGIN:VEVENT", "SUMMARY:Missing End", "DTSTART:20260803T090000", "END:VEVENT",
+    "BEGIN:VEVENT", "SUMMARY:Unsupported Zone", "DTSTART;TZID=America/New_York:20260803T090000", "DTEND;TZID=America/New_York:20260803T100000",
+    "RRULE:FREQ=WEEKLY;BYDAY=MO;UNTIL=20260901", "END:VEVENT",
+    "BEGIN:VEVENT", "SUMMARY:Valid Cutoff", "DTSTART;TZID=Asia/Manila:20260803T090000", "DTEND;TZID=Asia/Manila:20260803T100000",
+    "RRULE:FREQ=WEEKLY;BYDAY=MO;UNTIL=20260901", "END:VEVENT",
+    "END:VCALENDAR",
+  ].join("\r\n"));
+  assert.equal(result.totalEvents, 4);
+  assert.equal(result.warnings.length, 3);
+  assert.equal(result.cutoffNotices.length, 1);
+  assert.match(result.cutoffNotices[0] ?? "", /Valid Cutoff/);
+  assert.match(result.cutoffNotices[0] ?? "", /will not be retained/);
+});
+
+test("a detached override also excludes the weekly master sharing its UID", () => {
+  const result = parseScheduleIcs([
+    "BEGIN:VCALENDAR", "BEGIN:VEVENT", "UID:lab", "SUMMARY:CS Lab",
+    "DTSTART:20260105T090000", "DTEND:20260105T100000", "RRULE:FREQ=WEEKLY;BYDAY=MO",
+    "END:VEVENT", "BEGIN:VEVENT", "UID:lab", "SUMMARY:Moved lab",
+    "RECURRENCE-ID:20260112T090000", "DTSTART:20260113T090000", "DTEND:20260113T100000",
+    "END:VEVENT", "END:VCALENDAR",
+  ].join("\r\n"));
+  assert.equal(result.skippedCount, 2);
+  assert.deepEqual(result.courses, []);
+});

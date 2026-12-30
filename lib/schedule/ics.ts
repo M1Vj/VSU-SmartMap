@@ -26,9 +26,13 @@ export interface ScheduleIcsEventPreview {
 export interface ScheduleIcsImportResult {
   courses: ScheduleCourse[];
   warnings: string[];
+  cutoffNotices: string[];
   skippedCount: number;
   totalEvents: number;
 }
+
+const ICS_CODE_PROPERTY = "X-VSU-SMARTMAP-CODE";
+const ICS_TITLE_PROPERTY = "X-VSU-SMARTMAP-TITLE";
 
 const DAY_CODES: Readonly<Record<IsoWeekday, string>> = {
   1: "MO",
@@ -223,6 +227,8 @@ export function exportScheduleIcs(
       `DTEND;TZID=Asia/Manila:${compactDate(meetingEndDate)}T${localTime(meeting.endMinute)}`,
       `RRULE:FREQ=WEEKLY;BYDAY=${meeting.days.map((day) => DAY_CODES[day]).join(",")};UNTIL=${until}`,
       `SUMMARY:${escapeText(`${course.code} - ${course.title}`)}`,
+      `${ICS_CODE_PROPERTY}:${escapeText(course.code)}`,
+      `${ICS_TITLE_PROPERTY}:${escapeText(course.title)}`,
       ...(description ? [`DESCRIPTION:${escapeText(description)}`] : []),
       `LOCATION:${escapeText(meeting.locationLabel?.trim() || "Campus facility")}`,
       "END:VEVENT",
@@ -384,22 +390,108 @@ function parseIcsDateTime(
   };
 }
 
-function parseRruleDays(rruleValue: string): IsoWeekday[] {
+function parseRruleCadence(rruleValue: string): {
+  supported: boolean;
+  days: IsoWeekday[];
+  reason?: string;
+  until?: string;
+  untilError?: string;
+} {
   const parts = rruleValue.split(";");
+  let frequency: string | undefined;
+  let interval = 1;
+  let days: IsoWeekday[] = [];
+  let unsupportedPart: string | undefined;
+  let until: string | undefined;
+  let untilError: string | undefined;
   for (const part of parts) {
     const eq = part.indexOf("=");
     if (eq <= 0) continue;
-    if (part.slice(0, eq).trim().toUpperCase() !== "BYDAY") continue;
-    const rawDays = part.slice(eq + 1).split(",");
-    const parsed: IsoWeekday[] = [];
-    for (const token of rawDays) {
-      const match = /([A-Z]{2})$/.exec(token.trim().toUpperCase());
-      const day = match ? CODE_TO_DAY[match[1]!] : undefined;
-      if (day) parsed.push(day);
+    const key = part.slice(0, eq).trim().toUpperCase();
+    const value = part.slice(eq + 1).trim().toUpperCase();
+    if (key === "FREQ") {
+      frequency = value;
+    } else if (key === "INTERVAL") {
+      interval = Number(value);
+    } else if (key === "BYDAY") {
+      const parsed: IsoWeekday[] = [];
+      for (const token of value.split(",")) {
+        const normalizedToken = token.trim();
+        const day = /^[A-Z]{2}$/.test(normalizedToken)
+          ? CODE_TO_DAY[normalizedToken]
+          : undefined;
+        if (day) parsed.push(day);
+        else unsupportedPart = `BYDAY=${value}`;
+      }
+      days = [...new Set(parsed)].sort((a, b) => a - b);
+    } else if (key === "UNTIL") {
+      if (until !== undefined) {
+        untilError = value;
+      } else {
+        until = value;
+      }
+    } else if (key === "WKST") {
+      if (!Object.prototype.hasOwnProperty.call(CODE_TO_DAY, value)) {
+        unsupportedPart = `WKST=${value}`;
+      }
+    } else {
+      unsupportedPart = `${key}=${value}`;
     }
-    return [...new Set(parsed)].sort((a, b) => a - b);
   }
-  return [];
+  if (unsupportedPart) {
+    return { supported: false, days, reason: unsupportedPart, until, untilError };
+  }
+  if (frequency !== "WEEKLY") {
+    return { supported: false, days, reason: `FREQ=${frequency ?? "(missing)"}`, until, untilError };
+  }
+  if (!Number.isInteger(interval) || interval !== 1) {
+    return { supported: false, days, reason: `INTERVAL=${String(interval)}`, until, untilError };
+  }
+  return { supported: true, days, until, untilError };
+}
+
+interface ParsedRruleUntil {
+  raw: string;
+  dateOnly: boolean;
+  isUtc: boolean;
+  utcMs: number;
+  year: number;
+  month: number;
+  day: number;
+}
+
+function parseRruleUntil(value: string): ParsedRruleUntil | null {
+  const raw = value.trim().toUpperCase();
+  const dateOnlyMatch = /^(\d{4})(\d{2})(\d{2})$/.exec(raw);
+  const dateTimeMatch = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(Z)?$/.exec(raw);
+  if (!dateOnlyMatch && !dateTimeMatch) return null;
+  const year = Number((dateOnlyMatch ?? dateTimeMatch)![1]);
+  const month = Number((dateOnlyMatch ?? dateTimeMatch)![2]);
+  const day = Number((dateOnlyMatch ?? dateTimeMatch)![3]);
+  const hour = dateTimeMatch ? Number(dateTimeMatch[4]) : 0;
+  const minute = dateTimeMatch ? Number(dateTimeMatch[5]) : 0;
+  const second = dateTimeMatch ? Number(dateTimeMatch[6]) : 0;
+  if (hour > 23 || minute > 59 || second > 59) return null;
+  const date = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+  if (
+    date.getUTCFullYear() !== year ||
+    date.getUTCMonth() !== month - 1 ||
+    date.getUTCDate() !== day
+  ) return null;
+  return {
+    raw,
+    dateOnly: Boolean(dateOnlyMatch),
+    isUtc: Boolean(dateTimeMatch?.[7]),
+    utcMs: date.getTime(),
+    year,
+    month,
+    day,
+  };
+}
+
+function shiftWeekdays(days: readonly IsoWeekday[], offset: number): IsoWeekday[] {
+  return [...new Set(days.map((day) => (((day - 1 + offset) % 7 + 7) % 7 + 1) as IsoWeekday))]
+    .sort((a, b) => a - b);
 }
 
 function splitSummary(summary: string): { code: string; title: string } {
@@ -422,6 +514,21 @@ function splitSummary(summary: string): { code: string; title: string } {
     code: (firstToken.slice(0, SCHEDULE_LIMITS.code).trim() || "COURSE"),
     title: trimmed.slice(0, SCHEDULE_LIMITS.title).trim(),
   };
+}
+
+function explicitIdentity(
+  code: string | undefined,
+  title: string | undefined,
+): { code: string; title: string } | undefined {
+  const normalizedCode = code?.trim() ?? "";
+  const normalizedTitle = title?.trim() ?? "";
+  if (
+    normalizedCode.length === 0 ||
+    normalizedTitle.length === 0 ||
+    normalizedCode.length > SCHEDULE_LIMITS.code ||
+    normalizedTitle.length > SCHEDULE_LIMITS.title
+  ) return undefined;
+  return { code: normalizedCode, title: normalizedTitle };
 }
 
 function parseDescription(description: string): {
@@ -466,6 +573,7 @@ export function parseScheduleIcs(
     return {
       courses: [],
       warnings: ["The selected ICS file is empty."],
+      cutoffNotices: [],
       skippedCount: 0,
       totalEvents: 0,
     };
@@ -474,6 +582,7 @@ export function parseScheduleIcs(
     return {
       courses: [],
       warnings: ["The selected ICS file is too large."],
+      cutoffNotices: [],
       skippedCount: 0,
       totalEvents: 0,
     };
@@ -486,6 +595,7 @@ export function parseScheduleIcs(
   const lines = unfolded.split("\n");
 
   const warnings: string[] = [];
+  const cutoffNotices: string[] = [];
   let skippedCount = 0;
   let totalEvents = 0;
 
@@ -493,16 +603,23 @@ export function parseScheduleIcs(
     return {
       courses: [],
       warnings: ["This file does not look like a valid iCalendar (.ics) file."],
+      cutoffNotices: [],
       skippedCount: 0,
       totalEvents: 0,
     };
   }
 
   interface RawEvent {
+    uid?: ParsedIcsProperty;
     summary?: ParsedIcsProperty;
+    code?: ParsedIcsProperty;
+    title?: ParsedIcsProperty;
     dtstart?: ParsedIcsProperty;
     dtend?: ParsedIcsProperty;
     rrule?: ParsedIcsProperty;
+    exdate?: ParsedIcsProperty;
+    rdate?: ParsedIcsProperty;
+    recurrenceId?: ParsedIcsProperty;
     location?: ParsedIcsProperty;
     description?: ParsedIcsProperty;
   }
@@ -541,10 +658,16 @@ export function parseScheduleIcs(
 
     const prop = parseIcsLine(rawLine);
     if (!prop) continue;
-    if (prop.name === "SUMMARY") currentEvent.summary = prop;
+    if (prop.name === "UID") currentEvent.uid = prop;
+    else if (prop.name === "SUMMARY") currentEvent.summary = prop;
+    else if (prop.name === ICS_CODE_PROPERTY) currentEvent.code = prop;
+    else if (prop.name === ICS_TITLE_PROPERTY) currentEvent.title = prop;
     else if (prop.name === "DTSTART") currentEvent.dtstart = prop;
     else if (prop.name === "DTEND") currentEvent.dtend = prop;
     else if (prop.name === "RRULE") currentEvent.rrule = prop;
+    else if (prop.name === "EXDATE") currentEvent.exdate = prop;
+    else if (prop.name === "RDATE") currentEvent.rdate = prop;
+    else if (prop.name === "RECURRENCE-ID") currentEvent.recurrenceId = prop;
     else if (prop.name === "LOCATION") currentEvent.location = prop;
     else if (prop.name === "DESCRIPTION") currentEvent.description = prop;
   }
@@ -554,12 +677,14 @@ export function parseScheduleIcs(
     return {
       courses: [],
       warnings: ["No calendar events (VEVENT) were found in this file."],
+      cutoffNotices: [],
       skippedCount: 0,
       totalEvents: 0,
     };
   }
 
   interface GroupedCourse {
+    cutoffNotices: string[];
     code: string;
     title: string;
     instructor?: string;
@@ -575,12 +700,31 @@ export function parseScheduleIcs(
   const grouped: GroupedCourse[] = [];
   const groupIndexByKey = new Map<string, number>();
 
+  // An override can follow its master. Do not silently import that master as
+  // an uninterrupted weekly series when an occurrence has moved or vanished.
+  const overridden = new Set(rawEvents.flatMap((event) =>
+    event.recurrenceId && event.uid?.value ? [event.uid.value] : [],
+  ));
   for (const event of rawEvents) {
     const rawSummary = event.summary ? unescapeIcsText(event.summary.value).trim() : "";
     if (!rawSummary) {
       skippedCount += 1;
       warnings.push("Skipped an event without a summary title.");
       continue;
+    }
+    if (event.exdate || event.rdate || event.recurrenceId || (event.uid && overridden.has(event.uid.value))) {
+      skippedCount += 1;
+      const kind = event.recurrenceId ? "a dated recurrence override" : "date-specific recurrence exceptions";
+      warnings.push(`Skipped "${rawSummary}" because ${kind} cannot be represented in a weekly schedule.`);
+      continue;
+    }
+    const cadence = event.rrule ? parseRruleCadence(event.rrule.value) : undefined;
+    if (cadence) {
+      if (!cadence.supported) {
+        skippedCount += 1;
+        warnings.push(`Skipped "${rawSummary}" because recurrence cadence ${cadence.reason} is unsupported. Only weekly events with interval 1 can be represented without changing their schedule.`);
+        continue;
+      }
     }
     if (!event.dtstart || !event.dtend) {
       skippedCount += 1;
@@ -602,6 +746,41 @@ export function parseScheduleIcs(
 
     const startVal = parsedStart.value;
     const endVal = parsedEnd.value;
+    const parsedUntil = cadence?.until !== undefined ? parseRruleUntil(cadence.until) : undefined;
+    if (cadence?.untilError !== undefined || (cadence?.until !== undefined && !parsedUntil)) {
+      skippedCount += 1;
+      warnings.push(`Skipped "${rawSummary}" because its RRULE UNTIL value is malformed.`);
+      continue;
+    }
+    if (parsedUntil) {
+      const startDateOnly = `${startVal.year}${String(startVal.month).padStart(2, "0")}${String(startVal.day).padStart(2, "0")}`;
+      const untilDateOnly = `${parsedUntil.year}${String(parsedUntil.month).padStart(2, "0")}${String(parsedUntil.day).padStart(2, "0")}`;
+      const untilComparableMs = parsedUntil.isUtc !== startVal.isUtc
+        ? parsedUntil.utcMs + (startVal.isUtc ? -8 : 8) * 60 * 60 * 1000
+        : parsedUntil.utcMs;
+      const expired = parsedUntil.dateOnly
+        ? untilDateOnly < startDateOnly
+        : untilComparableMs < startVal.utcMs;
+      if (expired) {
+        skippedCount += 1;
+        warnings.push(`Skipped "${rawSummary}" because its RRULE UNTIL cutoff is before DTSTART.`);
+        continue;
+      }
+    }
+    const startTz = startVal.tzid?.trim();
+    const endTz = endVal.tzid?.trim();
+    const supportedManila = (value: string | undefined) =>
+      !value || value === "Asia/Manila";
+    if (!supportedManila(startTz) || !supportedManila(endTz)) {
+      skippedCount += 1;
+      warnings.push(`Skipped "${rawSummary}" because its time zone is unsupported. Use UTC, Asia/Manila, or floating Manila time.`);
+      continue;
+    }
+    if (startVal.isUtc !== endVal.isUtc) {
+      skippedCount += 1;
+      warnings.push(`Skipped "${rawSummary}" because its start and end use mixed UTC and local time frames.`);
+      continue;
+    }
     let startMinute: number;
     let endMinute: number;
     let fallbackWeekday: IsoWeekday;
@@ -632,9 +811,18 @@ export function parseScheduleIcs(
       continue;
     }
 
-    const rruleDays = event.rrule ? parseRruleDays(event.rrule.value) : [];
-    const days = rruleDays.length > 0 ? rruleDays : [fallbackWeekday];
-    const { code, title } = splitSummary(rawSummary);
+    const rruleDays = cadence?.days ?? [];
+    const utcWeekday = new Date(startVal.utcMs).getUTCDay() || 7;
+    const days = rruleDays.length > 0
+      ? startVal.isUtc
+        ? shiftWeekdays(rruleDays, fallbackWeekday - utcWeekday)
+        : rruleDays
+      : [fallbackWeekday];
+    const identity = explicitIdentity(
+      event.code ? unescapeIcsText(event.code.value) : undefined,
+      event.title ? unescapeIcsText(event.title.value) : undefined,
+    );
+    const { code, title } = identity ?? splitSummary(rawSummary);
     const { instructor, notes } = event.description
       ? parseDescription(unescapeIcsText(event.description.value))
       : {};
@@ -660,6 +848,7 @@ export function parseScheduleIcs(
         continue;
       }
       targetGroup = {
+        cutoffNotices: [],
         code,
         title,
         ...(instructor ? { instructor } : {}),
@@ -673,6 +862,9 @@ export function parseScheduleIcs(
       if (!targetGroup.notes && notes) targetGroup.notes = notes;
     }
 
+    if (parsedUntil) {
+      targetGroup.cutoffNotices.push(`Imported "${rawSummary}" with RRULE UNTIL=${parsedUntil.raw}; SmartMap stores weekly meeting slots without an end date, so this recurrence cutoff will not be retained.`);
+    }
     const duplicateMeeting = targetGroup.meetings.some(
       (m) =>
         m.startMinute === startMinute &&
@@ -719,6 +911,7 @@ export function parseScheduleIcs(
           now,
         ),
       );
+      cutoffNotices.push(...group.cutoffNotices);
     } catch {
       skippedCount += 1;
       warnings.push(`Skipped "${group.code} - ${group.title}" because it failed schedule validation.`);
@@ -728,6 +921,7 @@ export function parseScheduleIcs(
   return {
     courses,
     warnings,
+    cutoffNotices,
     skippedCount,
     totalEvents,
   };

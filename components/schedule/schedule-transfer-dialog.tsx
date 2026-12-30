@@ -29,6 +29,7 @@ function download(contents: string, filename: string, type: string) {
 }
 
 export type ScheduleTransferImportSource = "json" | "ics";
+type TransferErrorSource = "json" | "ics" | "export";
 
 export function ScheduleTransferDialog({
   open,
@@ -50,7 +51,7 @@ export function ScheduleTransferDialog({
   const [termEnd, setTermEnd] = useState(() =>
     defaultScheduleTermEnd(formatManilaCivilDate(new Date()), DEFAULT_ICS_TERM_DAYS),
   );
-  const [error, setError] = useState("");
+  const [error, setError] = useState<{ source: TransferErrorSource; message: string } | null>(null);
   const [icsImportPreview, setIcsImportPreview] = useState<ScheduleIcsImportResult | null>(null);
   const readVersion = useRef(0);
 
@@ -63,7 +64,7 @@ export function ScheduleTransferDialog({
     const currentManilaDate = formatManilaCivilDate(new Date());
     setTermStart(currentManilaDate);
     setTermEnd(defaultScheduleTermEnd(currentManilaDate, DEFAULT_ICS_TERM_DAYS));
-    setError("");
+    setError(null);
     setIcsImportPreview(null);
   }, [open]);
 
@@ -75,7 +76,7 @@ export function ScheduleTransferDialog({
   const selectJsonFile = async (file?: File) => {
     if (!file) return;
     const version = ++readVersion.current;
-    setError("");
+    setError(null);
     setIcsImportPreview(null);
     try {
       assertScheduleFileSize(file.size);
@@ -84,14 +85,14 @@ export function ScheduleTransferDialog({
       onRestoreReady(parseScheduleBackup(contents), "json");
     } catch (cause) {
       if (readVersion.current !== version) return;
-      setError(cause instanceof Error ? cause.message : "Unable to read this backup.");
+      setError({ source: "json", message: cause instanceof Error ? cause.message : "Unable to read this backup." });
     }
   };
 
   const selectIcsFile = async (file?: File) => {
     if (!file) return;
     const version = ++readVersion.current;
-    setError("");
+    setError(null);
     setIcsImportPreview(null);
     try {
       assertScheduleFileSize(file.size);
@@ -99,21 +100,21 @@ export function ScheduleTransferDialog({
       if (readVersion.current !== version) return;
       const parsed = parseScheduleIcs(contents);
       if (parsed.courses.length === 0) {
-        setError(
-          parsed.warnings[0] ??
-            "No timed class events were found in this calendar file.",
-        );
+        setError({
+          source: "ics",
+          message: parsed.warnings[0] ?? "No timed class events were found in this calendar file.",
+        });
         return;
       }
       setIcsImportPreview(parsed);
     } catch (cause) {
       if (readVersion.current !== version) return;
-      setError(cause instanceof Error ? cause.message : "Unable to read this calendar file.");
+      setError({ source: "ics", message: cause instanceof Error ? cause.message : "Unable to read this calendar file." });
     }
   };
 
   const downloadJson = () => {
-    setError("");
+    setError(null);
     try {
       download(
         exportScheduleBackup(courses),
@@ -121,16 +122,12 @@ export function ScheduleTransferDialog({
         "application/json",
       );
     } catch (cause) {
-      setError(
-        cause instanceof Error
-          ? cause.message
-          : "Unable to create this schedule backup.",
-      );
+      setError({ source: "json", message: cause instanceof Error ? cause.message : "Unable to create this schedule backup." });
     }
   };
 
   const downloadIcs = () => {
-    setError("");
+    setError(null);
     try {
       download(
         exportScheduleIcs(courses, {
@@ -142,9 +139,7 @@ export function ScheduleTransferDialog({
         "text/calendar;charset=utf-8",
       );
     } catch (cause) {
-      setError(
-        cause instanceof Error ? cause.message : "Unable to export calendar.",
-      );
+      setError({ source: "export", message: cause instanceof Error ? cause.message : "Unable to export calendar." });
     }
   };
 
@@ -201,7 +196,7 @@ export function ScheduleTransferDialog({
                 />
               </Label>
             </div>
-            {error ? <p role="alert" className="text-sm text-destructive">{error}</p> : null}
+            {error?.source === "json" ? <p id="schedule-json-error" role="alert" className="text-sm text-destructive">{error.message}</p> : null}
           </section>
           <section className="space-y-3">
             <h3 className="font-semibold">Calendar (.ics) export &amp; import</h3>
@@ -239,6 +234,7 @@ export function ScheduleTransferDialog({
                 <Input
                   type="file"
                   accept="text/calendar,.ics"
+                  aria-describedby="schedule-ics-error"
                   className="sr-only"
                   onChange={(event) => {
                     void selectIcsFile(event.target.files?.[0]);
@@ -247,6 +243,9 @@ export function ScheduleTransferDialog({
                 />
               </Label>
             </div>
+            {error?.source === "ics" || error?.source === "export" ? (
+              <p id="schedule-ics-error" role="alert" className="text-sm text-destructive">{error.message}</p>
+            ) : null}
             {icsPreview.error ? (
               <p role="status" className="text-xs text-destructive">
                 {icsPreview.error}
@@ -268,6 +267,12 @@ export function ScheduleTransferDialog({
                     Ready to import {icsImportPreview.courses.length}{" "}
                     {icsImportPreview.courses.length === 1 ? "course" : "courses"} from ICS
                   </p>
+                  {icsImportPreview.warnings.slice(0, 3).map((warning, index) => (
+                    <p key={index} className="break-words text-sm">{warning}</p>
+                  ))}
+                  {icsImportPreview.cutoffNotices.map((notice, index) => (
+                    <p key={`cutoff-${index}`} role="alert" className="break-words text-sm text-amber-700 dark:text-amber-400">{notice}</p>
+                  ))}
                   {icsImportPreview.skippedCount > 0 ? (
                     <p className="mt-1 text-xs text-amber-700 dark:text-amber-400">
                       Skipped {icsImportPreview.skippedCount}{" "}

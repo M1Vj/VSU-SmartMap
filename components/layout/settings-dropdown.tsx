@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import dynamic from "next/dynamic";
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { useSearchParams } from "next/navigation";
 import { useTheme } from "next-themes";
 import { usePinLaunch } from "@/components/map/play-from-pin";
@@ -96,6 +96,7 @@ export function SettingsDropdown() {
     toggleStudentDestination,
     resetStudentDestinations,
   } = useApp();
+  const settingsTriggerRef = useRef<HTMLButtonElement>(null);
   const [bugDialogOpen, setBugDialogOpen] = useState(false);
   const [routeDialogOpen, setRouteDialogOpen] = useState(false);
   const [helpDialogOpen, setHelpDialogOpen] = useState(false);
@@ -131,7 +132,14 @@ export function SettingsDropdown() {
     <>
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
-          <Button variant="ghost" size="icon" className="w-9 h-9" aria-label="Settings">
+          <Button
+            ref={settingsTriggerRef}
+            variant="ghost"
+            size="icon"
+            className="w-9 h-9"
+            aria-label="Settings"
+            data-settings-layout={isCompactSettings ? "compact" : "desktop"}
+          >
             <Settings className="h-[1.2rem] w-[1.2rem] transition-transform duration-500" />
             <span className="sr-only">Settings</span>
           </Button>
@@ -319,7 +327,22 @@ export function SettingsDropdown() {
         <ReportRouteDialog open onOpenChange={setRouteDialogOpen} />
       )}
       {bugDialogOpen && (
-        <ReportBugDialog open onOpenChange={setBugDialogOpen} />
+        <ReportBugDialog
+          open
+          onOpenChange={setBugDialogOpen}
+          onCloseAutoFocus={(event) => {
+            const trigger = settingsTriggerRef.current;
+            const active = document.activeElement;
+            const anotherControlHasFocus = active?.isConnected
+              && active !== document.body
+              && active !== document.documentElement
+              && active !== trigger;
+            if (!trigger?.isConnected || trigger.disabled || anotherControlHasFocus) return;
+            // The menu item that opened this dialog is no longer mounted.
+            event.preventDefault();
+            trigger.focus({ preventScroll: true });
+          }}
+        />
       )}
       {helpDialogOpen && (
         <HelpGuideDialog open onOpenChange={setHelpDialogOpen} />
