@@ -157,6 +157,7 @@ export function SchedulePageClient() {
   }, [scheduleAccount.scope]);
 
   useEffect(() => {
+    loadedScopeRef.current = undefined;
     setLoading(true);
     setStorageError("");
     setLoadedCourses(null);
@@ -170,7 +171,11 @@ export function SchedulePageClient() {
       },
       error(error) {
         if (currentScopeRef.current !== subscribedScope) return;
-        setStorageError(error instanceof Error ? error.message : "The schedule could not be loaded.");
+        loadedScopeRef.current = undefined;
+        setLoadedCourses(null);
+        setTransferScope(undefined);
+        setConfirmation(undefined);
+        setStorageError(error instanceof Error && error.message ? error.message : "The schedule could not be loaded.");
         setLoading(false);
       },
     });
@@ -229,6 +234,10 @@ export function SchedulePageClient() {
     [facilities, facilityOptionsQuery, rooms],
   );
   const atCourseLimit = courses.length >= MAX_SCHEDULE_COURSES;
+  const scheduleReady =
+    !loading &&
+    !storageError &&
+    loadedCourses?.scope === scheduleAccount.scope;
   const save = useCallback(async (value: unknown) => {
     const origin = editing?.scope;
     const operation = actionGeneration.current;
@@ -338,7 +347,7 @@ export function SchedulePageClient() {
         <header className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
           <div><h1 id="schedule-page-heading" className="text-2xl font-bold md:text-3xl">My Schedule</h1><p className="mt-1 text-muted-foreground">A private, offline-first weekly planner stored on this device.</p></div>
           <div className="flex flex-col items-start gap-2 sm:items-end">
-            <div className="flex flex-wrap gap-2"><Button variant="outline" onClick={() => loadedScopeRef.current === scheduleAccount.scope && setTransferScope(scheduleAccount.scope)}><Database className="mr-2 h-4 w-4" />Backup & export</Button>{courses.length > 0 ? <Button variant="outline" onClick={() => setConfirmation({ kind: "clear", scope: scheduleAccount.scope })}><Trash2 className="mr-2 h-4 w-4" />Clear</Button> : null}<Button onClick={() => setEditing({ scope: scheduleAccount.scope, course: null })} disabled={atCourseLimit} aria-describedby={atCourseLimit ? "schedule-course-limit" : undefined}><Plus className="mr-2 h-4 w-4" />Add course</Button></div>
+            <div className="flex flex-wrap gap-2"><Button variant="outline" onClick={() => scheduleReady && setTransferScope(scheduleAccount.scope)} disabled={!scheduleReady}><Database className="mr-2 h-4 w-4" />Backup & export</Button>{courses.length > 0 ? <Button variant="outline" onClick={() => setConfirmation({ kind: "clear", scope: scheduleAccount.scope })}><Trash2 className="mr-2 h-4 w-4" />Clear</Button> : null}<Button onClick={() => setEditing({ scope: scheduleAccount.scope, course: null })} disabled={atCourseLimit} aria-describedby={atCourseLimit ? "schedule-course-limit" : undefined}><Plus className="mr-2 h-4 w-4" />Add course</Button></div>
             {atCourseLimit ? <p id="schedule-course-limit" role="status" className="max-w-sm text-xs text-muted-foreground">This device has reached the {MAX_SCHEDULE_COURSES}-course schedule limit. Edit or delete a course before adding another.</p> : null}
           </div>
         </header>
@@ -446,7 +455,7 @@ export function SchedulePageClient() {
         }}
         onSave={save}
       />
-      <ScheduleTransferDialog open={transferScope === scheduleAccount.scope && loadedCourses?.scope === scheduleAccount.scope} courses={courses} busy={busy} onClose={() => setTransferScope(undefined)} onRestoreReady={(backup, source = "json") => { const origin = transferScope; if (!origin || !canRunScheduleScopeAction(origin, currentScopeRef.current, loadedScopeRef.current)) { toast.error("The account changed. Reopen the schedule action and try again."); return; } setTransferScope(transitionRestoreDialogs("transfer", "restore-ready") === "transfer" ? origin : undefined); setConfirmation({ kind: "restore", backup, source, scope: origin }); }} />
+      <ScheduleTransferDialog open={transferScope === scheduleAccount.scope && scheduleReady} courses={courses} busy={busy} onClose={() => setTransferScope(undefined)} onRestoreReady={(backup, source = "json") => { const origin = transferScope; if (!origin || !scheduleReady || !canRunScheduleScopeAction(origin, currentScopeRef.current, loadedScopeRef.current)) { toast.error("The schedule is no longer current. Reload it before exporting or importing."); setTransferScope(undefined); return; } setTransferScope(transitionRestoreDialogs("transfer", "restore-ready") === "transfer" ? origin : undefined); setConfirmation({ kind: "restore", backup, source, scope: origin }); }} />
       <ConfirmDialog
         contentClassName="[&_button]:min-h-11 [&_button]:min-w-11"
         open={confirmation?.scope === scheduleAccount.scope}

@@ -13,10 +13,10 @@ import {
   buildWeekGridModel,
   COURSE_COLOR_STYLES,
   getSafeWeekGridBlockRect,
+  WEEK_GRID_HEIGHT_PX,
+  WEEK_GRID_MIN_BLOCK_HEIGHT_PX,
 } from "@/lib/schedule/ui";
 
-const GRID_HEIGHT_PX = 1200;
-const MIN_BLOCK_HEIGHT_PX = 44;
 
 function ManilaCurrentTimeLine({
   day,
@@ -132,7 +132,7 @@ export function ScheduleWeekGrid({
               </div>
             );
           })}
-          <div className="relative h-[1200px] border-r">
+          <div className="relative border-r" style={{ height: WEEK_GRID_HEIGHT_PX }}>
             {Array.from({ length: 24 }, (_, index) => index * 60).map((minute) => (
               <span
                 key={minute}
@@ -148,7 +148,8 @@ export function ScheduleWeekGrid({
             return (
               <div
                 key={day}
-                className={`relative h-[1200px] overflow-hidden border-l ${
+                style={{ height: WEEK_GRID_HEIGHT_PX }}
+                className={`relative overflow-hidden border-l ${
                   isToday ? "bg-primary/[0.02]" : ""
                 }`}
               >
@@ -167,8 +168,8 @@ export function ScheduleWeekGrid({
                   const rect = getSafeWeekGridBlockRect(
                     meeting.startMinute,
                     meeting.endMinute,
-                    GRID_HEIGHT_PX,
-                    MIN_BLOCK_HEIGHT_PX,
+                    WEEK_GRID_HEIGHT_PX,
+                    WEEK_GRID_MIN_BLOCK_HEIGHT_PX,
                   );
                   const hasConflict = conflictMeetingIds.has(
                     `${course.id}:${meeting.id}`,

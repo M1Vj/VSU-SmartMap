@@ -63,6 +63,9 @@ async function getMapGraphRows<T>(
   supabase: SupabaseClient,
   table: MapGraphTable,
 ): Promise<{ data: T[] | null; error: unknown | null }> {
+  if (!supabase || typeof (supabase as unknown as { from?: unknown }).from !== "function") {
+    return { data: null, error: new Error("Supabase map data is not configured") };
+  }
   const rows: T[] = [];
   let offset = 0;
   let expectedCount: number | null = null;
