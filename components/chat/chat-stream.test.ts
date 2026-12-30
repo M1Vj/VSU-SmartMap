@@ -35,6 +35,15 @@ mock.module("react", {
   },
 });
 
+mock.module("@/lib/chat/owner", {
+  namedExports: {
+    watchChatOwner(callback: (owner: string) => void) {
+      callback("anonymous");
+      return () => {};
+    },
+  },
+});
+
 const hookModule = import("../../hooks/use-chat.ts");
 
 function render(invokeHook: Awaited<typeof hookModule>["useChat"], options?: { streaming?: boolean }) {
@@ -48,6 +57,7 @@ function render(invokeHook: Awaited<typeof hookModule>["useChat"], options?: { s
     const cleanup = effect();
     cleanups[index] = typeof cleanup === "function" ? cleanup : undefined;
   });
+  if (effects.length) return render(invokeHook, options);
   return hook;
 }
 
@@ -56,6 +66,20 @@ function unmount() {
     cleanups[i]?.();
     cleanups[i] = undefined;
   }
+}
+
+function createTestWindow() {
+  const listeners = new Map<string, Set<EventListener>>();
+  return {
+    addEventListener(type: string, listener: EventListener) {
+      const entries = listeners.get(type) ?? new Set<EventListener>();
+      entries.add(listener);
+      listeners.set(type, entries);
+    },
+    removeEventListener(type: string, listener: EventListener) {
+      listeners.get(type)?.delete(listener);
+    },
+  };
 }
 
 type SyntheticResponse =
@@ -78,9 +102,9 @@ function setup(t: TestContext, responses: SyntheticResponse[]) {
   }> = [];
   const signals: AbortSignal[] = [];
   const oldWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
-  const oldStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
-  Object.defineProperty(globalThis, "window", { value: {}, configurable: true });
-  Object.defineProperty(globalThis, "localStorage", {
+  const oldStorage = Object.getOwnPropertyDescriptor(globalThis, "sessionStorage");
+  Object.defineProperty(globalThis, "window", { value: createTestWindow(), configurable: true });
+  Object.defineProperty(globalThis, "sessionStorage", {
     value: {
       getItem: (key: string) => saved.get(key) ?? null,
       setItem: (key: string, value: string) => saved.set(key, value),
@@ -88,12 +112,16 @@ function setup(t: TestContext, responses: SyntheticResponse[]) {
     },
     configurable: true,
   });
+  Object.defineProperty(globalThis.window, "sessionStorage", {
+    value: globalThis.sessionStorage,
+    configurable: true,
+  });
   t.after(() => {
     unmount();
     if (oldWindow) Object.defineProperty(globalThis, "window", oldWindow);
     else Reflect.deleteProperty(globalThis, "window");
-    if (oldStorage) Object.defineProperty(globalThis, "localStorage", oldStorage);
-    else Reflect.deleteProperty(globalThis, "localStorage");
+    if (oldStorage) Object.defineProperty(globalThis, "sessionStorage", oldStorage);
+    else Reflect.deleteProperty(globalThis, "sessionStorage");
   });
   t.mock.method(globalThis, "fetch", async (input: string, init: RequestInit) => {
     assert.equal(input, "/api/chat");
@@ -141,7 +169,7 @@ function setup(t: TestContext, responses: SyntheticResponse[]) {
       },
     }, { highWaterMark: 0 }), { headers: { "Content-Type": "text/event-stream" } });
   });
-  const storedAssistant = () => (JSON.parse(saved.get("vsu-smartmap-chat") ?? "[]") as ChatMessage[])
+  const storedAssistant = () => ((JSON.parse(saved.get("vsu-smartmap-chat") ?? "{}").messages ?? []) as ChatMessage[])
     .filter((message) => message.role === "assistant");
   return { requests, signals, saved, storedAssistant };
 }
@@ -264,17 +292,18 @@ test("non-streaming JSON response parses both followUp and followUps", async (t)
   assert.deepEqual(assistants[0].followUps, ["Directions to Main Library?", "Library hours?"]);
 });
 
-test("clearMessages rotates CHAT_CONVERSATION_ID_KEY for subsequent requests", async (t) => {
-  const { useChat, CHAT_CONVERSATION_ID_KEY } = await hookModule;
+test("clearMessages rotates the stored conversation ID for subsequent requests", async (t) => {
+  const { useChat } = await hookModule;
   const { requests, saved } = setup(t, [[final], [final]]);
 
   assert.equal(await render(useChat).sendMessage("First question"), true);
-  const firstConversationId = saved.get(CHAT_CONVERSATION_ID_KEY);
+  render(useChat);
+  const firstConversationId = JSON.parse(saved.get("vsu-smartmap-chat")!).conversationId;
   assert.ok(firstConversationId);
   assert.equal(requests[0].conversationId, firstConversationId);
 
   render(useChat).clearMessages();
-  const rotatedConversationId = saved.get(CHAT_CONVERSATION_ID_KEY);
+  const rotatedConversationId = JSON.parse(saved.get("vsu-smartmap-chat")!).conversationId;
   assert.ok(rotatedConversationId);
   assert.notEqual(rotatedConversationId, firstConversationId);
 
@@ -292,9 +321,9 @@ test("stale aborted request does not clobber newer request state or leave empty 
 
   const saved = new Map<string, string>();
   const oldWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
-  const oldStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
-  Object.defineProperty(globalThis, "window", { value: {}, configurable: true });
-  Object.defineProperty(globalThis, "localStorage", {
+  const oldStorage = Object.getOwnPropertyDescriptor(globalThis, "sessionStorage");
+  Object.defineProperty(globalThis, "window", { value: createTestWindow(), configurable: true });
+  Object.defineProperty(globalThis, "sessionStorage", {
     value: {
       getItem: (key: string) => saved.get(key) ?? null,
       setItem: (key: string, value: string) => saved.set(key, value),
@@ -302,13 +331,17 @@ test("stale aborted request does not clobber newer request state or leave empty 
     },
     configurable: true,
   });
+  Object.defineProperty(globalThis.window, "sessionStorage", {
+    value: globalThis.sessionStorage,
+    configurable: true,
+  });
 
   t.after(() => {
     unmount();
     if (oldWindow) Object.defineProperty(globalThis, "window", oldWindow);
     else Reflect.deleteProperty(globalThis, "window");
-    if (oldStorage) Object.defineProperty(globalThis, "localStorage", oldStorage);
-    else Reflect.deleteProperty(globalThis, "localStorage");
+    if (oldStorage) Object.defineProperty(globalThis, "sessionStorage", oldStorage);
+    else Reflect.deleteProperty(globalThis, "sessionStorage");
   });
 
   let callCount = 0;
@@ -399,9 +432,9 @@ test("stopGeneration and unmount abort active requests cleanly", async (t) => {
   cleanups.length = 0;
 
   const oldWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
-  const oldStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
-  Object.defineProperty(globalThis, "window", { value: {}, configurable: true });
-  Object.defineProperty(globalThis, "localStorage", {
+  const oldStorage = Object.getOwnPropertyDescriptor(globalThis, "sessionStorage");
+  Object.defineProperty(globalThis, "window", { value: createTestWindow(), configurable: true });
+  Object.defineProperty(globalThis, "sessionStorage", {
     value: {
       getItem: () => null,
       setItem: () => {},
@@ -409,13 +442,17 @@ test("stopGeneration and unmount abort active requests cleanly", async (t) => {
     },
     configurable: true,
   });
+  Object.defineProperty(globalThis.window, "sessionStorage", {
+    value: globalThis.sessionStorage,
+    configurable: true,
+  });
 
   t.after(() => {
     unmount();
     if (oldWindow) Object.defineProperty(globalThis, "window", oldWindow);
     else Reflect.deleteProperty(globalThis, "window");
-    if (oldStorage) Object.defineProperty(globalThis, "localStorage", oldStorage);
-    else Reflect.deleteProperty(globalThis, "localStorage");
+    if (oldStorage) Object.defineProperty(globalThis, "sessionStorage", oldStorage);
+    else Reflect.deleteProperty(globalThis, "sessionStorage");
   });
 
   const signals: AbortSignal[] = [];

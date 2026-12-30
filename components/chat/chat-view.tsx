@@ -46,6 +46,9 @@ export function ChatView() {
   const [isNearBottom, setIsNearBottom] = useState(true);
   const {
     messages,
+    isReady,
+    verificationStatus,
+    retryVerification,
     isLoading,
     sendMessage,
     stopGeneration,
@@ -63,8 +66,14 @@ export function ChatView() {
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const isNearBottomRef = useRef(true);
   const endRef = useRef<HTMLDivElement>(null);
+  const verificationRetryRef = useRef<HTMLButtonElement>(null);
+  const composerFallbackRef = useRef<HTMLDivElement>(null);
+  const fallbackHasFocusRef = useRef(false);
+  const retryHeldFocusRef = useRef(false);
 
   const hasMessages = messages.length > 0;
+  const isSubmitBlocked =
+    !isReady || !isLimitInitialized || isLoading || isLimitReached || isAppOffline;
 
   useEffect(() => {
     const viewport = scrollContainerRef.current?.querySelector<HTMLElement>(
@@ -149,8 +158,35 @@ export function ChatView() {
     setShowDisclaimer(false);
   };
 
-  const isSubmitBlocked =
-    !isLimitInitialized || isLoading || isLimitReached || isAppOffline;
+  const handleVerificationRetry = () => {
+    if (verificationStatus === "pending") return;
+    retryHeldFocusRef.current = verificationRetryRef.current === document.activeElement;
+    retryVerification();
+  };
+
+  useEffect(() => {
+    if (verificationStatus !== "ready" || !retryHeldFocusRef.current) return;
+    retryHeldFocusRef.current = false;
+    if (verificationRetryRef.current !== document.activeElement) return;
+    const composer = document.getElementById("chat-message") as HTMLTextAreaElement | null;
+    if (composer && !composer.disabled) composer.focus();
+    else composerFallbackRef.current?.focus();
+  }, [verificationStatus]);
+
+  useEffect(() => {
+    const trackFallbackFocus = (event: FocusEvent) => {
+      fallbackHasFocusRef.current = event.target === composerFallbackRef.current;
+    };
+    document.addEventListener("focusin", trackFallbackFocus);
+    return () => document.removeEventListener("focusin", trackFallbackFocus);
+  }, []);
+
+  useEffect(() => {
+    if (isSubmitBlocked || !fallbackHasFocusRef.current) return;
+    fallbackHasFocusRef.current = false;
+    const composer = document.getElementById("chat-message") as HTMLTextAreaElement | null;
+    if (composer && !composer.disabled) composer.focus();
+  }, [isSubmitBlocked]);
 
   const handleSendMessage = async (message: string) => {
     if (isSubmitBlocked) return;
@@ -198,6 +234,37 @@ export function ChatView() {
           </span>
         </div>
       )}
+
+      <div
+        role="status"
+        aria-live="polite"
+        aria-busy={verificationStatus === "pending"}
+        className={verificationStatus === "ready"
+          ? "sr-only"
+          : "flex max-w-full items-center justify-between gap-3 border-b bg-muted/60 px-4 py-3 text-sm text-muted-foreground"}
+      >
+        <span>
+          {verificationStatus === "pending"
+            ? "Verifying your account…"
+            : verificationStatus === "failed"
+              ? "Account verification failed. Retry to enable chat."
+              : "Account verified."}
+        </span>
+        <Button
+          ref={verificationRetryRef}
+          type="button"
+          size="sm"
+          variant="secondary"
+          aria-disabled={verificationStatus === "pending"}
+          className={verificationStatus === "pending" ? "opacity-50 cursor-not-allowed" : undefined}
+          tabIndex={verificationStatus === "ready" ? -1 : undefined}
+          aria-hidden={verificationStatus === "ready" ? true : undefined}
+          aria-busy={verificationStatus === "pending"}
+          onClick={handleVerificationRetry}
+        >
+          {verificationStatus === "pending" ? "Verifying…" : "Retry"}
+        </Button>
+      </div>
 
       <div ref={scrollContainerRef} className="relative min-h-0 flex-1 overflow-hidden">
         <ScrollArea className="h-full overflow-hidden">
@@ -280,11 +347,31 @@ export function ChatView() {
         onSubmit={handleSendMessage}
         onStop={stopGeneration}
         isLoading={isLoading}
-        disabled={!isLimitInitialized || isLoading || isAppOffline}
-        placeholder={isAppOffline ? "Chat is unavailable offline" : undefined}
+        disabled={!isReady || !isLimitInitialized || isLoading || isAppOffline}
+        placeholder={isAppOffline ? "Chat is unavailable offline" : !isReady ? "Waiting for account verification…" : undefined}
         remaining={isLimitInitialized ? remaining : undefined}
         limit={limit}
       />
+      {isSubmitBlocked && (
+        <div
+          ref={composerFallbackRef}
+          onFocus={() => { fallbackHasFocusRef.current = true; }}
+          onBlur={(event) => {
+            if (event.relatedTarget) fallbackHasFocusRef.current = false;
+          }}
+          tabIndex={-1}
+          role="status"
+          className="px-3 pb-2 text-xs text-muted-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+        >
+          {isAppOffline
+            ? "Chat is unavailable offline. Reconnect to continue."
+            : !isLimitInitialized
+              ? "Chat allowance is still loading."
+              : isLimitReached
+                ? "Daily chat limit reached."
+                : "Chat is unavailable while your account is being verified."}
+        </div>
+      )}
 
       <Dialog open={showDisclaimer} onOpenChange={setShowDisclaimer}>
         <DialogContent className="sm:max-w-md">

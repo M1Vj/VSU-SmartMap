@@ -198,4 +198,13 @@ test("admin sidebar matches nested routes, restores close button, and admin head
   assert.doesNotMatch(sidebarSource, /System Operational/);
 
   assert.match(adminHeaderSource, /router\.refresh\(\)/);
+  assert.match(adminHeaderSource, /onAuthStateChange/);
+  assert.doesNotMatch(adminHeaderSource, /useEffect\(\(\) => \{[\s\S]*?resetChatSession\(\);[\s\S]*?\}, \[\]\)/);
+
+  const ownerShellSource = readFileSync(
+    new URL("./owner/owner-console-shell.tsx", import.meta.url),
+    "utf8",
+  );
+  assert.doesNotMatch(ownerShellSource, /if \(!isLoginRoute && userEmail\) resetChatSession\(\);/);
+  assert.match(ownerShellSource, /resolvedAccountRef/);
 });

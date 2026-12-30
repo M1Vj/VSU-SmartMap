@@ -14,7 +14,7 @@ export default function Error({
   reset: () => void
 }) {
   const [isOffline, setIsOffline] = useState(false);
-  const isChunkError = error.message?.includes('chunk') || error.message?.includes('module');
+  const isChunkError = /chunk|module/i.test(error.message ?? "");
 
   useEffect(() => {
     console.error(error);
@@ -56,14 +56,16 @@ export default function Error({
         <div className="rounded-full bg-amber-500/10 p-4">
           <WifiOff className="h-8 w-8 text-amber-500" />
         </div>
-        <div className="space-y-2">
-          <h1 className="text-2xl font-bold">You&apos;re Offline</h1>
+        <div className="space-y-2" role="alert">
+          <h1 className="text-2xl font-bold">{isOffline ? "You’re Offline" : "This page needs to reload"}</h1>
           <p className="text-muted-foreground max-w-md mx-auto">
-            Some content couldn&apos;t be loaded. Please check your internet connection and try again.
+            {isOffline
+              ? "Some content couldn’t be loaded. Check your connection and try again."
+              : "This part of SmartMap couldn’t load. Try again or reload the page."}
           </p>
         </div>
         <div className="flex gap-3">
-          <Button onClick={handleReload} variant="default">
+          <Button type="button" onClick={handleReload} variant="default">
             <RefreshCw className="h-4 w-4 mr-2" />
             Reload Page
           </Button>
@@ -84,17 +86,19 @@ export default function Error({
       <div className="rounded-full bg-destructive/10 p-4">
         <AlertCircle className="h-8 w-8 text-destructive" />
       </div>
-      <div className="space-y-2">
+      <div className="space-y-2" role="alert">
         <h1 className="text-2xl font-bold">Something went wrong!</h1>
         <p className="text-muted-foreground max-w-md mx-auto">
-          {error.message || "An unexpected error occurred."}
+          We couldn&apos;t load this page. Try again or reload the page.
         </p>
       </div>
-      <Button
-        onClick={() => reset()}
-      >
-        Try again
-      </Button>
+      <div className="flex gap-3">
+        <Button type="button" onClick={() => reset()}>Try again</Button>
+        <Button type="button" onClick={handleReload} variant="outline">
+          <RefreshCw className="h-4 w-4" aria-hidden="true" />
+          Reload Page
+        </Button>
+      </div>
     </main>
   )
 }

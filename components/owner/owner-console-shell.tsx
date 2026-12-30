@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { Building2, LayoutDashboard, LogOut, Plus } from "lucide-react";
@@ -8,6 +8,7 @@ import { Building2, LayoutDashboard, LogOut, Plus } from "lucide-react";
 import { createClient } from "@/lib/supabase/client";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
+import { resetChatSession } from "@/lib/chat/session";
 
 type OwnerConsoleShellProps = {
   children: React.ReactNode;
@@ -23,11 +24,27 @@ export function OwnerConsoleShell({
   const pathname = usePathname();
   const router = useRouter();
   const [signingOut, setSigningOut] = useState(false);
+  const resolvedAccountRef = useRef<string | null | undefined>(undefined);
 
   const isLoginRoute = pathname === "/owner/login";
 
+  useEffect(() => {
+    if (isLoginRoute || !userEmail) {
+      if (resolvedAccountRef.current !== undefined && resolvedAccountRef.current !== null) {
+        resetChatSession();
+      }
+      resolvedAccountRef.current = null;
+      return;
+    }
+    if (resolvedAccountRef.current !== undefined && resolvedAccountRef.current !== userEmail) {
+      resetChatSession();
+    }
+    resolvedAccountRef.current = userEmail;
+  }, [isLoginRoute, userEmail]);
+
   async function handleSignOut() {
     setSigningOut(true);
+    resetChatSession();
     try {
       const supabase = createClient();
       await supabase.auth.signOut();

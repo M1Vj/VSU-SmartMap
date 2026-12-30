@@ -1,5 +1,7 @@
 import type { Metadata } from "next";
 import { EventsView } from "@/components/events/events-view";
+import { EventFilters } from "@/components/events/event-filters";
+import { RetryButton } from "@/components/retry-button";
 import { getEventsCached } from "@/lib/actions/events";
 import { getUpcomingEvents } from "@/lib/events/upcoming";
 import {
@@ -26,8 +28,6 @@ export default async function EventsPage(props: {
     error: { message: err instanceof Error ? err.message : String(err) },
   }));
 
-  const events = result.data || [];
-  const visibleEvents = parsedParams.timeframe === "upcoming" ? getUpcomingEvents(events) : events;
   const error = result.error;
 
   if (error) {
@@ -46,14 +46,36 @@ export default async function EventsPage(props: {
           </p>
         </header>
 
-        {error && (
-          <div className="mb-6 rounded-lg border border-destructive/30 bg-destructive/5 p-4">
-            <p className="font-semibold text-destructive">Events are currently unavailable.</p>
-            <p className="mt-1 text-sm text-muted-foreground">{error.message}</p>
-          </div>
+        {error ? (
+          <>
+            <div className="mb-6">
+              <EventFilters />
+            </div>
+            <section
+              aria-live="polite"
+              aria-labelledby="events-error-heading"
+              role="alert"
+              className="rounded-lg border border-destructive/30 bg-destructive/5 p-6"
+            >
+              <h2 id="events-error-heading" className="font-semibold text-destructive">
+                Events are temporarily unavailable.
+              </h2>
+              <p className="mt-1 text-sm text-muted-foreground">
+                We couldn&apos;t load the event list. Your filters are still available. Try again or reload the page.
+              </p>
+              <div className="mt-4">
+                <RetryButton />
+              </div>
+            </section>
+          </>
+        ) : (
+          <EventsView
+            events={parsedParams.timeframe === "upcoming"
+              ? getUpcomingEvents(result.data || [])
+              : result.data || []}
+            timeframe={parsedParams.timeframe}
+          />
         )}
-
-        <EventsView events={visibleEvents} timeframe={parsedParams.timeframe} />
       </div>
     </div>
   );

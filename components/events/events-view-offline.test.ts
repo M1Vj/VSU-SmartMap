@@ -8,13 +8,15 @@ const renderChildren = ({ children }: { children?: ReactNode }) =>
   createElement("div", null, children);
 const empty = () => null;
 let serverFixture: Event[] = [];
+let serverError: { message: string } | null = null;
 const ActiveTab = createContext("calendar");
 
 for (const [moduleName, namedExports] of Object.entries({
   "lucide-react": { LayoutList: empty, Calendar: empty },
-  "@/lib/actions/events": { getEventsCached: async () => ({ data: serverFixture, error: null }) },
+  "@/lib/actions/events": { getEventsCached: async () => ({ data: serverFixture, error: serverError }) },
+  "@/components/retry-button": { RetryButton: () => createElement("button", { type: "button" }, "Try Again") },
   "@/components/events/suggest-event-dialog": { SuggestEventDialog: empty },
-  "@/components/events/event-filters": { EventFilters: empty },
+  "@/components/events/event-filters": { EventFilters: () => createElement("div", { "data-event-filters": true }) },
   "@/components/events/event-card": {
     EventCard: ({ event }: { event: Event }) =>
       createElement("button", { "data-list-event": event.id }, event.title),
@@ -163,7 +165,7 @@ test("the server excludes an ended cached event before rendering Upcoming", asyn
     makeEvent("expires-in-cache", "2030-01-02T02:01:00Z"),
     makeEvent("still-upcoming", "2030-01-02T03:00:00Z"),
   ];
-  t.after(() => { serverFixture = []; });
+  t.after(() => { serverFixture = []; serverError = null; });
   const [{ default: EventsPage }, { renderToString }] = await Promise.all([
     import("../../app/(student)/events/page"),
     import("react-dom/server"),
@@ -172,4 +174,32 @@ test("the server excludes an ended cached event before rendering Upcoming", asyn
   assert.match(markup.replaceAll("<!-- -->", ""), /1 Event Found/);
   assert.doesNotMatch(markup, /expires-in-cache/);
   assert.match(markup, /still-upcoming/);
+});
+
+test("event fetch failures keep filters and hide raw internal diagnostics", async () => {
+  serverError = { message: "INTERNAL supabase credentials and stack details" };
+  const [{ default: EventsPage }, { renderToString }] = await Promise.all([
+    import("../../app/(student)/events/page"),
+    import("react-dom/server"),
+  ]);
+  const markup = renderToString(await EventsPage({ searchParams: Promise.resolve({ timeframe: "week" }) }));
+  assert.match(markup, /Events are temporarily unavailable/);
+  assert.match(markup, /Your filters are still available/);
+  assert.match(markup, /Try Again/);
+  assert.match(markup, /data-event-filters/);
+  assert.doesNotMatch(markup, /INTERNAL|supabase credentials|stack details/);
+  assert.doesNotMatch(markup, /Events Found|No events scheduled/);
+});
+
+test("successful event fetch renders the event view and no recovery alert", async () => {
+  serverError = null;
+  serverFixture = [makeEvent("healthy-event", "2030-01-03T03:00:00Z")];
+  const [{ default: EventsPage }, { renderToString }] = await Promise.all([
+    import("../../app/(student)/events/page"),
+    import("react-dom/server"),
+  ]);
+  const markup = renderToString(await EventsPage({ searchParams: Promise.resolve({}) }));
+  assert.match(markup, /healthy-event/);
+  assert.match(markup, /1(?:<!-- -->)?\s*(?:<!-- -->)?Event(?:<!-- -->)?\s*Found/);
+  assert.doesNotMatch(markup, /Events are temporarily unavailable/);
 });

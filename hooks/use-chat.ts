@@ -10,13 +10,8 @@ import type {
   FacilityMatch,
   EventMatch,
 } from "@/lib/types";
-
-const CHAT_STORAGE_KEY = "vsu-smartmap-chat";
-export const CHAT_CONVERSATION_ID_KEY = "vsu-smartmap-chat-conversation-id";
-
-type StorageLike = Pick<Storage, "getItem" | "setItem"> & {
-  removeItem?: Storage["removeItem"];
-};
+import { CHAT_STORAGE_KEY, clearChatSessionStorage } from "@/lib/chat/session";
+import { watchChatOwner, type ChatOwner, type ChatOwnerWatch, type ChatVerificationStatus } from "@/lib/chat/owner";
 
 type TrackedChatMessage = ChatMessage & {
   isStreaming?: boolean;
@@ -25,6 +20,7 @@ type TrackedChatMessage = ChatMessage & {
 
 type TrackedChatState = Omit<ChatState, "messages"> & {
   messages: TrackedChatMessage[];
+  conversation?: Conversation | null;
 };
 
 function isPersistableMessage(message: TrackedChatMessage): boolean {
@@ -42,52 +38,19 @@ const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 function createMessageId(): string {
-  return typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
-    ? crypto.randomUUID()
-    : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
-}
-
-function getSafeLocalStorage(): StorageLike | null {
-  if (typeof window === "undefined") return null;
-  try {
-    if (typeof localStorage !== "undefined") return localStorage;
-    return window.localStorage ?? null;
-  } catch {
-    return null;
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
   }
-}
-
-export function getOrCreateConversationId(
-  storage: StorageLike | null,
-  createUuid: () => string = createMessageId,
-): string {
-  let stored: string | null = null;
-  if (storage) {
-    try {
-      stored = storage.getItem(CHAT_CONVERSATION_ID_KEY);
-    } catch {
-      stored = null;
-    }
+  const bytes = new Uint8Array(16);
+  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let index = 0; index < bytes.length; index += 1) bytes[index] = Math.floor(Math.random() * 256);
   }
-  if (UUID_PATTERN.test(stored ?? "")) {
-    return stored!;
-  }
-  return rotateConversationId(storage, createUuid);
-}
-
-export function rotateConversationId(
-  storage: StorageLike | null,
-  createUuid: () => string = createMessageId,
-): string {
-  const conversationId = createUuid();
-  if (storage) {
-    try {
-      storage.setItem(CHAT_CONVERSATION_ID_KEY, conversationId);
-    } catch {
-      // Ignore storage errors (private browsing / quota exceeded)
-    }
-  }
-  return conversationId;
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = [...bytes].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
 export function buildChatRequestBody(input: {
@@ -160,47 +123,49 @@ function applyTruncation(messages: TrackedChatMessage[]): TrackedChatMessage[] {
   return truncateHistory(messages).messages as TrackedChatMessage[];
 }
 
-function loadMessagesFromStorage(): TrackedChatMessage[] {
-  const storage = getSafeLocalStorage();
-  if (!storage) return [];
-  try {
-    const stored = storage.getItem(CHAT_STORAGE_KEY);
-    if (!stored) return [];
-    const parsed = JSON.parse(stored);
-    if (!Array.isArray(parsed)) return [];
-    return (parsed as TrackedChatMessage[])
-      .filter((msg) => msg && isPersistableMessage(msg))
-      .map((msg) => ({
-        ...stripTransientFlags(msg),
-        timestamp: new Date(msg.timestamp),
-      }));
-  } catch {
-    return [];
-  }
-}
+type Conversation = { owner: ChatOwner; conversationId: string; persist: boolean };
 
-function saveMessagesToStorage(messages: TrackedChatMessage[]) {
-  const storage = getSafeLocalStorage();
-  if (!storage) return;
+function loadConversation(owner: ChatOwner) {
+  let raw: string | null = null;
   try {
-    const persistable = messages
-      .filter(isPersistableMessage)
-      .map(stripTransientFlags);
-    storage.setItem(CHAT_STORAGE_KEY, JSON.stringify(persistable));
-  } catch (error) {
-    if (error instanceof DOMException && error.name === "QuotaExceededError") {
-      console.warn("Chat history storage quota exceeded");
+    raw = window.sessionStorage.getItem(CHAT_STORAGE_KEY);
+    const saved = raw && JSON.parse(raw);
+    if (saved?.owner === owner && typeof saved.conversationId === "string" &&
+        UUID_PATTERN.test(saved.conversationId) && Array.isArray(saved.messages)) {
+      const messages = (saved.messages as TrackedChatMessage[])
+        .filter((msg) => msg && isPersistableMessage(msg))
+        .map((msg) => ({ ...stripTransientFlags(msg), timestamp: new Date(msg.timestamp) }));
+      return { conversation: { owner, conversationId: saved.conversationId as string, persist: true }, messages };
     }
+    // A clean anonymous INITIAL_SESSION is a verified state, while a prior
+    // student transcript may still be recoverable after a transient refresh.
+    // Keep foreign storage untouched until an explicit sign-out or account
+    // transition clears it. The in-memory conversation remains empty.
+    if (raw && owner !== "anonymous") clearChatSessionStorage();
+  } catch {
+    if (owner !== "anonymous") clearChatSessionStorage();
   }
+  return {
+    conversation: {
+      owner,
+      conversationId: createMessageId(),
+      persist: owner !== "anonymous" || !raw,
+    },
+    messages: [],
+  };
 }
 
-function clearMessagesFromStorage() {
-  const storage = getSafeLocalStorage();
-  if (!storage) return;
+// One atomic record prevents partial storage failures from assigning an old
+// transcript or conversation ID to a newly verified account.
+function saveConversation(conversation: Conversation, messages: TrackedChatMessage[]) {
+  if (!conversation.persist) return;
   try {
-    storage.removeItem?.(CHAT_STORAGE_KEY);
+    window.sessionStorage.setItem(CHAT_STORAGE_KEY, JSON.stringify({
+      ...conversation,
+      messages: messages.filter(isPersistableMessage).map(stripTransientFlags),
+    }));
   } catch {
-    // Ignore storage errors
+    // Storage may be blocked or full. Keep this conversation in memory.
   }
 }
 
@@ -215,34 +180,44 @@ export function useChat({ streaming = true }: UseChatOptions = {}) {
     error: null,
   });
   const abortControllerRef = useRef<AbortController | null>(null);
-  const initialized = useRef(false);
-  const conversationIdRef = useRef<string | null>(null);
+  const conversationRef = useRef<Conversation | null>(null);
   const requestIdRef = useRef(0);
+  const verificationHandleRef = useRef<ChatOwnerWatch | null>(null);
+  const [verificationStatus, setVerificationStatus] = useState<ChatVerificationStatus>("pending");
 
   useEffect(() => {
-    if (!initialized.current) {
-      conversationIdRef.current = getOrCreateConversationId(getSafeLocalStorage());
-      const storedMessages = loadMessagesFromStorage();
-      if (storedMessages.length > 0) {
-        setState((prev) => ({ ...prev, messages: storedMessages }));
-      }
-      initialized.current = true;
-    }
-  }, []);
-
-  useEffect(() => {
-    return () => {
-      requestIdRef.current += 1;
+    const invalidate = () => {
+      requestIdRef.current++;
       abortControllerRef.current?.abort();
       abortControllerRef.current = null;
+      conversationRef.current = null;
+    };
+    const unsubscribe = watchChatOwner((owner) => {
+      if (owner && owner === conversationRef.current?.owner) return;
+      invalidate();
+      const restored = owner ? loadConversation(owner) : null;
+      conversationRef.current = restored?.conversation ?? null;
+      setState({
+        conversation: conversationRef.current,
+        messages: restored?.messages ?? [],
+        isLoading: false,
+        error: null,
+      });
+    }, setVerificationStatus);
+    verificationHandleRef.current = unsubscribe;
+    return () => {
+      verificationHandleRef.current = null;
+      unsubscribe();
+      invalidate();
     };
   }, []);
 
   useEffect(() => {
-    if (initialized.current && !state.isLoading) {
-      saveMessagesToStorage(state.messages);
+    if (state.conversation && state.conversation === conversationRef.current &&
+        !state.isLoading && state.messages.length) {
+      saveConversation(state.conversation, state.messages);
     }
-  }, [state.messages, state.isLoading]);
+  }, [state.conversation, state.messages, state.isLoading]);
 
   const executeRequest = useCallback(
     async (
@@ -252,6 +227,8 @@ export function useChat({ streaming = true }: UseChatOptions = {}) {
       requestId: number,
       controller: AbortController,
     ) => {
+      const conversation = conversationRef.current;
+      if (!conversation || conversation !== state.conversation) return false;
       const assistantId = createMessageId();
       const eligibleBaseMessages = baseMessages.filter(isPersistableMessage);
       const messagesWithUser = applyTruncation([...eligibleBaseMessages, userMessage]);
@@ -260,6 +237,7 @@ export function useChat({ streaming = true }: UseChatOptions = {}) {
       const isCurrentRequest = () => requestIdRef.current === requestId;
 
       setState({
+        conversation,
         messages: messagesWithUser,
         isLoading: true,
         error: null,
@@ -295,10 +273,7 @@ export function useChat({ streaming = true }: UseChatOptions = {}) {
       };
 
       try {
-        const conversationId =
-          conversationIdRef.current ??
-          (conversationIdRef.current = getOrCreateConversationId(getSafeLocalStorage()));
-
+        const { conversationId } = conversation;
         const res = await fetch("/api/chat", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -569,7 +544,7 @@ export function useChat({ streaming = true }: UseChatOptions = {}) {
         return false;
       }
     },
-    [streaming],
+    [streaming, state.conversation],
   );
 
   const sendMessage = useCallback(
@@ -577,7 +552,7 @@ export function useChat({ streaming = true }: UseChatOptions = {}) {
     // is charged against this, so a failed or aborted request must not count.
     async (content: string): Promise<boolean> => {
       const trimmed = content.trim();
-      if (!trimmed) return false;
+      if (!trimmed || !state.conversation || state.conversation !== conversationRef.current) return false;
 
       const requestId = ++requestIdRef.current;
       abortControllerRef.current?.abort();
@@ -593,7 +568,7 @@ export function useChat({ streaming = true }: UseChatOptions = {}) {
 
       return executeRequest(trimmed, state.messages, userMessage, requestId, controller);
     },
-    [state.messages, executeRequest],
+    [state.messages, state.conversation, executeRequest],
   );
 
   const stopGeneration = useCallback(() => {
@@ -618,9 +593,14 @@ export function useChat({ streaming = true }: UseChatOptions = {}) {
     requestIdRef.current += 1;
     abortControllerRef.current?.abort();
     abortControllerRef.current = null;
-    clearMessagesFromStorage();
-    conversationIdRef.current = rotateConversationId(getSafeLocalStorage());
+    const current = conversationRef.current;
+    if (!current) return;
+    if (current.persist) clearChatSessionStorage();
+    const conversation = { owner: current.owner, conversationId: createMessageId(), persist: current.persist };
+    conversationRef.current = conversation;
+    saveConversation(conversation, []);
     setState({
+      conversation,
       messages: [],
       isLoading: false,
       error: null,
@@ -635,7 +615,7 @@ export function useChat({ streaming = true }: UseChatOptions = {}) {
       .reverse()
       .find((message) => message.role === "user");
 
-    if (!lastUserMessage) return false;
+    if (!lastUserMessage || !state.conversation || state.conversation !== conversationRef.current) return false;
 
     const cleanedMessages = state.messages.filter(
       (msg) =>
@@ -663,9 +643,16 @@ export function useChat({ streaming = true }: UseChatOptions = {}) {
       requestId,
       controller,
     );
-  }, [state.messages, executeRequest]);
+  }, [state.messages, state.conversation, executeRequest]);
+
+  const retryVerification = useCallback(() => {
+    verificationHandleRef.current?.retryVerification();
+  }, []);
 
   return {
+    isReady: Boolean(state.conversation),
+    verificationStatus,
+    retryVerification,
     messages: state.messages,
     isLoading: state.isLoading,
     error: state.error,

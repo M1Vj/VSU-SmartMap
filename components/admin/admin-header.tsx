@@ -1,20 +1,61 @@
 'use client';
 
+import { useEffect, useMemo, useRef } from 'react';
 import { useRouter } from 'next/navigation';
 import { createClient } from '@/lib/supabase/client';
 import { Button } from '@/components/ui/button';
 import { Menu, LogOut } from 'lucide-react';
 import { HelpGuideButton } from '@/components/help/help-guide-dialog';
+import { resetChatSession } from '@/lib/chat/session';
+import type { AuthChangeEvent, Session } from '@supabase/supabase-js';
 
 interface AdminHeaderProps {
   onMenuClick: () => void;
 }
 
 export function AdminHeader({ onMenuClick }: AdminHeaderProps) {
-  const supabase = createClient();
+  const supabase = useMemo(() => createClient(), []);
   const router = useRouter();
+  const resolvedUserId = useRef<string | null | undefined>(undefined);
+
+  useEffect(() => {
+    let active = true;
+    let requestGeneration = 0;
+    const resolve = async (generation: number) => {
+      const result = await supabase.auth.getUser();
+      if (result.error) return;
+      const id = result.data.user?.id ?? null;
+      if (!active || generation !== requestGeneration) return;
+      if (resolvedUserId.current !== undefined && resolvedUserId.current !== id) {
+        resetChatSession();
+      }
+      resolvedUserId.current = id;
+    };
+    const deferResolve = () => {
+      const generation = ++requestGeneration;
+      setTimeout(() => { void resolve(generation); }, 0);
+    };
+    deferResolve();
+    const { data } = supabase.auth.onAuthStateChange((event: AuthChangeEvent, session: Session | null) => {
+      if (event === 'INITIAL_SESSION' && !session) return;
+      if (event === 'SIGNED_OUT' && !session) {
+        requestGeneration += 1;
+        if (resolvedUserId.current !== undefined && resolvedUserId.current !== null) {
+          resetChatSession();
+        }
+        resolvedUserId.current = null;
+        return;
+      }
+      deferResolve();
+    });
+    return () => {
+      active = false;
+      data.subscription.unsubscribe();
+    };
+  }, [supabase]);
 
   const handleLogout = async () => {
+    resetChatSession();
     await supabase.auth.signOut();
     router.push('/admin/login');
     router.refresh();

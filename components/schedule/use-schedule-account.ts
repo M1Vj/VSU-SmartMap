@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { AuthChangeEvent, Session } from "@supabase/supabase-js";
 
 import { signInWithGoogle } from "@/lib/auth/oauth";
+import { resetChatSession } from "@/lib/chat/session";
 import { db } from "@/lib/db";
 import { removeLocalScheduleAccountData } from "@/lib/schedule/account-local-data";
 import { accountScheduleScope, GUEST_SCHEDULE_SCOPE, type ScheduleScope } from "@/lib/schedule/scope";
@@ -22,6 +23,14 @@ const GENERIC_AUTH_ERROR = "Google sign-in is unavailable. Please try again.";
 
 export type { ScheduleAccountState } from "@/lib/schedule/sync/account-state";
 
+export function shouldResetChatForScheduleAccount(
+  previousUserId: string | null | undefined,
+  nextUserId: string | null,
+  nextVerified = true,
+): boolean {
+  return nextVerified && previousUserId !== undefined && previousUserId !== nextUserId;
+}
+
 export function useScheduleAccount(enabled: boolean) {
   const [account, setAccount] = useState<ScheduleAccountState>(
     enabled ? { kind: "loading" } : { kind: "guest" },
@@ -30,6 +39,7 @@ export function useScheduleAccount(enabled: boolean) {
   const [authError, setAuthError] = useState("");
   const authErrorKind = useRef<"none" | "oauth" | "auth" | "unavailable" | "signout">("none");
   const authGeneration = useRef(0);
+  const resolvedUserId = useRef<string | null | undefined>(undefined);
   const consentGeneration = useRef(createScheduleAccountGeneration());
   const consentToken = useRef(0);
 
@@ -88,6 +98,14 @@ export function useScheduleAccount(enabled: boolean) {
         navigator.onLine,
       );
       if (!alive || current !== authGeneration.current) return;
+      const nextUserId = next.kind === "authenticated" ? next.userId : null;
+      const nextVerified = next.kind === "authenticated"
+        ? next.offlineVerified
+        : next.kind === "guest" && !next.authRequired;
+      if (shouldResetChatForScheduleAccount(resolvedUserId.current, nextUserId, nextVerified)) {
+        resetChatSession();
+      }
+      if (nextVerified) resolvedUserId.current = nextUserId;
       setAccount(next);
       if (next.kind !== "authenticated") {
         consentGate.invalidate();
@@ -163,6 +181,7 @@ export function useScheduleAccount(enabled: boolean) {
   }, [account]);
 
   const signOut = useCallback(async () => {
+    resetChatSession();
     try {
       await signOutGuestFirst(
         () => {
