@@ -4,6 +4,9 @@ import test, { mock } from "node:test";
 import { act, createElement, forwardRef, useState, type ReactNode } from "react";
 
 let retryOutcome: "ready" | "failed" = "ready";
+let retryCalls = 0;
+let holdRetry = false;
+let releaseRetry: (() => void) | undefined;
 
 mock.module("@/hooks/use-chat", { namedExports: {
   useChat: () => {
@@ -11,8 +14,13 @@ mock.module("@/hooks/use-chat", { namedExports: {
     return {
       messages: [], isReady: verificationStatus === "ready", verificationStatus,
       retryVerification: () => {
+        retryCalls += 1;
         setVerificationStatus("pending");
-        setTimeout(() => setVerificationStatus(retryOutcome), 0);
+        if (holdRetry) {
+          releaseRetry = () => setVerificationStatus(retryOutcome);
+        } else {
+          setTimeout(() => setVerificationStatus(retryOutcome), 0);
+        }
       },
       isLoading: false, sendMessage: async () => false, stopGeneration: () => {},
       clearMessages: () => {}, retryLastMessage: async () => false,
@@ -71,24 +79,35 @@ test("retry success hands focus to the composer and repeated failure preserves R
   const { createRoot } = await import("react-dom/client");
   const { ChatView } = await import("./chat-view");
   const root = createRoot(document.querySelector("main")!);
-  const render = async () => act(async () => root.render(createElement(ChatView)));
+  const render = async (key: string) => act(async () => root.render(createElement(ChatView, { key })));
   try {
     retryOutcome = "ready";
-    await render();
+    retryCalls = 0;
+    holdRetry = true;
+    await render("success");
     const retry = document.querySelector<HTMLButtonElement>("button");
     const composer = document.getElementById("chat-message") as HTMLTextAreaElement;
     assert.ok(retry);
     retry.focus();
+    await act(async () => { retry.click(); });
+    assert.equal(retry.getAttribute("aria-disabled"), "true");
+    assert.equal(retry.hasAttribute("disabled"), false);
+    assert.equal(document.activeElement === retry, true);
+    const callsAfterFirstClick = retryCalls;
+    retry.click();
+    assert.equal(retryCalls, callsAfterFirstClick);
+    assert.equal(document.activeElement === retry, true);
+    holdRetry = false;
     await act(async () => {
-      retry.click();
-      await new Promise((resolve) => setTimeout(resolve, 10));
+      releaseRetry?.();
+      releaseRetry = undefined;
     });
-    assert.equal(document.activeElement, composer);
+    assert.equal(document.activeElement === composer, true);
     assert.equal(retry.getAttribute("tabindex"), "-1");
     assert.equal(retry.getAttribute("aria-hidden"), "true");
 
     retryOutcome = "failed";
-    await render();
+    await render("failure");
     const retryAgain = [...document.querySelectorAll<HTMLButtonElement>("button")]
       .find((button) => button.textContent === "Retry");
     assert.ok(retryAgain);
@@ -97,7 +116,9 @@ test("retry success hands focus to the composer and repeated failure preserves R
       retryAgain.click();
       await new Promise((resolve) => setTimeout(resolve, 10));
     });
-    assert.equal(document.activeElement, retryAgain);
+    assert.equal(retryAgain.getAttribute("aria-disabled"), "false");
+    assert.equal(retryAgain.hasAttribute("aria-hidden"), false);
+    assert.equal(document.activeElement === retryAgain, true);
   } finally {
     await act(async () => root.unmount());
     dom.window.close();

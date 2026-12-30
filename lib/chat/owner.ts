@@ -68,21 +68,61 @@ function startWatching() {
       if (!active || subscription !== currentSubscription) return;
       const version = ++generation;
       const id = session?.user?.id;
-      // Supabase may report INITIAL_SESSION with a null session after a
-      // retryable refresh failure. That is an unknown identity, not proof of
-      // sign-out, so keep the cached owner and fail closed until verification
-      // succeeds. Only an explicit SIGNED_OUT event may become anonymous.
+      // INITIAL_SESSION with no session can be a transient refresh failure.
+      // Verify an anonymous result explicitly before publishing it, and never
+      // clear saved chat while identity is uncertain.
+      if (event === "INITIAL_SESSION" && session === null) {
+        if (lastConfirmedOwner !== null) {
+          publish(null);
+          publishStatus("failed");
+          return;
+        }
+        // Leave the auth callback before acquiring the Supabase auth lock.
+        setTimeout(async () => {
+          if (!active || version !== generation) return;
+          try {
+            const { data, error } = await client.auth.getSession();
+            if (!active || version !== generation) return;
+            if (error) {
+              publishStatus("failed");
+              return;
+            }
+            if (data.session === null) {
+              lastConfirmedOwner = "anonymous";
+              publish("anonymous");
+              publishStatus("ready");
+              return;
+            }
+            // A recovered local session still needs server verification.
+            const recoveredId = data.session?.user?.id;
+            if (typeof recoveredId !== "string" || !recoveredId.trim()) {
+              publishStatus("failed");
+              return;
+            }
+            const result = await client.auth.getUser();
+            if (!active || version !== generation) return;
+            if (result.error || result.data.user?.id !== recoveredId) {
+              publishStatus("failed");
+              return;
+            }
+            lastConfirmedOwner = `user:${recoveredId}`;
+            publish(lastConfirmedOwner);
+            publishStatus("ready");
+          } catch {
+            if (active && version === generation) publishStatus("failed");
+          }
+        }, 0);
+        return;
+      }
       const next = event === "SIGNED_OUT" && session === null
         ? "anonymous"
-        : event === "INITIAL_SESSION" && session === null && lastConfirmedOwner === null
-          ? "anonymous"
         : typeof id === "string" && id.trim()
           ? `user:${id}` as const
           : null;
       const isConfirmedSignOut = event === "SIGNED_OUT" && session === null;
-      if (verified && (isConfirmedSignOut || (next && next !== verified))) {
+      if (isConfirmedSignOut || (verified && next && next !== verified)) {
         publish(null);
-        if (isConfirmedSignOut || next) clearChatSessionStorage();
+        clearChatSessionStorage();
       } else if (verified && !next) {
         // Remove the owner from in-memory access while retaining the encrypted
         // session record for a later successful retry.

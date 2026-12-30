@@ -155,6 +155,7 @@ export function ChatView() {
   };
 
   const handleVerificationRetry = () => {
+    if (verificationStatus === "pending") return;
     retryHeldFocusRef.current = verificationRetryRef.current === document.activeElement;
     retryVerification();
   };
@@ -236,7 +237,8 @@ export function ChatView() {
           type="button"
           size="sm"
           variant="secondary"
-          disabled={verificationStatus === "pending"}
+          aria-disabled={verificationStatus === "pending"}
+          className={verificationStatus === "pending" ? "opacity-50 cursor-not-allowed" : undefined}
           tabIndex={verificationStatus === "ready" ? -1 : undefined}
           aria-hidden={verificationStatus === "ready" ? true : undefined}
           aria-busy={verificationStatus === "pending"}

@@ -9,6 +9,9 @@ type AuthCallback = (event: string, session: { user: { id: string } } | null) =>
 let authCallback: AuthCallback;
 let verifiedId: string | null;
 let authFailure = false;
+let sessionFailure = false;
+let sessionValue: { user: { id: string } } | null = null;
+let sessionWait: Promise<void> | undefined;
 mock.module("@/lib/supabase/browser-client", {
   namedExports: {
     getSupabaseBrowserClient: () => ({ auth: {
@@ -19,6 +22,11 @@ mock.module("@/lib/supabase/browser-client", {
       async getUser() {
         if (authFailure) throw new Error("verification unavailable");
         return { data: { user: verifiedId ? { id: verifiedId } : null }, error: null };
+      },
+      async getSession() {
+        if (sessionWait) await sessionWait;
+        if (sessionFailure) return { data: { session: null }, error: new Error("refresh unavailable") };
+        return { data: { session: sessionValue }, error: null };
       },
     } }),
   },
@@ -213,7 +221,56 @@ test("verification failure stays fail-closed until retry succeeds", async (t) =>
   assert.equal(harness.state.verificationStatus, "ready");
   assert.equal(harness.state.isReady, true);
   t.mock.method(globalThis, "fetch", async () => new Response(JSON.stringify({ content: "ok" }), { status: 200, headers: { "Content-Type": "application/json" } }));
-  assert.equal(await harness.state.sendMessage("works"), true);
+  await act(async () => { assert.equal(await harness.state.sendMessage("works"), true); });
+});
+
+test("fresh null INITIAL_SESSION verifies anonymous state and preserves chat on refresh failure", async (t) => {
+  t.after(() => { sessionFailure = false; sessionValue = null; });
+  sessionFailure = true;
+  const harness = await setupUseChatHarness(t, false, { defer: true, sessionMessages: privateMessages, owner: "user:a" });
+  await act(async () => {
+    authCallback("INITIAL_SESSION", null);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  });
+  assert.equal(harness.state.verificationStatus, "failed");
+  assert.equal(window.sessionStorage.getItem(CHAT_STORAGE_KEY)?.includes("private message"), true);
+
+  sessionFailure = false;
+  await act(async () => {
+    harness.state.retryVerification();
+    authCallback("INITIAL_SESSION", null);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  });
+  assert.equal(harness.state.verificationStatus, "ready");
+  assert.equal(harness.state.isReady, true);
+  assert.equal(window.sessionStorage.getItem(CHAT_STORAGE_KEY)?.includes("private message"), true);
+});
+
+test("a delayed anonymous check cannot replace a newer verified student", async (t) => {
+  let release!: () => void;
+  sessionWait = new Promise<void>((resolve) => { release = resolve; });
+  t.after(() => { sessionWait = undefined; release(); });
+  const harness = await setupUseChatHarness(t, false, { defer: true, sessionMessages: privateMessages });
+  await identify(null);
+  assert.equal(harness.state.verificationStatus, "pending");
+  await identify("a");
+  assert.equal((harness.state.messages as Array<{ content?: string }>)[0]?.content, "private message");
+  await act(async () => { release(); });
+  assert.equal((harness.state.messages as Array<{ content?: string }>)[0]?.content, "private message");
+  assert.equal(harness.state.verificationStatus, "ready");
+});
+
+test("a recovered initial session restores chat only after matching user verification", async (t) => {
+  sessionValue = { user: { id: "a" } };
+  t.after(() => { sessionValue = null; });
+  const harness = await setupUseChatHarness(t, false, { defer: true, sessionMessages: privateMessages });
+  await identify(null, "b");
+  assert.equal(harness.state.verificationStatus, "failed");
+  assert.deepEqual(harness.state.messages, []);
+  await act(async () => { harness.state.retryVerification(); });
+  await identify(null, "a");
+  assert.equal(harness.state.verificationStatus, "ready");
+  assert.equal((harness.state.messages as Array<{ content?: string }>)[0]?.content, "private message");
 });
 
 test("ambiguous null INITIAL_SESSION fails closed without deleting saved chat, while SIGNED_OUT clears it", async (t) => {
@@ -234,7 +291,7 @@ test("ambiguous null INITIAL_SESSION fails closed without deleting saved chat, w
   assert.equal(harness.state.isReady, false);
   assert.equal(window.sessionStorage.getItem(CHAT_STORAGE_KEY), saved);
 
-  authCallback("SIGNED_OUT", null);
+  await act(async () => { authCallback("SIGNED_OUT", null); });
   assert.equal(window.sessionStorage.getItem(CHAT_STORAGE_KEY), null);
 });
 

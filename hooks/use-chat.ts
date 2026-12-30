@@ -126,7 +126,11 @@ function loadConversation(owner: ChatOwner) {
         .map((msg) => ({ ...stripTransientFlags(msg), timestamp: new Date(msg.timestamp) }));
       return { conversation: { owner, conversationId: saved.conversationId as string }, messages };
     }
-    if (raw) clearChatSessionStorage();
+    // A clean anonymous INITIAL_SESSION is a verified state, while a prior
+    // student transcript may still be recoverable after a transient refresh.
+    // Keep foreign storage untouched until an explicit sign-out or account
+    // transition clears it. The in-memory conversation remains empty.
+    if (raw && owner !== "anonymous") clearChatSessionStorage();
   } catch {
     clearChatSessionStorage();
   }
