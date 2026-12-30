@@ -4,11 +4,12 @@ import test, { mock } from "node:test";
 import { act, createElement } from "react";
 
 const authCallbacks: Array<(_event: string, session: { user?: { id?: string } } | null) => void> = [];
+let verifiedUserId = "student-a";
 mock.module("@/lib/supabase/browser-client", {
   namedExports: {
     getSupabaseBrowserClient: () => ({
       auth: {
-        async getUser() { return { data: { user: { id: "student-a" } }, error: null }; },
+        async getUser() { return { data: { user: { id: verifiedUserId } }, error: null }; },
         onAuthStateChange(callback: (_event: string, session: { user?: { id?: string } } | null) => void) {
           authCallbacks.push(callback);
           return { data: { subscription: { unsubscribe() {} } } };
@@ -43,9 +44,15 @@ test("ChatSessionGuard preserves storage until an account transition is verified
   assert.equal(storage.getItem("vsu-smartmap-chat"), null);
   assert.equal(storage.getItem("vsu-smartmap-chat-conversation-id"), null);
   storage.setItem("vsu-smartmap-chat", JSON.stringify({ owner: "user:student-a" }));
+  verifiedUserId = "student-a";
   authCallbacks[0]("SIGNED_IN", { user: { id: "student-b" } });
   await new Promise((resolve) => setTimeout(resolve, 10));
   assert.equal(storage.getItem("vsu-smartmap-chat"), JSON.stringify({ owner: "user:student-a" }));
+
+  verifiedUserId = "student-b";
+  authCallbacks[0]("SIGNED_IN", { user: { id: "student-b" } });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(storage.getItem("vsu-smartmap-chat"), null);
 
   t.after(async () => {
     await act(async () => root.unmount());
@@ -55,6 +62,7 @@ test("ChatSessionGuard preserves storage until an account transition is verified
     if (previousDocument) Object.defineProperty(globalThis, "document", previousDocument);
     else delete (globalThis as Record<string, unknown>).document;
     authCallbacks.length = 0;
+    verifiedUserId = "student-a";
 
   });
 });

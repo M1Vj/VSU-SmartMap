@@ -20,27 +20,33 @@ export function AdminHeader({ onMenuClick }: AdminHeaderProps) {
 
   useEffect(() => {
     let active = true;
-    const resolve = async (_session?: Session | null) => {
+    let requestGeneration = 0;
+    const resolve = async (generation: number) => {
       const result = await supabase.auth.getUser();
       if (result.error) return;
       const id = result.data.user?.id ?? null;
-      if (!active) return;
+      if (!active || generation !== requestGeneration) return;
       if (resolvedUserId.current !== undefined && resolvedUserId.current !== id) {
         resetChatSession();
       }
       resolvedUserId.current = id;
     };
-    void resolve();
+    const deferResolve = () => {
+      const generation = ++requestGeneration;
+      setTimeout(() => { void resolve(generation); }, 0);
+    };
+    deferResolve();
     const { data } = supabase.auth.onAuthStateChange((event: AuthChangeEvent, session: Session | null) => {
       if (event === 'INITIAL_SESSION' && !session) return;
       if (event === 'SIGNED_OUT' && !session) {
+        requestGeneration += 1;
         if (resolvedUserId.current !== undefined && resolvedUserId.current !== null) {
           resetChatSession();
         }
         resolvedUserId.current = null;
         return;
       }
-      void resolve(session);
+      deferResolve();
     });
     return () => {
       active = false;

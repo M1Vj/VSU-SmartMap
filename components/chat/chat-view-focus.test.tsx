@@ -135,6 +135,24 @@ test("retry success hands focus to the composer and repeated failure preserves R
     const fallback = document.querySelector<HTMLElement>('[role="status"][tabindex="-1"]');
     assert.ok(fallback);
     assert.equal(document.activeElement, fallback);
+    fallback.focus();
+    limitStillLoading = false;
+    await render("disabled");
+    const enabledComposer = document.getElementById("chat-message");
+    assert.equal(document.activeElement === enabledComposer, true);
+
+    limitStillLoading = true;
+    await render("disabled");
+    const blockedAgain = document.querySelector<HTMLElement>('[role="status"][tabindex="-1"]');
+    assert.ok(blockedAgain);
+    blockedAgain.focus();
+    const elsewhere = document.createElement("button");
+    elsewhere.textContent = "Elsewhere";
+    document.querySelector("main")!.appendChild(elsewhere);
+    elsewhere.focus();
+    limitStillLoading = false;
+    await render("disabled");
+    assert.equal(document.activeElement === elsewhere, true);
   } finally {
     limitStillLoading = false;
     await act(async () => root.unmount());

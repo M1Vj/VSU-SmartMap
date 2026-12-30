@@ -68,9 +68,12 @@ export function ChatView() {
   const endRef = useRef<HTMLDivElement>(null);
   const verificationRetryRef = useRef<HTMLButtonElement>(null);
   const composerFallbackRef = useRef<HTMLDivElement>(null);
+  const fallbackHasFocusRef = useRef(false);
   const retryHeldFocusRef = useRef(false);
 
   const hasMessages = messages.length > 0;
+  const isSubmitBlocked =
+    !isReady || !isLimitInitialized || isLoading || isLimitReached || isAppOffline;
 
   useEffect(() => {
     const viewport = scrollContainerRef.current?.querySelector<HTMLElement>(
@@ -170,8 +173,20 @@ export function ChatView() {
     else composerFallbackRef.current?.focus();
   }, [verificationStatus]);
 
-  const isSubmitBlocked =
-    !isReady || !isLimitInitialized || isLoading || isLimitReached || isAppOffline;
+  useEffect(() => {
+    const trackFallbackFocus = (event: FocusEvent) => {
+      fallbackHasFocusRef.current = event.target === composerFallbackRef.current;
+    };
+    document.addEventListener("focusin", trackFallbackFocus);
+    return () => document.removeEventListener("focusin", trackFallbackFocus);
+  }, []);
+
+  useEffect(() => {
+    if (isSubmitBlocked || !fallbackHasFocusRef.current) return;
+    fallbackHasFocusRef.current = false;
+    const composer = document.getElementById("chat-message") as HTMLTextAreaElement | null;
+    if (composer && !composer.disabled) composer.focus();
+  }, [isSubmitBlocked]);
 
   const handleSendMessage = async (message: string) => {
     if (isSubmitBlocked) return;
@@ -340,9 +355,13 @@ export function ChatView() {
       {isSubmitBlocked && (
         <div
           ref={composerFallbackRef}
+          onFocus={() => { fallbackHasFocusRef.current = true; }}
+          onBlur={(event) => {
+            if (event.relatedTarget) fallbackHasFocusRef.current = false;
+          }}
           tabIndex={-1}
           role="status"
-          className="px-3 pb-2 text-xs text-muted-foreground outline-none"
+          className="px-3 pb-2 text-xs text-muted-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
         >
           {isAppOffline
             ? "Chat is unavailable offline. Reconnect to continue."

@@ -150,7 +150,7 @@ function startWatching() {
         try {
           const { data, error } = await client.auth.getUser();
           if (active && version === generation && !error && data.user?.id === id) {
-            if (verified && next !== verified) clearChatSessionStorage();
+            if (lastConfirmedOwner && next !== lastConfirmedOwner) clearChatSessionStorage();
             lastConfirmedOwner = next;
             publish(next);
             publishStatus("ready");
